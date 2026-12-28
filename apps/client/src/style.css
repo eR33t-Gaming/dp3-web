@@ -1995,6 +1995,14 @@ body.hud-clean-mode #dp3-chat-hud {
   margin-top: 0;
 }
 
+.hud-waypoints-row {
+  margin-top: 10px;
+}
+
+.hud-waypoints-row .compact-select {
+  margin-bottom: 0;
+}
+
 .lobby-cam-badge {
   position: fixed;
   bottom: 14px;

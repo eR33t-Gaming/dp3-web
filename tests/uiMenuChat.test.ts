@@ -408,6 +408,12 @@ describe('Wave 2 Phase 1: Streamlined 2-Click Web Menu (index.html, style.css & 
     expect(settingsPanelSlice).toContain('Balanced (Esports)');
     expect(settingsPanelSlice).toContain('Ultra');
 
+    // Classic DP2 Flag Waypoints selector defaults to Off (Classic DP2) inside Settings
+    expect(settingsPanelSlice).toContain('id="hud-waypoints-select"');
+    expect(settingsPanelSlice).toContain('<option value="off" selected>Off (Classic DP2)</option>');
+    expect(settingsPanelSlice).toContain('<option value="minimal">Minimal (Icon Only)</option>');
+    expect(settingsPanelSlice).toContain('<option value="full">');
+
     // Round-7 QA polish: `.controls-hint` includes [Y/U] Chat and auto-hides when replay bar is open
     expect(html).toContain('Y/U');
     expect(css).toContain('dp3-replay-active');
@@ -979,6 +985,13 @@ describe('Wave 2 Phase 1: 2/4-Team Scoreboard, Team Switch, Post-Match Boxscore 
       ],
     } as unknown as WorldSnapshot;
 
+    // Classic DP2 default: ObjectiveHud starts in 'off' mode with 0 floating overlays
+    expect(hud.getMode()).toBe('off');
+    hud.update(cam, snap, 'me_t3', tc4, 1920, 1080);
+    expect(hud.getProjections().filter((p) => p.visible).length).toBe(0);
+
+    // Opt-in 'full' mode renders all 4-team CTF labels cleanly
+    hud.setMode('full');
     hud.update(cam, snap, 'me_t3', tc4, 1920, 1080);
     const results = hud.getProjections().filter((p) => p.visible);
     expect(results.length).toBe(4);

@@ -128,7 +128,12 @@ import {
 } from './visuals/displayPacing.js';
 import { DroppedGearVfxSystem } from './visuals/droppedGearVfx.js';
 import { LobbyDirector } from './visuals/lobbyDirector.js';
-import { ObjectiveHud } from './visuals/objectiveHud.js';
+import {
+  DEFAULT_OBJECTIVE_HUD_MODE,
+  ObjectiveHud,
+  ObjectiveHudMode,
+  normalizeObjectiveHudMode,
+} from './visuals/objectiveHud.js';
 import { VisorOpticsOverlay } from './visuals/visorOptics.js';
 import { WorldEntitiesVfxSystem } from './visuals/worldEntitiesVfx.js';
 import { WorldPickupsSystem } from './visuals/worldPickups.js';
@@ -243,6 +248,7 @@ interface UserSettings {
   dynamicCrosshair: boolean;
   cameraFeel: CameraFeelMode;
   speedFov: boolean;
+  hudWaypoints: ObjectiveHudMode;
   armoryFinish: AnodizedFinishId;
   weaponStyle: FirstPersonVisualStyle;
 }
@@ -274,6 +280,7 @@ function loadSettings(): UserSettings {
     dynamicCrosshair: false,
     cameraFeel: 'esports_full',
     speedFov: true,
+    hudWaypoints: DEFAULT_OBJECTIVE_HUD_MODE,
     armoryFinish: 'factory_classic',
     weaponStyle: 'hero_sota',
   };
@@ -299,6 +306,10 @@ function loadSettings(): UserSettings {
       dynamicCrosshair: typeof parsed.dynamicCrosshair === 'boolean' ? parsed.dynamicCrosshair : defaults.dynamicCrosshair,
       cameraFeel,
       speedFov: typeof parsed.speedFov === 'boolean' ? parsed.speedFov : defaults.speedFov,
+      hudWaypoints:
+        parsed.hudWaypoints !== undefined
+          ? normalizeObjectiveHudMode(parsed.hudWaypoints)
+          : defaults.hudWaypoints,
       armoryFinish: isAnodizedFinishId(parsed.armoryFinish) ? parsed.armoryFinish : defaults.armoryFinish,
       weaponStyle: isWeaponVisualStyle(parsed.weaponStyle) ? parsed.weaponStyle : defaults.weaponStyle,
     };
@@ -386,7 +397,7 @@ class Dp3WebApp {
   });
   private readonly combatFeedback = new CombatFeedbackController();
   private readonly lobbyDirector = new LobbyDirector();
-  private readonly objectiveHud = new ObjectiveHud();
+  private readonly objectiveHud = new ObjectiveHud(this.settings.hudWaypoints);
   private readonly captureStudio = new CaptureStudio();
   private readonly dp2Console: Dp2ConsoleHandle;
   private readonly demoStudio: DemoStudioHandle;
@@ -422,6 +433,7 @@ class Dp3WebApp {
   private readonly physicsSelect = document.getElementById('physics-select') as HTMLSelectElement;
   private readonly rulesetSelect = document.getElementById('ruleset-select') as HTMLSelectElement;
   private readonly cameraFeelSelect = document.getElementById('camera-feel-select') as HTMLSelectElement | null;
+  private readonly hudWaypointsSelect = document.getElementById('hud-waypoints-select') as HTMLSelectElement | null;
   private readonly speedFovToggle = document.getElementById('speed-fov-toggle') as HTMLInputElement | null;
   private readonly dynamicChToggle = document.getElementById('dynamic-ch-toggle') as HTMLInputElement;
   private readonly lobbyCamLabelEl = document.getElementById('lobby-cam-label');
@@ -1589,6 +1601,8 @@ class Dp3WebApp {
     this.cameraJuice.setSpeedFovEnabled(this.settings.speedFov);
     if (this.cameraFeelSelect) this.cameraFeelSelect.value = this.settings.cameraFeel;
     if (this.speedFovToggle) this.speedFovToggle.checked = this.settings.speedFov;
+    this.objectiveHud.setMode(this.settings.hudWaypoints);
+    if (this.hudWaypointsSelect) this.hudWaypointsSelect.value = this.settings.hudWaypoints;
 
     const volPct = Math.round(this.settings.volume * 100);
     this.volSlider.value = String(volPct);
@@ -1719,6 +1733,7 @@ class Dp3WebApp {
     cv.set('cl_showfps', this.settings.showGraph, { silent: true });
     cv.set('cl_camera_feel', this.settings.cameraFeel, { silent: true });
     cv.set('cl_speed_fov', this.settings.speedFov, { silent: true });
+    cv.set('hud_waypoints', this.settings.hudWaypoints, { silent: true });
     cv.set('r_preset', this.engine.preset, { silent: true });
     cv.set('r_gtao', this.engine.gtaoEnabled, { silent: true });
     cv.set('s_volume', this.settings.volume, { silent: true });
@@ -1778,6 +1793,14 @@ class Dp3WebApp {
         this.cameraJuice.setSpeedFovEnabled(enabled);
         if (this.speedFovToggle) this.speedFovToggle.checked = enabled;
         this.engine.setFov(this.cameraJuice.output.effectiveFovDeg);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'hud_waypoints': {
+        const mode = normalizeObjectiveHudMode(value);
+        this.settings.hudWaypoints = mode;
+        this.objectiveHud.setMode(mode);
+        if (this.hudWaypointsSelect) this.hudWaypointsSelect.value = mode;
         saveSettings(this.settings);
         break;
       }
@@ -2182,6 +2205,14 @@ class Dp3WebApp {
       this.cameraJuice.setSpeedFovEnabled(this.settings.speedFov);
       this.engine.setFov(this.cameraJuice.output.effectiveFovDeg);
       this.dp2Console.cvars.set('cl_speed_fov', this.settings.speedFov, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    this.hudWaypointsSelect?.addEventListener('change', () => {
+      const mode = normalizeObjectiveHudMode(this.hudWaypointsSelect!.value);
+      this.settings.hudWaypoints = mode;
+      this.objectiveHud.setMode(mode);
+      this.dp2Console.cvars.set('hud_waypoints', mode, { silent: true });
       saveSettings(this.settings);
     });
 

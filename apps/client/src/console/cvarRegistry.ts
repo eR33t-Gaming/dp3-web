@@ -11,6 +11,7 @@ export interface CvarDef {
   max?: number;
   integer?: boolean;
   values?: readonly string[];
+  aliases?: Readonly<Record<string, string>>;
   maxLen?: number;
   allowEmpty?: boolean;
   archive?: boolean;
@@ -156,6 +157,14 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     type: 'boolean',
     defaultValue: true,
     description: 'Enable additive Speed-FOV boost above 350 u/s strafe-jump speeds.',
+  },
+  {
+    name: 'hud_waypoints',
+    type: 'enum',
+    defaultValue: 'off',
+    values: ['off', 'minimal', 'full'] as const,
+    aliases: Object.freeze({ '0': 'off', '1': 'minimal', '2': 'full' }),
+    description: 'Floating 3D objective flag overlays (off | minimal | full; aliases 0 | 1 | 2).',
   },
 
   // Renderer & Audio
@@ -359,7 +368,8 @@ function validateAndCoerce(def: CvarDef, rawValue: unknown): ValidationResult {
           error: `Invalid value for "${def.name}". Allowed: ${allowed.join(', ')}.`,
         };
       }
-      const candidate = String(rawValue).trim().toLowerCase();
+      const rawCandidate = String(rawValue).trim().toLowerCase();
+      const candidate = def.aliases?.[rawCandidate] ?? rawCandidate;
       for (let i = 0; i < allowed.length; i++) {
         if (allowed[i].toLowerCase() === candidate) {
           return { ok: true, value: allowed[i], clamped: false };

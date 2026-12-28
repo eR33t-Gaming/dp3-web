@@ -5,6 +5,25 @@ import { Q2_TO_M, q2ToThreeInto } from '../render/bspMesh.js';
 import { TEAM_CSS } from '../render/paintVfx.js';
 
 export type ObjectiveTeamId = 0 | 1 | 2 | 3 | 4;
+export type ObjectiveHudMode = 'off' | 'minimal' | 'full';
+
+export const DEFAULT_OBJECTIVE_HUD_MODE: ObjectiveHudMode = 'off';
+export const MINIMAL_WAYPOINT_OPACITY = 0.55;
+
+export function normalizeObjectiveHudMode(raw: unknown): ObjectiveHudMode {
+  if (typeof raw === 'number') {
+    if (raw === 1) return 'minimal';
+    if (raw === 2) return 'full';
+    return 'off';
+  }
+  if (typeof raw === 'string') {
+    const low = raw.trim().toLowerCase();
+    if (low === 'minimal' || low === '1' || low === 'min') return 'minimal';
+    if (low === 'full' || low === '2' || low === 'on' || low === 'true') return 'full';
+  }
+  return 'off';
+}
+
 export type ObjectiveTeamColors = Partial<Record<1 | 2 | 3 | 4, TeamColor>> & {
   1: TeamColor;
   2: TeamColor;
@@ -231,6 +250,24 @@ const OBJECTIVE_HUD_CSS = `
   border-top: 6px solid var(--dp3-obj-color);
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.85));
   will-change: transform;
+}
+
+.dp3-obj-layer.dp3-obj-minimal .dp3-obj-badge {
+  gap: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(8, 12, 18, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: none;
+  color: var(--dp3-obj-color);
+  font-size: 11px;
+  line-height: 1.15;
+}
+
+.dp3-obj-layer.dp3-obj-minimal .dp3-obj-diamond,
+.dp3-obj-layer.dp3-obj-minimal .dp3-obj-dist,
+.dp3-obj-layer.dp3-obj-minimal .dp3-obj-arrow {
+  display: none;
 }
 `;
 
@@ -483,6 +520,8 @@ const CARDINAL_LABELS: Record<number, string> = {
  * - Strictly GPU-composited (`translate3d`, `opacity`) with dirty-checking for 0 layout reflow at 180Hz.
  */
 export class ObjectiveHud {
+  private mode: ObjectiveHudMode = DEFAULT_OBJECTIVE_HUD_MODE;
+  private anyVisible = false;
   private compassWrap: HTMLElement | null = null;
   private compassTrack: HTMLElement | null = null;
   private objLayer: HTMLElement | null = null;
@@ -495,7 +534,8 @@ export class ObjectiveHud {
   private cachedViewportH = typeof window !== 'undefined' ? window.innerHeight || 720 : 720;
   private onResizeBound: (() => void) | null = null;
 
-  constructor() {
+  constructor(initialMode: ObjectiveHudMode = DEFAULT_OBJECTIVE_HUD_MODE) {
+    this.mode = normalizeObjectiveHudMode(initialMode);
     for (let i = 0; i < MAX_OBJECTIVE_POOL; i++) {
       this.projections.push({
         id: '',
@@ -512,6 +552,56 @@ export class ObjectiveHud {
         visible: false,
       });
     }
+  }
+
+  getMode(): ObjectiveHudMode {
+    return this.mode;
+  }
+
+  setMode(mode: ObjectiveHudMode | string | number): ObjectiveHudMode {
+    const next = normalizeObjectiveHudMode(mode);
+    this.mode = next;
+    this.syncModeDom();
+    if (next === 'off') {
+      this.hideAll();
+    } else {
+      // Force label/opacity re-sync when switching between minimal and full
+      for (let i = 0; i < this.pool.length; i++) {
+        this.pool[i].lastLabel = '';
+        this.pool[i].lastOpKey = -1;
+      }
+    }
+    return next;
+  }
+
+  private syncModeDom(): void {
+    const show = this.mode !== 'off';
+    if (this.compassWrap) {
+      this.compassWrap.style.display = show ? '' : 'none';
+    }
+    if (this.objLayer) {
+      this.objLayer.style.display = show ? '' : 'none';
+      this.objLayer.classList.toggle('dp3-obj-minimal', this.mode === 'minimal');
+    }
+  }
+
+  private hideAll(): void {
+    for (let i = 0; i < MAX_OBJECTIVE_POOL; i++) {
+      this.projections[i].visible = false;
+      this.projections[i].opacity = 0;
+      if (this.mounted && i < this.pool.length) {
+        const dom = this.pool[i];
+        if (dom.visible) {
+          dom.visible = false;
+          dom.root.style.display = 'none';
+        }
+        if (dom.pipVisible) {
+          dom.pipVisible = false;
+          dom.pipEl.style.display = 'none';
+        }
+      }
+    }
+    this.anyVisible = false;
   }
 
   /** Read-only view of the current frame's projected objectives (useful for tests & QA). */
@@ -637,6 +727,10 @@ export class ObjectiveHud {
     this.objLayer = layer;
     this.lastTrackX = NaN;
     this.mounted = true;
+    this.syncModeDom();
+    if (this.mode === 'off') {
+      this.hideAll();
+    }
 
     if (typeof window !== 'undefined') {
       this.cachedViewportW = window.innerWidth || 1280;
@@ -680,6 +774,14 @@ export class ObjectiveHud {
     viewportW: number = this.cachedViewportW,
     viewportH: number = this.cachedViewportH,
   ): void {
+    // Classic DP2 default (`hud_waypoints = 'off'`): 0 visible DOM elements, 0 per-frame projection work!
+    if (this.mode === 'off') {
+      if (this.anyVisible) {
+        this.hideAll();
+      }
+      return;
+    }
+
     camera.updateMatrixWorld();
     // Compute camera forward bearing in degrees [0, 360)
     camera.getWorldDirection(SCRATCH_FWD);
@@ -760,10 +862,20 @@ export class ObjectiveHud {
 
         const proj = this.projections[used];
         proj.id = fl.id;
-        proj.label = label;
+        proj.label = this.mode === 'minimal' ? '⚑' : label;
         proj.colorCss = colorCss;
         proj.state = fl.state;
         projectObjectiveToScreenInto(camera, SCRATCH_WORLD, viewportW, viewportH, proj, true);
+
+        if (this.mode === 'minimal') {
+          // Understated icon-only flag pip clamped neatly near top/screen edge — never over crosshairs or peeking lanes!
+          const halfW = viewportW * 0.5;
+          const topBandY = Math.abs(proj.screenX - halfW) <= 215 ? Math.min(viewportH - 48, 128) : SCREEN_MARGIN_Y;
+          if (!proj.offscreen) {
+            proj.screenY = topBandY;
+          }
+          proj.opacity = Math.min(proj.opacity, MINIMAL_WAYPOINT_OPACITY);
+        }
 
         if (this.mounted) {
           this.syncPooledDom(this.pool[used], proj, camBearingDeg);
@@ -771,6 +883,7 @@ export class ObjectiveHud {
         used++;
       }
     }
+    this.anyVisible = used > 0;
 
     // Hide any unused pool slots
     for (let i = used; i < MAX_OBJECTIVE_POOL; i++) {
@@ -810,10 +923,10 @@ export class ObjectiveHud {
       dom.labelEl.textContent = proj.label;
     }
 
-    const distInt = Math.max(1, Math.round(proj.distanceM));
+    const distInt = this.mode === 'minimal' ? 0 : Math.max(1, Math.round(proj.distanceM));
     if (distInt !== dom.lastDistInt) {
       dom.lastDistInt = distInt;
-      dom.distEl.textContent = `${distInt}m`;
+      dom.distEl.textContent = distInt > 0 ? `${distInt}m` : '';
     }
 
     // Quantize transform to 0.5px using numeric dirty-checks (0 string allocs when unchanged!)

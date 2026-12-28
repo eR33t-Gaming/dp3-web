@@ -523,7 +523,7 @@
 
             <details id="advanced-camera-accordion" class="advanced-accordion">
               <summary class="advanced-summary">
-                Camera &amp; Crosshair <span class="hint-inline">· Feel, Speed-FOV &amp; Dynamic Crosshair</span>
+                Camera, Crosshair &amp; HUD <span class="hint-inline">· Feel, Flag Waypoints &amp; Crosshair</span>
               </summary>
               <div class="advanced-body">
                 <div class="camera-feel-row">
@@ -547,6 +547,16 @@
                       <span class="hint-inline">(Off = Q2)</span>
                     </label>
                   </div>
+                </div>
+                <div class="hud-waypoints-row">
+                  <label class="field-label" for="hud-waypoints-select">
+                    FLAG WAYPOINTS <span class="hint-inline">· Floating 3D Overlays</span>
+                  </label>
+                  <select id="hud-waypoints-select" class="select-input compact-select">
+                    <option value="off" selected>Off (Classic DP2)</option>
+                    <option value="minimal">Minimal (Icon Only)</option>
+                    <option value="full">Full (Labels &amp; Distance)</option>
+                  </select>
                 </div>
               </div>
             </details>

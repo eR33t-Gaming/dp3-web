@@ -123,9 +123,13 @@ import {
   CROSSHAIR_FADE_CENTER_OPACITY,
   CROSSHAIR_FADE_FAR_OPACITY,
   CROSSHAIR_FADE_NEAR_OPACITY,
+  DEFAULT_OBJECTIVE_HUD_MODE,
+  MINIMAL_WAYPOINT_OPACITY,
+  ObjectiveHud,
   ObjectiveProjection,
   computeBearingDegFromThree,
   computeCrosshairFadeOpacity,
+  normalizeObjectiveHudMode,
   projectObjectiveToScreenInto,
 } from '../apps/client/src/visuals/objectiveHud.js';
 import {
@@ -1202,6 +1206,54 @@ describe('Lane 4: Camera Juice, Action-Director Lobby Cam, Objective HUD & Captu
     expect(out.offscreen).toBe(true);
     expect(out.screenX).toBeLessThan(296);
     expect(out.screenY).toBeGreaterThanOrEqual(226);
+
+    // Classic DP2 default: ObjectiveHud defaults to mode === 'off' (0 visible floating overlays, 0 projection work!)
+    expect(DEFAULT_OBJECTIVE_HUD_MODE).toBe('off');
+    expect(normalizeObjectiveHudMode('0')).toBe('off');
+    expect(normalizeObjectiveHudMode('1')).toBe('minimal');
+    expect(normalizeObjectiveHudMode('2')).toBe('full');
+    expect(normalizeObjectiveHudMode('minimal')).toBe('minimal');
+    expect(normalizeObjectiveHudMode('full')).toBe('full');
+    expect(normalizeObjectiveHudMode('bogus')).toBe('off');
+
+    const hud = new ObjectiveHud();
+    expect(hud.getMode()).toBe('off');
+    const flagSnap = {
+      teamColors: { 1: 'red' as const, 2: 'blue' as const },
+      players: [{ id: 'me', team: 1 as const, alive: true, origin: [0, 0, 48] as [number, number, number], ducked: false }],
+      flags: [
+        { id: 'f_home', team: 1 as const, origin: [0, 480, 48] as [number, number, number], state: 'home' as const, carrierId: null },
+        { id: 'f_away', team: 2 as const, origin: [240, 560, 48] as [number, number, number], state: 'home' as const, carrierId: null },
+      ],
+    };
+
+    // 'off' default -> zero visible floating overlays!
+    hud.update(cam, flagSnap, 'me', flagSnap.teamColors, vw, vh);
+    expect(hud.getProjections().filter((p) => p.visible).length).toBe(0);
+
+    // 'minimal' opt-in -> understated ⚑ icon-only pips (opacity <= 0.55) clamped cleanly near top/edge, never over crosshair!
+    expect(hud.setMode('minimal')).toBe('minimal');
+    hud.update(cam, flagSnap, 'me', flagSnap.teamColors, vw, vh);
+    const minVis = hud.getProjections().filter((p) => p.visible);
+    expect(minVis.length).toBe(2);
+    for (const p of minVis) {
+      expect(p.label).toBe('⚑');
+      expect(p.opacity).toBeLessThanOrEqual(MINIMAL_WAYPOINT_OPACITY + 1e-6);
+      expect(Math.abs(p.screenY - cy)).toBeGreaterThan(150);
+    }
+
+    // 'full' opt-in -> classic labeled DEFEND / CAPTURE badges preserved
+    expect(hud.setMode('full')).toBe('full');
+    hud.update(cam, flagSnap, 'me', flagSnap.teamColors, vw, vh);
+    const fullVis = hud.getProjections().filter((p) => p.visible);
+    expect(fullVis.length).toBe(2);
+    expect(fullVis.find((p) => p.id === 'f_home')?.label).toBe('DEFEND');
+    expect(fullVis.find((p) => p.id === 'f_away')?.label).toBe('CAPTURE');
+
+    // Switching back to 'off' immediately clears all visible projections
+    expect(hud.setMode('off')).toBe('off');
+    expect(hud.getProjections().filter((p) => p.visible).length).toBe(0);
+    hud.unmount();
   });
 
   it('keeps CaptureStudio default 60fps WebM highlights strictly under the 7 MB Discord budget', () => {

@@ -128,6 +128,7 @@ describe('Round 6 Lane J: CvarRegistry (Q2/DP2 live cvars)', () => {
     expect(cvars.getString('cl_crosshair_color')).toBe('#39ff88');
     expect(cvars.getString('cl_camera_feel')).toBe('esports_full');
     expect(cvars.getBoolean('cl_speed_fov')).toBe(true);
+    expect(cvars.getString('hud_waypoints')).toBe('off');
     expect(cvars.getString('r_preset')).toBe('esports');
     expect(cvars.getBoolean('r_gtao')).toBe(false);
     expect(cvars.getNumber('s_volume')).toBeCloseTo(0.85, 5);
@@ -165,10 +166,19 @@ describe('Round 6 Lane J: CvarRegistry (Q2/DP2 live cvars)', () => {
     expect(longName.clamped).toBe(true);
     expect(String(longName.value).length).toBe(18);
 
-    // Enum validation
+    // Enum validation (including hud_waypoints numeric aliases 0/1/2 -> off/minimal/full)
     expect(cvars.set('r_preset', 'ultra').ok).toBe(true);
     expect(cvars.set('r_preset', 'potato_mode').ok).toBe(false);
     expect(cvars.getString('r_preset')).toBe('ultra');
+
+    expect(cvars.getString('hud_waypoints')).toBe('off');
+    expect(cvars.set('hud_waypoints', '1').value).toBe('minimal');
+    expect(cvars.set('hud_waypoints', '2').value).toBe('full');
+    expect(cvars.set('hud_waypoints', '0').value).toBe('off');
+    expect(cvars.set('hud_waypoints', 'minimal').value).toBe('minimal');
+    expect(cvars.set('hud_waypoints', 'full').value).toBe('full');
+    expect(cvars.set('hud_waypoints', 'neon_beacon').ok).toBe(false);
+    expect(cvars.getString('hud_waypoints')).toBe('full');
 
     // Hex color validation + #rgb expansion
     expect(cvars.set('cl_crosshair_color', '#F0A').value).toBe('#ff00aa');
