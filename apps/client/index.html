@@ -120,7 +120,7 @@
       <div class="hud-bottom-left">
         <div class="controls-hint">
           <kbd>WASD</kbd> Move · <kbd>SPC/RMB</kbd> Jump · <kbd>CTRL</kbd> Slide ·
-          <kbd>1-4</kbd> Marker · <kbd>G/H</kbd> Gren/Smoke · <kbd>Y/U</kbd> Chat ·
+          <kbd>1-4</kbd> Marker · <kbd>F</kbd> Inspect · <kbd>G/H</kbd> Gren/Smoke · <kbd>Y/U</kbd> Chat ·
           <kbd>F2-F4</kbd> GFX · <kbd>F8-F10</kbd> Clip · <kbd>TAB</kbd> Board · <kbd>M</kbd> Menu
         </div>
       </div>
@@ -325,6 +325,9 @@
               <button type="button" id="play-btn" class="btn-primary btn-play-hero">PLAY NOW</button>
 
               <div class="play-secondary-row">
+                <button type="button" id="armory-open-bench-btn" class="btn-secondary btn-armory-hero">
+                  ARMORY · 3D GUN BENCH
+                </button>
                 <button type="button" id="new-room-btn" class="btn-secondary">+ New Room</button>
                 <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">Copy Link</button>
                 <button type="button" id="spectate-btn" class="btn-secondary hidden">Spectate</button>
@@ -489,6 +492,35 @@
               </div>
             </div>
 
+            <div class="armory-settings-card">
+              <div class="armory-settings-head">
+                <span class="field-label">ARMORY &amp; WEAPON STYLE</span>
+                <button type="button" class="btn-ghost btn-xs armory-settings-launch" data-open-armory>
+                  3D Gun Bench →
+                </button>
+              </div>
+              <div class="armory-settings-grid">
+                <div>
+                  <label class="field-label" for="armory-finish-select">ANODIZED FINISH</label>
+                  <select id="armory-finish-select" class="select-input compact-select">
+                    <option value="factory_classic" selected>Factory Classic (1998–2002)</option>
+                    <option value="cobalt_fade">Cobalt Fade</option>
+                    <option value="er33t_gold">eR33t 24K Gold</option>
+                    <option value="acid_splash">Acid Splash</option>
+                    <option value="stealth_carbon">Stealth Carbon</option>
+                    <option value="team_kit">Team Kit (Live Squad)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="armory-style-select">VIEWMODEL STYLE</label>
+                  <select id="armory-style-select" class="select-input compact-select">
+                    <option value="hero_sota" selected>Hero SoTA Armory</option>
+                    <option value="classic_md3">Classic 1999 MD3</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
             <details id="advanced-camera-accordion" class="advanced-accordion">
               <summary class="advanced-summary">
                 Camera &amp; Crosshair <span class="hint-inline">· Feel, Speed-FOV &amp; Dynamic Crosshair</span>
@@ -532,6 +564,9 @@
         <span id="lobby-cam-label">ARENA OVERVIEW</span>
       </div>
     </div>
+
+    <!-- Full-Screen 3D WebGPU Armory Gun Bench Studio Overlay -->
+    <div id="armory-bench-root" class="armory-bench-root hidden" role="dialog" aria-label="3D Armory Gun Bench"></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

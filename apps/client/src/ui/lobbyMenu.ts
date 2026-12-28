@@ -38,10 +38,19 @@ export interface DemoDeepLink {
   cam?: DemoDeepLinkCamera;
 }
 
+export type WeaponVisualStyle = 'hero_sota' | 'classic_md3';
+
 export interface LobbyMenuCallbacks {
   onTabChange?: (tab: LobbyTabId) => void;
   onResumeMatch?: () => void;
+  onOpenArmory?: () => void;
+  onArmoryFinishChange?: (finishId: string) => void;
+  onWeaponStyleChange?: (style: WeaponVisualStyle) => void;
   replays?: ReplaysCallbacks;
+}
+
+export function isWeaponVisualStyle(value: unknown): value is WeaponVisualStyle {
+  return value === 'hero_sota' || value === 'classic_md3';
 }
 
 export function isLobbyTabId(value: unknown): value is LobbyTabId {
@@ -180,9 +189,14 @@ export class LobbyMenuController {
   private refreshBtnEl: HTMLButtonElement | null = null;
   private demoListEl: HTMLElement | null = null;
   private replaysStatusEl: HTMLElement | null = null;
+  private armoryOpenBtnEl: HTMLButtonElement | null = null;
+  private armoryFinishSelectEl: HTMLSelectElement | null = null;
+  private armoryStyleSelectEl: HTMLSelectElement | null = null;
 
   private activeTab: LobbyTabId = 'play';
   private inMatch = false;
+  private armoryFinish = 'factory_classic';
+  private weaponStyle: WeaponVisualStyle = 'hero_sota';
   private callbacks: LobbyMenuCallbacks;
   private replaysCallbacks: ReplaysCallbacks;
   private demos: DemoCatalogEntry[] = [];
@@ -230,6 +244,9 @@ export class LobbyMenuController {
     this.refreshBtnEl = container.querySelector<HTMLButtonElement>('#replays-refresh-btn');
     this.demoListEl = container.querySelector<HTMLElement>('#replays-demo-list');
     this.replaysStatusEl = container.querySelector<HTMLElement>('#replays-status');
+    this.armoryOpenBtnEl = container.querySelector<HTMLButtonElement>('#armory-open-bench-btn');
+    this.armoryFinishSelectEl = container.querySelector<HTMLSelectElement>('#armory-finish-select');
+    this.armoryStyleSelectEl = container.querySelector<HTMLSelectElement>('#armory-style-select');
 
     // Bind tab bar buttons + keyboard arrow navigation
     for (let i = 0; i < this.tabButtons.length; i++) {
@@ -283,9 +300,52 @@ export class LobbyMenuController {
     }
 
     this.bindReplaysEvents();
+    this.bindArmoryEvents(container);
     this.syncTabDom();
     this.syncInMatchDom();
+    this.syncArmoryDom();
     this.renderServerDemos(true);
+  }
+
+  private bindArmoryEvents(container: HTMLElement): void {
+    const launchBtns = new Set<HTMLButtonElement>();
+    if (this.armoryOpenBtnEl) launchBtns.add(this.armoryOpenBtnEl);
+    const extraLaunchers = container.querySelectorAll<HTMLButtonElement>('[data-open-armory]');
+    for (let i = 0; i < extraLaunchers.length; i++) {
+      launchBtns.add(extraLaunchers[i]);
+    }
+    for (const btn of launchBtns) {
+      const onOpen = () => {
+        this.callbacks.onOpenArmory?.();
+      };
+      btn.addEventListener('click', onOpen);
+      this.cleanups.push(() => btn.removeEventListener('click', onOpen));
+    }
+
+    if (this.armoryFinishSelectEl) {
+      const sel = this.armoryFinishSelectEl;
+      if (sel.value) this.armoryFinish = sel.value;
+      const onFinishChange = () => {
+        const nextFinish = sel.value || 'factory_classic';
+        this.armoryFinish = nextFinish;
+        this.callbacks.onArmoryFinishChange?.(nextFinish);
+      };
+      sel.addEventListener('change', onFinishChange);
+      this.cleanups.push(() => sel.removeEventListener('change', onFinishChange));
+    }
+
+    if (this.armoryStyleSelectEl) {
+      const sel = this.armoryStyleSelectEl;
+      if (isWeaponVisualStyle(sel.value)) this.weaponStyle = sel.value;
+      const onStyleChange = () => {
+        const raw = sel.value;
+        if (!isWeaponVisualStyle(raw)) return;
+        this.weaponStyle = raw;
+        this.callbacks.onWeaponStyleChange?.(raw);
+      };
+      sel.addEventListener('change', onStyleChange);
+      this.cleanups.push(() => sel.removeEventListener('change', onStyleChange));
+    }
   }
 
   private bindReplaysEvents(): void {
@@ -423,6 +483,28 @@ export class LobbyMenuController {
     return this.pauseTeamSwitchEl;
   }
 
+  getArmoryBenchMountRoot(): HTMLElement | null {
+    if (typeof document === 'undefined') return null;
+    return document.getElementById('armory-bench-root');
+  }
+
+  setArmoryOptions(finishId: string, style: WeaponVisualStyle): void {
+    if (typeof finishId === 'string' && finishId.trim()) {
+      this.armoryFinish = finishId.trim();
+    }
+    if (isWeaponVisualStyle(style)) {
+      this.weaponStyle = style;
+    }
+    this.syncArmoryDom();
+  }
+
+  getArmoryOptions(): { finishId: string; style: WeaponVisualStyle } {
+    return {
+      finishId: this.armoryFinish,
+      style: this.weaponStyle,
+    };
+  }
+
   setReplaysStatus(text: string, tone: 'info' | 'ok' | 'warn' | 'error' = 'info'): void {
     if (!this.replaysStatusEl) return;
     this.replaysStatusEl.textContent = text;
@@ -450,6 +532,15 @@ export class LobbyMenuController {
     }
     if (this.pauseQuickBarEl) {
       this.pauseQuickBarEl.classList.toggle('hidden', !this.inMatch);
+    }
+  }
+
+  private syncArmoryDom(): void {
+    if (this.armoryFinishSelectEl && this.armoryFinishSelectEl.value !== this.armoryFinish) {
+      this.armoryFinishSelectEl.value = this.armoryFinish;
+    }
+    if (this.armoryStyleSelectEl && this.armoryStyleSelectEl.value !== this.weaponStyle) {
+      this.armoryStyleSelectEl.value = this.weaponStyle;
     }
   }
 
@@ -591,6 +682,9 @@ export class LobbyMenuController {
     this.refreshBtnEl = null;
     this.demoListEl = null;
     this.replaysStatusEl = null;
+    this.armoryOpenBtnEl = null;
+    this.armoryFinishSelectEl = null;
+    this.armoryStyleSelectEl = null;
     this.lastDemosDigest = '';
   }
 }

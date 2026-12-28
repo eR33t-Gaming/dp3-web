@@ -58,6 +58,7 @@ import { loadPlayerIqm } from './render/iqmLoader.js';
 import { loadViewModelMaterials, loadViewModelMd3 } from './render/md3Loader.js';
 import {
   FirstPersonMarkerRig,
+  FirstPersonVisualStyle,
   ReactiveFlagMaterialHandle,
   ThirdPersonPlayerRig,
   ThirdPersonPoseExtra,
@@ -65,6 +66,11 @@ import {
   createThirdPersonPlayerRig,
   createWorldFlagMesh,
 } from './render/models.js';
+import {
+  ANODIZED_FINISH_LIST,
+  ArmoryBenchController,
+  type AnodizedFinishId,
+} from './render/armory/index.js';
 import { PaintVfxSystem, TEAM_CSS, TEAM_HEX } from './render/paintVfx.js';
 import { PballAssetLoader } from './render/textures.js';
 import {
@@ -88,6 +94,7 @@ import {
   Dp2HudWidgets,
   LobbyMenuController,
   ScoreboardHudController,
+  isWeaponVisualStyle,
   toJoinTeamTarget,
   type DemoCatalogEntry,
   type ScoreboardInput,
@@ -106,7 +113,6 @@ import {
   CameraJuiceInput,
   CombatFeedbackController,
   applyCameraJuiceToCamera,
-  applyViewmodelJuice,
 } from './visuals/cameraJuice.js';
 import { CaptureStudio } from './visuals/captureStudio.js';
 import {
@@ -237,11 +243,21 @@ interface UserSettings {
   dynamicCrosshair: boolean;
   cameraFeel: CameraFeelMode;
   speedFov: boolean;
+  armoryFinish: AnodizedFinishId;
+  weaponStyle: FirstPersonVisualStyle;
 }
 
 const SETTINGS_KEY = 'dp3_web_settings_v1';
 const BASE_MOUSE_SENS = 0.0021;
 const INPUT_POOL_CAP = 128;
+
+function isAnodizedFinishId(value: unknown): value is AnodizedFinishId {
+  if (typeof value !== 'string') return false;
+  for (let i = 0; i < ANODIZED_FINISH_LIST.length; i++) {
+    if (ANODIZED_FINISH_LIST[i].id === value) return true;
+  }
+  return false;
+}
 
 function clampNum(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -258,6 +274,8 @@ function loadSettings(): UserSettings {
     dynamicCrosshair: false,
     cameraFeel: 'esports_full',
     speedFov: true,
+    armoryFinish: 'factory_classic',
+    weaponStyle: 'hero_sota',
   };
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
@@ -281,6 +299,8 @@ function loadSettings(): UserSettings {
       dynamicCrosshair: typeof parsed.dynamicCrosshair === 'boolean' ? parsed.dynamicCrosshair : defaults.dynamicCrosshair,
       cameraFeel,
       speedFov: typeof parsed.speedFov === 'boolean' ? parsed.speedFov : defaults.speedFov,
+      armoryFinish: isAnodizedFinishId(parsed.armoryFinish) ? parsed.armoryFinish : defaults.armoryFinish,
+      weaponStyle: isWeaponVisualStyle(parsed.weaponStyle) ? parsed.weaponStyle : defaults.weaponStyle,
     };
   } catch {
     return defaults;
@@ -334,12 +354,15 @@ class Dp3WebApp {
   private readonly worldEntities = new WorldEntitiesVfxSystem();
   private readonly sound = new SoundEngine();
   private readonly fpRig: FirstPersonMarkerRig;
+  private readonly armoryBench: ArmoryBenchController;
   private readonly net: Dp3NetClient;
   private readonly lobbyMenu: LobbyMenuController;
   private readonly chatHud: ChatHudController;
   private readonly scoreboardHud: ScoreboardHudController;
   private readonly dp2Hud = new Dp2HudWidgets();
   private pendingDemoDeepLink: DemoDeepLink | null = null;
+  private pendingArmoryDeepLink = false;
+  private armoryDeploying = false;
   private prevCo2SwappingMs = 0;
   private replayFreeCamInitialized = false;
   private readonly replayFreeCamQ2: Vec3 = [0, 0, 128];
@@ -704,8 +727,12 @@ class Dp3WebApp {
     this.engine.scene.add(this.pickups.group);
     this.engine.scene.add(this.droppedGear.group);
     this.engine.attachWorldEntities(this.worldEntities);
-    this.fpRig = createFirstPersonMarkerRig();
-    this.engine.camera.add(this.fpRig.root);
+    this.fpRig = createFirstPersonMarkerRig('blue', {
+      finish: this.settings.armoryFinish,
+      visualStyle: this.settings.weaponStyle,
+      showGloves: true,
+    });
+    this.engine.attachViewmodel(this.fpRig.root);
     this.fpRig.setMarker('autococker', 'chrome');
     this.combatFeedback.mount(this.hudEl, this.hitmarkerEl);
     this.objectiveHud.mount(this.hudEl);
@@ -723,6 +750,15 @@ class Dp3WebApp {
         if (!this.isIntermissionVoteActive()) {
           this.requestRawPointerLock();
         }
+      },
+      onOpenArmory: () => {
+        this.openArmoryBench();
+      },
+      onArmoryFinishChange: (finishId) => {
+        this.applyArmoryFinish(finishId);
+      },
+      onWeaponStyleChange: (style) => {
+        this.applyWeaponStyle(style);
       },
       replays: {
         onRefreshDemos: () => {
@@ -745,6 +781,70 @@ class Dp3WebApp {
       },
     });
     this.lobbyMenu.mount(this.lobbyEl);
+    this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
+
+    this.armoryBench = new ArmoryBenchController({
+      initialMarker: this.activeMarker,
+      initialBarrel: this.activeBarrel,
+      initialFinish: this.settings.armoryFinish,
+      initialTeamColor: this.fpTeamColor ?? 'blue',
+      initialVisualStyle: this.settings.weaponStyle,
+      getMountRoot: () => this.lobbyMenu.getArmoryBenchMountRoot(),
+      onLoadoutChange: (st) => {
+        let changedSettings = false;
+        if (st.finish !== this.settings.armoryFinish) {
+          this.settings.armoryFinish = st.finish;
+          this.fpRig.setFinish?.(st.finish);
+          changedSettings = true;
+        }
+        if (st.visualStyle !== this.settings.weaponStyle) {
+          this.settings.weaponStyle = st.visualStyle;
+          this.fpRig.setVisualStyle?.(st.visualStyle);
+          changedSettings = true;
+        }
+        if (changedSettings) {
+          this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
+          saveSettings(this.settings);
+        }
+        if (!this.joinedRoomId) {
+          this.activeMarker = st.marker;
+          this.activeBarrel = st.barrel;
+          this.fpRig.setMarker(st.marker, st.barrel);
+        } else if (st.marker !== this.activeMarker) {
+          this.selectMarker(st.marker);
+        }
+      },
+      onBenchAction: (action) => {
+        this.sound.unlock();
+        const curMarker = this.armoryBench.getState().marker;
+        if (action === 'fire') {
+          this.sound.playMarkerShot(curMarker);
+        } else if (action === 'pump') {
+          this.sound.playMarkerEquip('pgp');
+        } else if (action === 'co2_swap') {
+          this.sound.playPickup('co2');
+        } else if (action === 'paint_splash') {
+          this.sound.playSplat(true, 1.5);
+        } else if (action === 'inspect') {
+          this.sound.playMarkerEquip(curMarker);
+        }
+      },
+      onDeploy: () => {
+        this.armoryDeploying = true;
+        this.armoryBench.close();
+        this.armoryDeploying = false;
+        this.playBtn.click();
+      },
+      onClose: () => {
+        this.engine.setArmoryRenderOverride(null);
+        this.clearArmoryQueryFromUrl();
+        if (!this.armoryDeploying) {
+          this.lobbyEl.classList.remove('hidden');
+          this.renderRoomsListIfDirty();
+          this.syncPauseTeamSwitchBar();
+        }
+      },
+    });
 
     this.chatHud = new ChatHudController({
       onSend: (scope, text) => {
@@ -1185,16 +1285,73 @@ class Dp3WebApp {
       const room = params.get('room')?.trim() || null;
       const map = params.get('map')?.trim() || null;
       const modeRaw = params.get('mode')?.trim().toLowerCase();
+      const armoryRaw = params.get('armory')?.trim().toLowerCase();
       this.inviteRoomId = room && /^[A-Za-z0-9_-]{1,32}$/.test(room) ? room : null;
       this.inviteMapName = map && /^[A-Za-z0-9_-]{1,32}$/.test(map) ? map : null;
       this.inviteMode = modeRaw && isGameMode(modeRaw) ? modeRaw : null;
       this.pendingDemoDeepLink = parseDemoDeepLink(window.location.search);
+      this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
     } catch {
       this.inviteRoomId = null;
       this.inviteMapName = null;
       this.inviteMode = null;
       this.pendingDemoDeepLink = null;
+      this.pendingArmoryDeepLink = false;
     }
+  }
+
+  private clearArmoryQueryFromUrl(): void {
+    try {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.has('armory')) return;
+      url.searchParams.delete('armory');
+      window.history.replaceState(null, '', url.pathname + url.search);
+    } catch {
+      // Ignore history restrictions
+    }
+  }
+
+  private applyArmoryFinish(finishId: string): void {
+    if (!isAnodizedFinishId(finishId)) return;
+    this.settings.armoryFinish = finishId;
+    this.fpRig.setFinish?.(finishId);
+    this.armoryBench.setFinish(finishId);
+    this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
+    saveSettings(this.settings);
+  }
+
+  private applyWeaponStyle(style: FirstPersonVisualStyle): void {
+    if (!isWeaponVisualStyle(style)) return;
+    this.settings.weaponStyle = style;
+    this.fpRig.setVisualStyle?.(style);
+    this.armoryBench.setVisualStyle(style);
+    this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
+    saveSettings(this.settings);
+  }
+
+  private openArmoryBench(): void {
+    if (this.armoryBench.isOpen()) return;
+    this.sound.unlock();
+    this.dp2Console.close();
+    this.chatHud.closeInput();
+    this.keys.clear();
+    this.mouseDown = false;
+    this.mouse2Down = false;
+    if (this.pointerLocked) {
+      this.suppressLobbyOnPointerUnlock = true;
+      document.exitPointerLock?.();
+    }
+    this.lobbyEl.classList.add('hidden');
+    this.armoryBench.open({
+      marker: this.activeMarker,
+      barrel: this.activeBarrel,
+      finish: this.settings.armoryFinish,
+      teamColor: this.fpTeamColor ?? 'blue',
+      visualStyle: this.settings.weaponStyle,
+    });
+    this.engine.setArmoryRenderOverride((renderer) => {
+      this.armoryBench.render(renderer, this.cachedViewportW, this.cachedViewportH);
+    });
   }
 
   private clearDemoQueryFromUrl(): void {
@@ -1825,6 +1982,10 @@ class Dp3WebApp {
     if (deepLink) {
       await this.launchDemoDeepLink(deepLink);
     } else {
+      if (this.pendingArmoryDeepLink) {
+        this.pendingArmoryDeepLink = false;
+        this.openArmoryBench();
+      }
       const invitedEntry = this.inviteMapName
         ? this.catalog.find((m) => m.name.toLowerCase() === this.inviteMapName!.toLowerCase())
         : undefined;
@@ -2187,6 +2348,11 @@ class Dp3WebApp {
     const nextPitch = this.pitch - dy * this.mouseSensRad;
     this.pitch = nextPitch < -1.46 ? -1.46 : nextPitch > 1.46 ? 1.46 : nextPitch;
     this.cameraJuice.pushMouseDelta(dx, dy);
+    const swayScale =
+      this.settings.cameraFeel === 'pure_q2' ? 0 : this.settings.cameraFeel === 'subtle' ? 0.5 : 1.0;
+    if (swayScale > 0) {
+      this.fpRig.pushLookDelta?.(dx * swayScale, dy * swayScale);
+    }
   }
 
   private hideGrenadeCookHud(): void {
@@ -2804,7 +2970,8 @@ class Dp3WebApp {
           this.isIntermissionVoteActive() ||
           this.dp2Console.isOpen() ||
           this.chatHud.isTyping() ||
-          this.demoStudio.isReplaying()
+          this.demoStudio.isReplaying() ||
+          this.armoryBench.isOpen()
         ) {
           this.suppressLobbyOnPointerUnlock = false;
         } else {
@@ -2833,7 +3000,7 @@ class Dp3WebApp {
     });
 
     this.canvas.addEventListener('mousedown', (e) => {
-      if (this.dp2Console.isOpen() || this.chatHud.isTyping()) return;
+      if (this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench.isOpen()) return;
       if (this.demoStudio.isReplaying()) {
         if (e.button === 0 && this.demoStudio.player.getState().povMode === 'free') {
           this.replayDragLooking = true;
@@ -2887,7 +3054,7 @@ class Dp3WebApp {
     // High-polling 1000Hz-8000Hz gaming mouse support via pointerrawupdate + getCoalescedEvents!
     if ('onpointerrawupdate' in window) {
       window.addEventListener('pointerrawupdate', (ev) => {
-        if (!this.pointerLocked || this.dp2Console.isOpen() || this.chatHud.isTyping()) return;
+        if (!this.pointerLocked || this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench.isOpen()) return;
         this.usingRawPointer = true;
         const pe = ev as PointerEvent;
         const coalesced = pe.getCoalescedEvents?.();
@@ -2914,7 +3081,7 @@ class Dp3WebApp {
         }
         return;
       }
-      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen() || this.chatHud.isTyping()) return;
+      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench.isOpen()) return;
       this.applyMouseDelta(e.movementX, e.movementY);
     });
 
@@ -2927,7 +3094,8 @@ class Dp3WebApp {
           !this.joinedRoomId ||
           this.dp2Console.isOpen() ||
           this.chatHud.isTyping() ||
-          this.demoStudio.isReplaying()
+          this.demoStudio.isReplaying() ||
+          this.armoryBench.isOpen()
         ) {
           return;
         }
@@ -2949,7 +3117,7 @@ class Dp3WebApp {
     );
 
     window.addEventListener('keydown', (e) => {
-      if (this.dp2Console.isOpen()) return;
+      if (this.dp2Console.isOpen() || this.armoryBench.isOpen()) return;
       if (this.chatHud.isTyping()) {
         this.chatHud.handleKeyDown(e);
         return;
@@ -3062,6 +3230,17 @@ class Dp3WebApp {
         if (this.lastAliveState) {
           this.visor.triggerWipe();
           this.fpRig.triggerVisorWipe?.();
+        }
+      } else if (
+        e.code === 'KeyF' &&
+        !e.repeat &&
+        this.joinedRoomId &&
+        this.lobbyEl.classList.contains('hidden') &&
+        !this.isIntermissionVoteActive() &&
+        !this.isCurrentlySpectating()
+      ) {
+        if (this.lastAliveState) {
+          this.fpRig.triggerInspect?.();
         }
       } else if (
         e.code === 'KeyG' &&
@@ -3497,6 +3676,7 @@ class Dp3WebApp {
       if (sp.hitPlayerId) {
         if (sp.hitPlayerId === this.playerId) {
           this.visor.addSplash(sp.color);
+          this.fpRig.addPaintSplash?.(sp.color, 0.85);
         } else {
           const hitRem = this.remotes.get(sp.hitPlayerId);
           if (hitRem) {
@@ -3589,6 +3769,7 @@ class Dp3WebApp {
       if (this.lastRoundNumber > 0 && snap.roundNumber !== this.lastRoundNumber) {
         this.needsSpawnYawSync = true;
         this.visor.clear();
+        this.fpRig.clearPaintSplash?.();
         this.combatFeedback.resetStreak();
         this.cameraJuice.resetSprings();
         this.cancelGrenadeCook();
@@ -3613,6 +3794,7 @@ class Dp3WebApp {
       if (justRespawned) {
         this.needsSpawnYawSync = true;
         this.visor.clear();
+        this.fpRig.clearPaintSplash?.();
         this.combatFeedback.resetStreak();
         this.cameraJuice.resetSprings();
         this.cancelGrenadeCook();
@@ -4600,6 +4782,15 @@ class Dp3WebApp {
       this.localRapidHeat = Math.max(0, this.localRapidHeat - dtSec * 0.55);
     }
 
+    // Wave 3: Interactive 3D WebGPU Armory Gun Bench branch (zero combat tick overhead while inspecting!)
+    if (this.armoryBench.isOpen()) {
+      this.armoryBench.update(dtSec);
+      this.engine.render();
+      this.captureStudio.captureIfArmed(this.canvas, `armory_${this.armoryBench.getState().marker}`);
+      requestAnimationFrame((t) => this.frameLoop(t));
+      return;
+    }
+
     // Lane L: Scrubbable Demo Replay branch (zero live net input while replaying!)
     if (this.demoStudio.isReplaying()) {
       this.renderReplayFrame(dtSec, nowPerfMs);
@@ -4679,6 +4870,7 @@ class Dp3WebApp {
           if (impactSpeedMps >= 1.0) {
             this.sound.playLanding(impactSpeedMps);
             this.cameraJuice.notifyLanding(impactSpeedMps);
+            this.fpRig.notifyLanding?.(impactSpeedMps);
           }
           this.localStrideDist = 0;
           this.prevLocalAirVz = 0;
@@ -4769,8 +4961,16 @@ class Dp3WebApp {
       this.updateDynamicCrosshair(dtSec, speed2d);
 
       this.fpRig.root.visible = true;
-      this.fpRig.update(dtSec, speed2d, this.localPmove.onGround, this.localPmove.ducked);
-      applyViewmodelJuice(this.fpRig.root, juiceOut);
+      const lateralMps = (this.localPmove.velocity[0] * sy - this.localPmove.velocity[1] * cy) * Q2_TO_M;
+      this.fpRig.setAmmoRatio?.(me.ammo / Math.max(1, me.hopperMax));
+      this.fpRig.update(
+        dtSec,
+        speed2d,
+        this.localPmove.onGround,
+        this.localPmove.ducked,
+        this.localPmove.crouchSliding,
+        lateralMps,
+      );
 
       // Drive Lane 3 Smoked Live Hopper paintball drain & spring slosh (zero allocs!)
       const safeDt = Math.max(dtSec, 1 / 360);

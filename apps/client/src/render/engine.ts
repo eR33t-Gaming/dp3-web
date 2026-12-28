@@ -248,11 +248,17 @@ function isNonShadowMaterial(material: THREE.Material | THREE.Material[] | null 
 export class Dp3WebGpuEngine {
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
+  readonly viewmodelScene = new THREE.Scene();
+  readonly viewmodelCamera: THREE.PerspectiveCamera;
   readonly renderer: WebGPURenderer;
   readonly sunLight: THREE.DirectionalLight;
   readonly hemiLight: THREE.HemisphereLight;
   readonly fillLight: THREE.DirectionalLight;
   readonly viewmodelLight: THREE.PointLight;
+  readonly viewmodelSunLight: THREE.DirectionalLight;
+  readonly viewmodelHemiLight: THREE.HemisphereLight;
+  readonly viewmodelKeyLight: THREE.DirectionalLight;
+  readonly viewmodelRimLight: THREE.DirectionalLight;
 
   backendLabel: 'WebGPU' | 'WebGL2' = 'WebGPU';
   // Default to ultra-crisp 180Hz+ ESPORTS WebGPU (Neutral tone mapping, direct MSAA, 0 post latency!)
@@ -320,15 +326,54 @@ export class Dp3WebGpuEngine {
   private readonly tmpCenter = new THREE.Vector3();
   private readonly tmpSunDir = new THREE.Vector3();
   private readonly tmpZeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
+  private readonly tmpInvCamQuat = new THREE.Quaternion();
+  private readonly tmpVmSunDir = new THREE.Vector3();
+
+  // Dedicated 62° no-clip viewmodel overlay & studio Gun Bench override
+  private viewmodelRoot: THREE.Object3D | null = null;
+  private armoryRenderOverride: ((renderer: WebGPURenderer) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
-    this.camera = new THREE.PerspectiveCamera(98, window.innerWidth / window.innerHeight, 0.06, 440);
+    const aspect =
+      typeof window !== 'undefined' && window.innerHeight > 0
+        ? window.innerWidth / window.innerHeight
+        : 16 / 9;
+    this.camera = new THREE.PerspectiveCamera(98, aspect, 0.06, 440);
     this.camera.userData.dp3NoDynamicShadow = true;
     this.camera.userData.dp3NoReflection = true;
     this.scene.add(this.camera);
 
-    // Subtle camera-local studio key light: gives first-person markers crisp metallic highlights
-    // even under dark night skies (`pbcup`, `midnight2`) with zero impact beyond 1.55m & zero shadow cost!
+    // Dedicated 62° no-clip first-person viewmodel overlay camera & 3-point studio lighting
+    this.viewmodelCamera = new THREE.PerspectiveCamera(62, aspect, 0.01, 6.0);
+    this.viewmodelScene.add(this.viewmodelCamera);
+
+    this.viewmodelHemiLight = new THREE.HemisphereLight(
+      LOOK_PACKS.default.hemiSkyColor,
+      LOOK_PACKS.default.hemiGroundColor,
+      LOOK_PACKS.default.hemiIntensity * 0.92,
+    );
+    this.viewmodelScene.add(this.viewmodelHemiLight);
+
+    this.viewmodelSunLight = new THREE.DirectionalLight(
+      LOOK_PACKS.default.sunColor,
+      Math.max(1.25, LOOK_PACKS.default.sunIntensity * 0.85),
+    );
+    this.viewmodelSunLight.position.set(1.4, 2.2, 1.1);
+    this.viewmodelSunLight.castShadow = false;
+    this.viewmodelScene.add(this.viewmodelSunLight);
+
+    // Warm overhead-right studio key + cool edge rim so CNC anodized milling & chrome gleam even on night maps
+    this.viewmodelKeyLight = new THREE.DirectionalLight(0xfff4e6, 0.88);
+    this.viewmodelKeyLight.position.set(1.15, 1.35, 0.85);
+    this.viewmodelKeyLight.castShadow = false;
+    this.viewmodelScene.add(this.viewmodelKeyLight);
+
+    this.viewmodelRimLight = new THREE.DirectionalLight(0x9ed4ff, 0.68);
+    this.viewmodelRimLight.position.set(-1.35, 0.72, -1.25);
+    this.viewmodelRimLight.castShadow = false;
+    this.viewmodelScene.add(this.viewmodelRimLight);
+
+    // Legacy camera-local light retained for LookPack compatibility
     this.viewmodelLight = new THREE.PointLight(0xe4f1ff, 2.4, 1.55, 2.0);
     this.viewmodelLight.position.set(0.32, 0.28, -0.1);
     this.viewmodelLight.castShadow = false;
@@ -1286,6 +1331,60 @@ export class Dp3WebGpuEngine {
     }
   }
 
+  /**
+   * Attaches a first-person marker rig root to the dedicated 62° no-clip viewmodel overlay scene
+   * so guns NEVER clip into walls or suffer fish-eye distortion at 105°–120° competitive world FOV!
+   */
+  attachViewmodel(root: THREE.Object3D): void {
+    root.removeFromParent();
+    this.viewmodelCamera.add(root);
+    this.viewmodelRoot = root;
+  }
+
+  /** Sets the dedicated viewmodel overlay FOV in degrees (clamped `50..85`, default `62`). */
+  setViewmodelFov(fovDeg: number): void {
+    const safe = Number.isFinite(fovDeg) ? fovDeg : 62;
+    const clamped = Math.max(50, Math.min(85, safe));
+    if (Math.abs(this.viewmodelCamera.fov - clamped) > 0.05) {
+      this.viewmodelCamera.fov = clamped;
+      this.viewmodelCamera.updateProjectionMatrix();
+    }
+  }
+
+  /**
+   * Registers or clears a fullscreen studio render override (used by `ArmoryBenchController`
+   * to render the 360° Gun Bench directly through this `WebGPURenderer` when open!).
+   */
+  setArmoryRenderOverride(cb: ((renderer: WebGPURenderer) => void) | null): void {
+    this.armoryRenderOverride = cb;
+  }
+
+  private syncViewmodelOverlayLights(): void {
+    // Sync real map sun compass direction into viewmodel camera space (zero allocations!)
+    this.tmpInvCamQuat.copy(this.camera.quaternion).invert();
+    this.tmpVmSunDir.copy(this.tmpSunDir);
+    if (this.tmpVmSunDir.lengthSq() < 1e-6) {
+      this.tmpVmSunDir.set(0.56, 0.72, 0.41).normalize();
+    }
+    this.tmpVmSunDir.applyQuaternion(this.tmpInvCamQuat).normalize();
+    this.viewmodelSunLight.position.copy(this.tmpVmSunDir).multiplyScalar(3.0);
+    this.viewmodelSunLight.color.copy(this.sunLight.color);
+    this.viewmodelSunLight.intensity = Math.max(1.15, Math.min(2.6, this.sunLight.intensity * 0.85));
+
+    // Sync sky/ground hemisphere bounce & live IBL environment cubemap
+    this.viewmodelHemiLight.color.copy(this.hemiLight.color);
+    this.viewmodelHemiLight.groundColor.copy(this.hemiLight.groundColor);
+    this.viewmodelHemiLight.intensity = Math.max(0.55, this.hemiLight.intensity * 0.92);
+
+    this.viewmodelKeyLight.color.copy(this.viewmodelLight.color);
+    this.viewmodelKeyLight.intensity = Math.max(0.65, Math.min(1.45, this.viewmodelLight.intensity * 0.36));
+
+    if (this.viewmodelScene.environment !== this.scene.environment) {
+      this.viewmodelScene.environment = this.scene.environment;
+    }
+    this.viewmodelScene.environmentIntensity = Math.max(0.75, this.scene.environmentIntensity || 1.0);
+  }
+
   private createLiveHillaireSkyDome(): THREE.Mesh {
     const skyTexNode = texture(this.hillaireSky.skyViewTexture);
     const uSunDir = uniform(this.hillaireSky.sunDirection);
@@ -1484,6 +1583,7 @@ export class Dp3WebGpuEngine {
 
     this.syncFogForPreset();
     this.syncReflectivePreset();
+    this.syncViewmodelOverlayLights();
     this.bakeStaticShadows();
   }
 
@@ -1579,6 +1679,13 @@ export class Dp3WebGpuEngine {
    * - `ULTRA` / `ULTRA+GTAO`: throttled actor scan + dynamic shadows + reflections + Bloom/GTAO/froxels.
    */
   render(): void {
+    // Fullscreen Gun Bench / Armory studio override bypasses world passes cleanly
+    if (this.armoryRenderOverride) {
+      this.armoryRenderOverride(this.renderer);
+      this.lastFrameDrawCalls = this.renderer.info?.render?.drawCalls ?? 0;
+      return;
+    }
+
     if (this.intermissionCamera?.active) {
       this.camera.position.copy(this.intermissionCamera.positionThree);
       this.camera.quaternion.copy(this.intermissionCamera.quaternion);
@@ -1692,7 +1799,21 @@ export class Dp3WebGpuEngine {
       this.renderer.render(this.scene, this.camera);
     }
 
-    this.lastFrameDrawCalls = this.renderer.info?.render?.drawCalls ?? 0;
+    let drawCalls = this.renderer.info?.render?.drawCalls ?? 0;
+
+    // 62° No-Clip Viewmodel Overlay Pass (depth-clear only; zero wall clipping at any world FOV!)
+    if (this.viewmodelRoot && this.viewmodelRoot.visible) {
+      this.syncViewmodelOverlayLights();
+      const prevAutoClear = this.renderer.autoClear;
+      this.renderer.autoClear = false;
+      this.renderer.clearDepth();
+      this.renderer.render(this.viewmodelScene, this.viewmodelCamera);
+      this.renderer.autoClear = prevAutoClear;
+      const afterVm = this.renderer.info?.render?.drawCalls ?? 0;
+      drawCalls = afterVm >= drawCalls ? afterVm : drawCalls + afterVm;
+    }
+
+    this.lastFrameDrawCalls = drawCalls;
   }
 
   /**
@@ -1707,6 +1828,10 @@ export class Dp3WebGpuEngine {
     if (typeof rendererWithCompile.compileAsync !== 'function') return false;
     try {
       await rendererWithCompile.compileAsync(this.scene, this.camera);
+      if (this.viewmodelRoot) {
+        this.syncViewmodelOverlayLights();
+        await rendererWithCompile.compileAsync(this.viewmodelScene, this.viewmodelCamera);
+      }
       return true;
     } catch (err) {
       console.warn('[DP3 Warmup compileAsync skipped]', err);
@@ -1724,8 +1849,14 @@ export class Dp3WebGpuEngine {
   }
 
   private onResize(): void {
-    this.camera.aspect = window.innerWidth / window.innerHeight;
+    const aspect =
+      typeof window !== 'undefined' && window.innerHeight > 0
+        ? window.innerWidth / window.innerHeight
+        : 16 / 9;
+    this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
+    this.viewmodelCamera.aspect = aspect;
+    this.viewmodelCamera.updateProjectionMatrix();
     this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
   }
