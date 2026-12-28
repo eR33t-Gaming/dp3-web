@@ -18,9 +18,12 @@ import {
   GameMode,
   GrenadeEvent,
   GrenadeEventKind,
+  HIT_ZONE_LIST,
+  HitZone,
   MapVoteState,
   PlayerInputPacket,
   ProjectileKind,
+  ScrimState,
   SpectateMode,
   WorldSnapshot,
 } from './protocol.js';
@@ -159,6 +162,13 @@ const SPLAT_SURFACE_TO_IDX: Record<SplatSurface, number> = {
   wood_plank: 7,
   wood_solid: 8,
 };
+const HIT_ZONE_TO_IDX: Record<HitZone, number> = {
+  head: 0,
+  torso: 1,
+  arm_l: 2,
+  arm_r: 3,
+  leg: 4,
+};
 
 export interface RosterSlotMeta {
   slot: number;
@@ -195,6 +205,7 @@ export interface BinaryDecodeContext {
   matchOver?: boolean;
   voteState?: MapVoteState | null;
   mvpId?: string | null;
+  scrim?: ScrimState;
 }
 
 function clampI16(v: number): number {
@@ -375,12 +386,20 @@ export function encodeBinarySnapshot(
   const is4Team =
     snap.activeTeamCount === 4 || snap.scores[3] !== undefined || snap.scores[4] !== undefined;
 
+  let splatExtraBytes = 0;
+  for (let i = 0; i < sCount; i++) {
+    if (splats[i].hitZone !== undefined) {
+      splatExtraBytes += 4;
+    }
+  }
+
   const byteLen =
     40 +
     pCount * 41 +
     bCount * 26 +
     fCount * 16 +
     sCount * 25 +
+    splatExtraBytes +
     gCount * 17 +
     smCount * 25 +
     plCount * 43 +
@@ -522,17 +541,19 @@ export function encodeBinarySnapshot(
     dv.setFloat32(off, f.origin[2], true); off += 4;
   }
 
-  // Splats: 25 bytes each
+  // Splats: 25 bytes each (+4 bytes when hitZone is present)
   for (let i = 0; i < sCount; i++) {
     const s = splats[i];
     dv.setUint32(off, s.id >>> 0, true); off += 4;
     const hitSlot = s.hitPlayerId ? (playerIdToSlot.get(s.hitPlayerId) ?? 0) : 0;
     const shooterSlot = s.shooterId ? (playerIdToSlot.get(s.shooterId) ?? 0) : 0;
     const hasShooter = shooterSlot > 0 && shooterSlot <= 255;
+    const hasHitZone = s.hitZone !== undefined;
     let cf = COLOR_TO_IDX[s.color] & 0x0f;
     if (hitSlot > 0) cf |= 0x10;
     if (s.grenadeBurst) cf |= 0x20;
     if (hasShooter) cf |= 0x40;
+    if (hasHitZone) cf |= 0x80;
     dv.setUint8(off++, cf);
     dv.setUint8(off++, Math.min(255, Math.round(s.radius * 4)));
     dv.setUint16(off, hitSlot, true); off += 2;
@@ -545,6 +566,13 @@ export function encodeBinarySnapshot(
     dv.setUint8(off++, hasShooter ? shooterSlot : 0);
     const surfIdx = s.surface !== undefined ? (SPLAT_SURFACE_TO_IDX[s.surface] ?? 0) : 0xff;
     dv.setUint8(off++, surfIdx);
+    if (hasHitZone) {
+      dv.setUint8(off++, HIT_ZONE_TO_IDX[s.hitZone!] ?? 1);
+      const lo = s.hitLocalOffset;
+      dv.setInt8(off++, clampI8((lo ? lo[0] : 0) * 2));
+      dv.setInt8(off++, clampI8((lo ? lo[1] : 0) * 2));
+      dv.setInt8(off++, clampI8((lo ? lo[2] : 0) * 2));
+    }
   }
 
   // Grenade events: 17 bytes each
@@ -740,12 +768,25 @@ export function decodeBinarySnapshot(
   const plCount = dv.getUint8(38);
   const shCount = dv.getUint8(39);
 
+  const splatStartOff = 40 + pCount * 41 + bCount * 26 + fCount * 16;
+  if (byteLen < splatStartOff + sCount * 25) {
+    return base;
+  }
+  let scanOff = splatStartOff;
+  for (let i = 0; i < sCount; i++) {
+    if (scanOff + 25 > byteLen) {
+      return base;
+    }
+    const cf = dv.getUint8(scanOff + 4);
+    const splatSize = (cf & 0x80) !== 0 ? 29 : 25;
+    if (scanOff + splatSize > byteLen) {
+      return base;
+    }
+    scanOff += splatSize;
+  }
+
   const expectedBaseLen =
-    40 +
-    pCount * 41 +
-    bCount * 26 +
-    fCount * 16 +
-    sCount * 25 +
+    scanOff +
     gCount * 17 +
     smCount * 25 +
     plCount * 43 +
@@ -843,6 +884,11 @@ export function decodeBinarySnapshot(
   }
   if (ctx.mvpId !== undefined) {
     base.mvpId = ctx.mvpId;
+  }
+  if (ctx.scrim !== undefined) {
+    base.scrim = ctx.scrim;
+  } else if (base.scrim !== undefined) {
+    delete base.scrim;
   }
 
   // Reuse player array entries to eliminate per-frame GC
@@ -1051,6 +1097,16 @@ export function decodeBinarySnapshot(
     const nz = dv.getInt8(off++) / 127;
     const shooterSlot = dv.getUint8(off++);
     const surfIdx = dv.getUint8(off++);
+    let hitZone: HitZone | undefined;
+    let hitLocalOffset: [number, number, number] | undefined;
+    if ((cf & 0x80) !== 0) {
+      const hzIdx = dv.getUint8(off++);
+      hitZone = HIT_ZONE_LIST[hzIdx] ?? 'torso';
+      const lf = dv.getInt8(off++) * 0.5;
+      const lr = dv.getInt8(off++) * 0.5;
+      const lu = dv.getInt8(off++) * 0.5;
+      hitLocalOffset = [lf, lr, lu];
+    }
     base.splats.push({
       id,
       color: COLOR_LIST[cf & 0x0f] ?? 'blue',
@@ -1061,6 +1117,7 @@ export function decodeBinarySnapshot(
       shooterId: (cf & 0x40) !== 0 && shooterSlot > 0 ? (ctx.slotToPlayer.get(shooterSlot)?.id ?? `slot_${shooterSlot}`) : undefined,
       grenadeBurst: (cf & 0x20) !== 0 ? true : undefined,
       surface: surfIdx !== 0xff ? (SPLAT_SURFACE_LIST[surfIdx] ?? 'default') : undefined,
+      ...(hitZone !== undefined ? { hitZone, hitLocalOffset } : {}),
     });
   }
 

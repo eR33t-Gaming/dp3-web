@@ -212,6 +212,15 @@ export interface FlagSnapshot {
   carrierId: string | null;
 }
 
+export type HitZone = 'head' | 'torso' | 'arm_l' | 'arm_r' | 'leg';
+export const HIT_ZONE_LIST: readonly HitZone[] = Object.freeze([
+  'head',
+  'torso',
+  'arm_l',
+  'arm_r',
+  'leg',
+]);
+
 export interface SplatEvent {
   id: number;
   origin: Vec3;
@@ -222,6 +231,8 @@ export interface SplatEvent {
   shooterId?: string;
   grenadeBurst?: boolean;
   surface?: SplatSurface;
+  hitZone?: HitZone;
+  hitLocalOffset?: Vec3;
 }
 
 export interface ShotEvent {
@@ -284,12 +295,35 @@ export interface KillFeedEvent {
   timestampMs: number;
 }
 
+export type ScrimPhase = 'warmup' | 'live' | 'halftime' | 'complete';
+
+export interface ScrimState {
+  isScrim: boolean;
+  slug?: string;
+  hostPlayerId?: string | null;
+  botsEnabled: boolean;
+  teamsLocked: boolean;
+  readyRequired: boolean;
+  readyPlayerIds: string[];
+  halftimeAtScore?: number;
+  halftimeSwapped?: boolean;
+  phase: ScrimPhase;
+}
+
+export const SCRIM_SLUG_RE = /^[a-z0-9-]{2,32}$/;
+
+export function normalizeScrimSlug(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  return SCRIM_SLUG_RE.test(cleaned) ? cleaned : null;
+}
+
 export interface AnnouncementEvent {
   id: number;
   text: string;
   accent: TeamColor | 'neutral';
   timestampMs: number;
-  kind?: 'flag' | 'round' | 'pickup' | 'grenade' | 'vote';
+  kind?: 'flag' | 'round' | 'pickup' | 'grenade' | 'vote' | 'scrim';
   pickupKind?: PickupKind;
   flagAction?: 'grab' | 'capture' | 'return';
   actorId?: string;
@@ -313,6 +347,7 @@ export interface RoomSummary {
   joinQuery?: string;
   humans?: string[];
   settings: RoomSettings;
+  scrim?: ScrimState;
 }
 
 export interface MapCatalogEntry {
@@ -324,6 +359,7 @@ export interface MapCatalogEntry {
   teamColors: TeamColorsMap;
   hasRemasteredMat: boolean;
   recommendedSky?: string;
+  tags?: string[];
   /** Resolved once from the server's read-only mount. Older servers omit this. */
   assets?: {
     globalMaterials: boolean;
@@ -369,10 +405,21 @@ export interface WorldSnapshot {
   rooms: RoomSummary[];
   pickupMask?: number[];
   settings?: RoomSettings;
+  scrim?: ScrimState;
 }
 
 export type ClientMessage =
-  | { type: 'join'; name: string; roomId?: string; mapName?: string; mode?: GameMode; binary?: boolean }
+  | {
+      type: 'join';
+      name: string;
+      roomId?: string;
+      mapName?: string;
+      mode?: GameMode;
+      binary?: boolean;
+      scrimSlug?: string;
+      createNew?: boolean;
+    }
+  | { type: 'leave_room' }
   | { type: 'input'; input: PlayerInputPacket }
   | { type: 'switch_marker'; marker: MarkerId }
   | { type: 'switch_team' }
@@ -382,6 +429,18 @@ export type ClientMessage =
   | { type: 'empty_co2' }
   | { type: 'switch_map'; mapName: string; mode?: GameMode }
   | { type: 'create_room'; mapName: string; mode: GameMode }
+  | { type: 'create_scrim'; slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }
+  | { type: 'scrim_ready'; ready: boolean }
+  | {
+      type: 'scrim_config';
+      botsEnabled?: boolean;
+      teamsLocked?: boolean;
+      readyRequired?: boolean;
+      halftimeAtScore?: number;
+      swapSides?: boolean;
+      startNow?: boolean;
+      resetWarmup?: boolean;
+    }
   | { type: 'update_settings'; settings: Partial<RoomSettings> }
   | { type: 'spectate_cycle'; dir?: 1 | -1 }
   | { type: 'spectate_mode'; mode?: SpectateMode }
@@ -420,6 +479,7 @@ export type ServerMessage =
       settings: RoomSettings;
       maps: MapCatalogEntry[];
       rooms: RoomSummary[];
+      scrim?: ScrimState;
     }
   | {
       type: 'meta';
@@ -445,6 +505,7 @@ export type ServerMessage =
       pickupMask?: number[];
       matchOver?: boolean;
       voteState?: MapVoteState | null;
+      scrim?: ScrimState;
     }
   | { type: 'snapshot'; snapshot: WorldSnapshot }
   | { type: 'chat'; event: ChatMessageEvent }

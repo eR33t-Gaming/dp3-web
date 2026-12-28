@@ -4,12 +4,14 @@ import {
   ClientMessage,
   DEFAULT_ROOM_SETTINGS,
   DropItemKind,
+  GameMode,
   MapVoteState,
   OP_BINARY_PONG,
   OP_BINARY_SNAPSHOT,
   OP_SERVER_PING,
   PlayerInputPacket,
   RoomSettings,
+  ScrimState,
   ServerMessage,
   SpectateMode,
   TeamId,
@@ -50,6 +52,8 @@ export class Dp3NetClient {
   private ws: WebSocket | null = null;
   private pingTimer: number | null = null;
   private warmupPingTimer: number | null = null;
+  private pendingJoinMsg: Extract<ClientMessage, { type: 'join' }> | null = null;
+  private pendingCreateScrimMsg: Extract<ClientMessage, { type: 'create_scrim' }> | null = null;
 
   rttMs = 0;
   jitterMs = 2;
@@ -81,6 +85,7 @@ export class Dp3NetClient {
     matchOver: false,
     voteState: null,
     mvpId: null,
+    scrim: undefined,
   };
 
   private readonly pooledSnap: WorldSnapshot = {
@@ -114,6 +119,7 @@ export class Dp3NetClient {
     shotEvents: [],
     matchOver: false,
     voteState: null,
+    scrim: undefined,
     kills: [],
     announcements: [],
     rooms: [],
@@ -190,6 +196,42 @@ export class Dp3NetClient {
     this.send({ type: 'empty_co2' });
   }
 
+  isConnected(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  createScrim(opts?: { slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }): void {
+    this.send({
+      type: 'create_scrim',
+      ...(opts?.slug ? { slug: opts.slug } : {}),
+      ...(opts?.mapName ? { mapName: opts.mapName } : {}),
+      ...(opts?.mode ? { mode: opts.mode } : {}),
+      ...(opts?.botsEnabled !== undefined ? { botsEnabled: opts.botsEnabled } : {}),
+    });
+  }
+
+  setScrimReady(ready: boolean): void {
+    this.send({ type: 'scrim_ready', ready: Boolean(ready) });
+  }
+
+  updateScrimConfig(patch: {
+    botsEnabled?: boolean;
+    teamsLocked?: boolean;
+    readyRequired?: boolean;
+    halftimeAtScore?: number;
+    swapSides?: boolean;
+    startNow?: boolean;
+    resetWarmup?: boolean;
+  }): void {
+    this.send({ type: 'scrim_config', ...patch });
+  }
+
+  leaveRoom(): void {
+    this.pendingJoinMsg = null;
+    this.pendingCreateScrimMsg = null;
+    this.send({ type: 'leave_room' });
+  }
+
   private sendPing(): void {
     const now = performance.now();
     if (this.binaryActive) {
@@ -213,6 +255,16 @@ export class Dp3NetClient {
       this.snapWindowStartMs = now;
       this.lastSnapArrivalMs = 0;
       this.listeners.onOpen();
+      if (this.pendingJoinMsg) {
+        const queued = this.pendingJoinMsg;
+        this.pendingJoinMsg = null;
+        this.send(queued);
+      }
+      if (this.pendingCreateScrimMsg) {
+        const queuedScrim = this.pendingCreateScrimMsg;
+        this.pendingCreateScrimMsg = null;
+        this.send(queuedScrim);
+      }
       this.sendPing();
       this.pingTimer = window.setInterval(() => {
         this.sendPing();
@@ -259,10 +311,12 @@ export class Dp3NetClient {
           this.decodeCtx.matchOver = false;
           this.decodeCtx.voteState = null;
           this.decodeCtx.mvpId = null;
+          this.decodeCtx.scrim = msg.scrim ? { ...msg.scrim, readyPlayerIds: [...msg.scrim.readyPlayerIds] } : undefined;
           this.pooledSnap.activeTeamCount = 2;
           this.pooledSnap.matchOver = false;
           this.pooledSnap.voteState = null;
           this.pooledSnap.mvpId = null;
+          this.pooledSnap.scrim = this.decodeCtx.scrim;
           if (this.pooledSnap.droppedItems) this.pooledSnap.droppedItems.length = 0;
           if (this.pooledSnap.doors) this.pooledSnap.doors.length = 0;
           if (this.pooledSnap.breakables) this.pooledSnap.breakables.length = 0;
@@ -298,6 +352,7 @@ export class Dp3NetClient {
           this.decodeCtx.matchOver = Boolean(msg.matchOver);
           this.decodeCtx.voteState = msg.voteState ?? null;
           this.decodeCtx.mvpId = msg.mvpId ?? null;
+          this.decodeCtx.scrim = msg.scrim ? { ...msg.scrim, readyPlayerIds: [...msg.scrim.readyPlayerIds] } : undefined;
           this.latestVoteState = msg.voteState ?? null;
           this.decodeCtx.slotToPlayer.clear();
           for (const r of msg.roster) {
@@ -312,6 +367,7 @@ export class Dp3NetClient {
             this.pooledSnap.roundCountdownMs = msg.roundCountdownMs;
           }
           this.pooledSnap.mvpId = msg.mvpId ?? null;
+          this.pooledSnap.scrim = this.decodeCtx.scrim;
           this.pooledSnap.kills = msg.kills;
           this.pooledSnap.announcements = msg.announcements;
           this.pooledSnap.rooms = msg.rooms;
@@ -398,6 +454,13 @@ export class Dp3NetClient {
   send(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
+      return;
+    }
+    // P1-04: Queue pre-open join / create_scrim requests so early clicks never silently drop!
+    if (msg.type === 'join') {
+      this.pendingJoinMsg = msg;
+    } else if (msg.type === 'create_scrim') {
+      this.pendingCreateScrimMsg = msg;
     }
   }
 }

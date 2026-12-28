@@ -21,12 +21,20 @@ import {
   time,
   uniform,
   uv,
+  varying,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl';
-import { TeamColor } from '@dp3/bsp';
-import { EliminatedPose, MARKER_PROFILES, MarkerId } from '@dp3/sim';
+import { TeamColor, TeamColorsMap, TeamId, Vec3 } from '@dp3/bsp';
+import { EliminatedPose, HitZone, MARKER_PROFILES, MarkerId } from '@dp3/sim';
+import {
+  DEFAULT_VISIBILITY_RIM_STRENGTH,
+  ResolvedPlayerDisplayColor,
+  TeamPaletteMode,
+  clampVisibilityRimStrength,
+  resolvePlayerDisplayColor,
+} from '../visuals/teamPalette.js';
 import {
   CharAtlasManifest,
   CharAtlasTileRect,
@@ -38,6 +46,7 @@ import {
 } from './md3Loader.js';
 import {
   ClipFrameSample,
+  IQM_Q2_TO_M,
   IqmPlayerClipName,
   IqmPoseBoneOverlay,
   IqmSkeletonInstance,
@@ -47,11 +56,92 @@ import {
   getCachedPlayerIqm,
   loadPlayerIqm,
   sampleIqmClipFrame,
+  unskinHitToIqmRestPose,
   updateIqmGeometryAtlasRects,
 } from './iqmLoader.js';
 import { TEAM_HEX } from './paintVfx.js';
 
 export type RigTeamColor = TeamColor | 'neutral';
+export type CharacterHitZone = HitZone;
+export type PaintHitColorInput = number | TeamColor | THREE.Color;
+
+export const MAX_CHARACTER_PAINT_HITS = 8;
+export const PAINT_HIT_DRY_DURATION_SEC = 12;
+const PAINT_HIT_DRIP_GROW_SEC = 2.5;
+
+export interface CharacterPaintHitRecord {
+  slot: number;
+  /** Rigid rest-pose coordinates in IQM model space (`y=0` feet .. `1.75m` crown, `-Z` forward). */
+  restPos: [number, number, number];
+  /** Original rig-local coordinates (`root` space, `y=-0.75` feet) at the moment of impact. */
+  localPos: [number, number, number];
+  /** Resolved hit zone (`head` | `torso` | `arm_l` | `arm_r` | `leg`). */
+  hitZone: CharacterHitZone;
+  /** Resolved IQM bone index that anchored this splat (`-1` in standalone procedural mode). */
+  boneIndex: number;
+  /** Splat radius in meters (`0.08..0.40`). */
+  radius: number;
+  /** Paint pigment color as packed 24-bit hex (`0xRRGGBB`). */
+  colorHex: number;
+  /** Elapsed age in seconds since impact (`0..∞`). */
+  ageSec: number;
+  /** Wetness factor (`1.0` fresh glossy -> `0.0` matte dried over `PAINT_HIT_DRY_DURATION_SEC = 12s`). */
+  wetness: number;
+  /** Deterministic seed angle for organic lobes & micro-satellites. */
+  seed: number;
+}
+
+export interface CharacterPaintHitInput {
+  localPos: THREE.Vector3 | [number, number, number];
+  color: PaintHitColorInput;
+  radius?: number;
+  hitZone?: CharacterHitZone;
+}
+
+const HIT_ZONE_TO_CODE: Record<CharacterHitZone, number> = {
+  torso: 0,
+  head: 1,
+  arm_l: 2,
+  arm_r: 3,
+  leg: 4,
+};
+
+function resolvePaintColorHex(color: PaintHitColorInput): number {
+  if (typeof color === 'number') {
+    return Number.isFinite(color) ? color & 0xffffff : 0xff3b4d;
+  }
+  if (typeof color === 'string') {
+    return TEAM_HEX[color] ?? 0xff3b4d;
+  }
+  return color.getHex();
+}
+
+function inferHitZoneFromRigLocal(lx: number, ly: number): CharacterHitZone {
+  if (ly >= 0.56) return 'head';
+  if (ly <= -0.08) return 'leg';
+  if (lx <= -0.20) return 'arm_l';
+  if (lx >= 0.20) return 'arm_r';
+  return 'torso';
+}
+
+/**
+ * Converts a `@dp3/sim` `SplatEvent.hitLocalOffset` (`[localForward, localRight, localUp]` in Q2 units
+ * relative to the victim's origin & yaw) into `characterRig.ts` rig-local Three.js meters
+ * (`+X` right, `+Y` up with feet at `-0.75m` and crown at `+1.0m`, `-Z` forward!).
+ */
+export function convertHitLocalOffsetToRigLocal(
+  hitLocalOffset: Vec3,
+  out: THREE.Vector3 = new THREE.Vector3(),
+): THREE.Vector3 {
+  const localForward = hitLocalOffset[0];
+  const localRight = hitLocalOffset[1];
+  const localUp = hitLocalOffset[2];
+  return out.set(
+    localRight * IQM_Q2_TO_M,
+    localUp * IQM_Q2_TO_M,
+    -localForward * IQM_Q2_TO_M,
+  );
+}
 
 export interface ThirdPersonPoseExtra {
   velocity?: [number, number, number];
@@ -67,9 +157,37 @@ export interface ThirdPersonPoseExtra {
   dt?: number;
 }
 
+export interface VisibilityRimState {
+  enabled: boolean;
+  strength: number;
+}
+
 export interface ThirdPersonPlayerRig {
   root: THREE.Group;
   setTeamColor(color: RigTeamColor): void;
+  /**
+   * Sets an explicit resolved 24-bit RGB display hex (or semantic `RigTeamColor`) for jersey, mask,
+   * visor, pods, and silhouette rim with 0 shader recompiles. Keeps `setTeamColor()` 100% compatible!
+   */
+  setDisplayColor(color: number | RigTeamColor): void;
+  /**
+   * Toggles the **visible-only** (`depthTest === true` ALWAYS — ZERO wallhack/x-ray!) grazing Fresnel
+   * jersey/mask silhouette clarity rim boost, strictly clamped to `[0, 0.35]`.
+   */
+  setVisibilityRim(enabled: boolean, strength?: number): void;
+  /** Returns current visible-only silhouette rim state (`enabled` + clamped `strength` in `[0, 0.35]`). */
+  getVisibilityRimState(): VisibilityRimState;
+  /**
+   * Convenience helper resolving & applying a `TeamPaletteMode` (`classic_map`, `forced_high_contrast`,
+   * `colorblind_deutan`, `colorblind_tritan`) + optional depth-tested high-contrast rim boost.
+   */
+  applyTeamPalette(
+    playerTeam: TeamId | 0 | null | undefined,
+    localTeam: TeamId | 0 | null | undefined,
+    mapColors: TeamColorsMap | undefined,
+    mode: TeamPaletteMode,
+    highContrastRim?: boolean | number,
+  ): ResolvedPlayerDisplayColor;
   setPose(
     ducked: boolean,
     stridePhase: number,
@@ -77,10 +195,34 @@ export interface ThirdPersonPlayerRig {
     carryingFlagColor: TeamColor | null,
     extra?: ThirdPersonPoseExtra,
   ): void;
-  /** Stamps a live GPU wet clearcoat paint splat in rig-local coordinates onto jersey/mask/visor. */
-  addPaintHit(localPos: THREE.Vector3 | [number, number, number], color: TeamColor, radius?: number): void;
-  /** Clears all stamped wet paint-splat hits (auto-invoked on respawn teleports). */
+  /** Steps wet-to-dry paint splat drying (`12s`) and gravity drip elongation (`2.5s`) zero-alloc. */
+  update?(dtSec: number): void;
+  /**
+   * Stamps a persistent rest-pose-tracked wet-to-dry glossy paint splat onto the athlete
+   * (`MAX_CHARACTER_PAINT_HITS = 8`, ring-buffer recycle). Backward-compatible with `(localPos, color)` & `(localPos, color, radius)`.
+   */
+  addPaintHit(
+    localPos: THREE.Vector3 | [number, number, number],
+    color: PaintHitColorInput,
+    radius?: number,
+    hitZone?: CharacterHitZone,
+  ): void;
+  /**
+   * Stamps a persistent paint splat directly from a `@dp3/sim` Q2 `SplatEvent.hitLocalOffset`
+   * (`[localForward, localRight, localUp]` in Q2 units, scaled by `1/32` into rig-local meters).
+   */
+  addPaintHitFromOffset?(
+    hitLocalOffset: Vec3,
+    color: PaintHitColorInput,
+    hitZone?: CharacterHitZone,
+    radius?: number,
+  ): void;
+  /** Clears all stamped wet/dry paint-splat hits (auto-invoked on respawn teleports & round resets). */
   clearPaintHits(): void;
+  /** Returns the current number of active persistent paint splats on this athlete (`0..8`). */
+  getPaintHitCount(): number;
+  /** Returns a read-only list of active persistent paint splat records (`0..8`). */
+  getPaintHits(): readonly CharacterPaintHitRecord[];
   /** Switches the third-person marker (upgrades seamlessly to cached DP3 `g_<dir>/tris.md3` when available). */
   setActiveMarker(marker: MarkerId): void;
   /** Kicks the third-person marker & upper shoulders with damped shot recoil. */
@@ -1225,18 +1367,172 @@ function getSharedRigGeometries(): SharedRigGeometries {
 }
 
 // ============================================================================
-// UNIFIED SINGLE-ATLAS TSL PHYSICAL MATERIALS (GPU TEAM-TINT + 4 PAINT HITS!)
+// UNIFIED SINGLE-ATLAS TSL PHYSICAL MATERIALS (GPU TEAM-TINT + 8 WET-TO-DRY HITS!)
 // ============================================================================
 
-interface PaintHitUniforms {
-  pos0: ReturnType<typeof uniform<THREE.Vector4>>;
-  pos1: ReturnType<typeof uniform<THREE.Vector4>>;
-  pos2: ReturnType<typeof uniform<THREE.Vector4>>;
-  pos3: ReturnType<typeof uniform<THREE.Vector4>>;
-  col0: ReturnType<typeof uniform<THREE.Vector4>>;
-  col1: ReturnType<typeof uniform<THREE.Vector4>>;
-  col2: ReturnType<typeof uniform<THREE.Vector4>>;
-  col3: ReturnType<typeof uniform<THREE.Vector4>>;
+export interface PaintHitUniforms {
+  /** 8 slots: `xyz = rest-pose (or limb-local) impact pos`, `w = splat radius (m)` */
+  pos: ReturnType<typeof uniform<THREE.Vector4>>[];
+  /** 8 slots: `xyz = linear RGB pigment`, `w = active (0 | 1)` */
+  col: ReturnType<typeof uniform<THREE.Vector4>>[];
+  /** 8 slots: `x = wetness (1..0)`, `y = gravity drip length (m)`, `z = sin(seed)`, `w = cos(seed)` */
+  meta: ReturnType<typeof uniform<THREE.Vector4>>[];
+  /** Optional 8-slot zone filter code (`0=torso, 1=head, 2=arm_l, 3=arm_r, 4=leg`) for procedural limbs */
+  zone?: ReturnType<typeof uniform<number>>[];
+}
+
+function createPaintHitUniforms(withZones: boolean): PaintHitUniforms {
+  const pos: ReturnType<typeof uniform<THREE.Vector4>>[] = [];
+  const col: ReturnType<typeof uniform<THREE.Vector4>>[] = [];
+  const meta: ReturnType<typeof uniform<THREE.Vector4>>[] = [];
+  const zone: ReturnType<typeof uniform<number>>[] | undefined = withZones ? [] : undefined;
+  for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+    pos.push(uniform(new THREE.Vector4(0, 0, 0, 0)));
+    col.push(uniform(new THREE.Vector4(1, 0, 0, 0)));
+    meta.push(uniform(new THREE.Vector4(0, 0, 0, 1)));
+    if (zone) zone.push(uniform(-1));
+  }
+  return { pos, col, meta, zone };
+}
+
+// Reusable TSL shader function emitted ONCE in WGSL & GLSL (keeps 8-slot fragment shader compact & fast-compiling!)
+const evalOrganicSplatMaskFn = Fn(
+  ([p, uPos, uMeta]: [
+    ReturnType<typeof vec3>,
+    ReturnType<typeof vec4>,
+    ReturnType<typeof vec4>,
+  ]) => {
+    const d = p.sub(uPos.xyz);
+    const dist = length(d);
+    const rad = max(uPos.w, float(0.0001));
+
+    // Rotate horizontal coordinates by per-slot `(cosSeed, sinSeed)` for unique organic splat shapes
+    const rx = d.x.mul(uMeta.w).sub(d.z.mul(uMeta.z));
+    const rz = d.x.mul(uMeta.z).add(d.z.mul(uMeta.w));
+    const ry = d.y;
+
+    const invDist = float(1.0).div(max(dist, float(0.0005)));
+    const ux = rx.mul(invDist);
+    const uy = ry.mul(invDist);
+    const uz = rz.mul(invDist);
+
+    // Jagged multi-frequency splatter lobes
+    const lobe = float(1.0)
+      .add(sin(ux.mul(7.0).add(uy.mul(5.0))).mul(cos(uz.mul(6.0).sub(uy.mul(4.0)))).mul(0.26))
+      .add(sin(ux.mul(17.0).sub(uz.mul(13.0)).add(uy.mul(11.0))).mul(0.11));
+    const coreMask = float(1.0).sub(smoothstep(rad.mul(0.56), rad.mul(lobe), dist));
+
+    // Crisp micro-satellite specks just outside the splat rim
+    const satRing = abs(dist.sub(rad.mul(1.26)));
+    const satWave = sin(ux.mul(13.0).add(uz.mul(9.0))).mul(cos(uy.mul(15.0).sub(ux.mul(7.0))));
+    const satMask = smoothstep(float(0.68), float(0.88), satWave)
+      .mul(float(1.0).sub(smoothstep(rad.mul(0.08), rad.mul(0.24), satRing)))
+      .mul(0.88);
+
+    // Downward `-Y` rest-pose gravity drip streak elongating while wet (~2.5s)
+    const dripLen = max(uMeta.y, float(0.0001));
+    const below = clamp(ry.negate().div(dripLen), float(0.0), float(1.0));
+    const isBelow = smoothstep(float(0.014), float(-0.014), ry);
+    const meander = sin(below.mul(7.5).add(uMeta.z.mul(4.0))).mul(rad.mul(0.09));
+    const dripHoriz = length(vec2(rx.sub(meander), rz));
+    const dripWidth = rad.mul(
+      mix(float(0.24), float(0.13), below).add(smoothstep(float(0.76), float(0.95), below).mul(0.07)),
+    );
+    const dripMask = isBelow
+      .mul(float(1.0).sub(smoothstep(float(0.85), float(1.0), below)))
+      .mul(float(1.0).sub(smoothstep(dripWidth.mul(0.45), dripWidth, dripHoriz)))
+      .mul(smoothstep(float(0.002), float(0.015), uMeta.y));
+
+    return clamp(max(max(coreMask, satMask), dripMask), float(0.0), float(1.0));
+  },
+).setLayout({
+  name: 'dp3EvalOrganicSplatMask',
+  type: 'float',
+  inputs: [
+    { name: 'p', type: 'vec3' },
+    { name: 'uPos', type: 'vec4' },
+    { name: 'uMeta', type: 'vec4' },
+  ],
+});
+
+const evalSplatWetWeightFn = Fn(
+  ([p, uPos, uMeta]: [
+    ReturnType<typeof vec3>,
+    ReturnType<typeof vec4>,
+    ReturnType<typeof vec4>,
+  ]) => {
+    const d = p.sub(uPos.xyz);
+    const rad = max(uPos.w, float(0.0001));
+    const coreW = float(1.0).sub(smoothstep(rad.mul(0.45), rad.mul(1.45), length(d)));
+    const dripLen = max(uMeta.y, float(0.0001));
+    const below = clamp(d.y.negate().div(dripLen), float(0.0), float(1.0));
+    const dripW = smoothstep(float(0.015), float(-0.015), d.y)
+      .mul(float(1.0).sub(smoothstep(float(0.85), float(1.0), below)))
+      .mul(float(1.0).sub(smoothstep(rad.mul(0.1), rad.mul(0.32), length(vec2(d.x, d.z)))))
+      .mul(smoothstep(float(0.002), float(0.015), uMeta.y));
+    return max(coreW, dripW);
+  },
+).setLayout({
+  name: 'dp3EvalSplatWetWeight',
+  type: 'float',
+  inputs: [
+    { name: 'p', type: 'vec3' },
+    { name: 'uPos', type: 'vec4' },
+    { name: 'uMeta', type: 'vec4' },
+  ],
+});
+
+/**
+ * Shared branchless 8-slot organic paint-splat TSL evaluator (100% WebGPU WGSL + WebGL2 GLSL safe,
+ * ZERO `If(...)` statements!):
+ * - Deterministic per-slot rotated multi-frequency splatter lobes
+ * - Micro-satellite droplets scattered outside main splat rim
+ * - Downward `-Y` rest-pose gravity drip streak elongating over first `2.5s` while wet
+ * - Per-pixel accumulated `paintRgb`, `coverage`, and `wetness` (`1.0` glossy wet -> `0.0` matte dried over `12s`)!
+ */
+function buildOrganicPaintHitNodes(
+  samplePosNode: ReturnType<typeof vec3>,
+  hits: PaintHitUniforms,
+  zoneFilterCode?: number,
+) {
+  const evalColorCov = Fn(() => {
+    let paintRgb = vec3(0.0, 0.0, 0.0);
+    let maxCov = float(0.0);
+    for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+      let m = evalOrganicSplatMaskFn(samplePosNode, hits.pos[i], hits.meta[i]).mul(hits.col[i].w);
+      if (zoneFilterCode !== undefined && hits.zone) {
+        const zoneMatch = float(1.0).sub(
+          clamp(abs(hits.zone[i].sub(float(zoneFilterCode))).mul(2.0), float(0.0), float(1.0)),
+        );
+        m = m.mul(zoneMatch);
+      }
+      paintRgb = mix(paintRgb, hits.col[i].xyz, m);
+      maxCov = max(maxCov, m);
+    }
+    return vec4(paintRgb, clamp(maxCov, float(0.0), float(1.0)));
+  });
+
+  const evalWetness = Fn(() => {
+    let wetAccum = float(0.0);
+    let wSum = float(0.0);
+    for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+      let w = evalSplatWetWeightFn(samplePosNode, hits.pos[i], hits.meta[i]).mul(hits.col[i].w);
+      if (zoneFilterCode !== undefined && hits.zone) {
+        const zoneMatch = float(1.0).sub(
+          clamp(abs(hits.zone[i].sub(float(zoneFilterCode))).mul(2.0), float(0.0), float(1.0)),
+        );
+        w = w.mul(zoneMatch);
+      }
+      wetAccum = wetAccum.add(w.mul(hits.meta[i].x));
+      wSum = wSum.add(w);
+    }
+    return clamp(wetAccum.div(max(wSum, float(0.0001))), float(0.0), float(1.0));
+  });
+
+  return {
+    colorCov: evalColorCov(),
+    wetness: evalWetness(),
+  };
 }
 
 interface KitPartMaterialHandle {
@@ -1248,17 +1544,15 @@ interface KitPartMaterialHandle {
   uTeamColor: ReturnType<typeof uniform<THREE.Color>>;
   uUvRect: ReturnType<typeof uniform<THREE.Vector4>>;
   uAtlasMode: ReturnType<typeof uniform<number>>;
+  uVisRimBoost: ReturnType<typeof uniform<number>>;
 }
 
 /**
- * Builds a single-atlas-capable WebGPU TSL `MeshPhysicalNodeMaterial` supporting:
+ * Builds a single-atlas-capable WebGPU/WebGL2 TSL `MeshPhysicalNodeMaterial` supporting:
  * 1. Seamless zero-recompile upgrade from standalone procedural / per-team textures (`uAtlasMode = 0`)
- *    to the shared 3x2 baked character atlas (`uAtlasMode = 1`, `uUvRect = [u0, v0, du, dv]`),
- *    sharing 3 GPU textures (270 KB total!) across ALL 4 teams & ALL players!
- * 2. Pixel-accurate GPU team tinting driven by `maskRough.r` (keeping white `dp` logo, silver
- *    piping, black carbon pads, and dark mask vents 100% crisp!) + DP3 roughness (`maskRough.g`)
- *    & metalness (`maskRough.b`).
- * 3. Subtle competitive Fresnel rim readability + optional 4 live GPU wet paint-splat hit slots!
+ *    to the shared 3x2 baked character atlas (`uAtlasMode = 1`, `uUvRect = [u0, v0, du, dv]`).
+ * 2. Pixel-accurate GPU team tinting driven by `maskRough.r` + DP3 roughness/metalness.
+ * 3. Subtle competitive Fresnel rim readability + 8 zone-anchored wet-to-dry organic paint-splat slots!
  */
 function createKitPartMaterial(opts: {
   part: KitPartName;
@@ -1277,6 +1571,7 @@ function createKitPartMaterial(opts: {
   tintBoost?: number;
   minAtlasMetalness?: number;
   localOffset?: [number, number, number];
+  zoneCode?: number;
   hits?: PaintHitUniforms;
 }): KitPartMaterialHandle {
   const mat = new THREE.MeshPhysicalNodeMaterial({
@@ -1287,11 +1582,13 @@ function createKitPartMaterial(opts: {
     iridescence: opts.iridescence ?? 0,
     iridescenceIOR: 1.45,
     envMapIntensity: opts.iridescence ? 1.35 : 0.92,
+    depthTest: true,
   });
 
   const uUvRect = uniform(new THREE.Vector4(0, 0, 1, 1));
   const uAtlasMode = uniform(0.0);
   const uTeamColor = uniform(new THREE.Color(opts.teamHex));
+  const uVisRimBoost = uniform(0.0);
 
   // Sub-rect atlas UV (identity `[0,0,1,1]` in fallback mode -> exact `[u0,v0,du,dv]` in single-atlas mode!)
   const sampleUv = uv().mul(uUvRect.zw).add(uUvRect.xy);
@@ -1329,67 +1626,50 @@ function createKitPartMaterial(opts: {
   );
   mat.metalnessNode = kitMetalNode;
 
-  if (opts.hits && opts.localOffset) {
-    const hits = opts.hits;
-    const meshOffset = vec3(opts.localOffset[0], opts.localOffset[1], opts.localOffset[2]);
-
-    // Shared 4-slot GPU wet paint-splat evaluator in upper-body local space (zero branching!)
-    const evalPaintHits = Fn(() => {
-      const p = positionLocal.add(meshOffset);
-
-      const evalSlot = (
-        uPos: ReturnType<typeof uniform<THREE.Vector4>>,
-        uCol: ReturnType<typeof uniform<THREE.Vector4>>,
-      ) => {
-        const d = p.sub(uPos.xyz);
-        const dist = length(d);
-        const rad = max(uPos.w, float(0.0001));
-        const lobe = float(1.0).add(
-          sin(d.x.mul(36.0).add(d.y.mul(27.0)))
-            .mul(cos(d.z.mul(31.0).sub(d.x.mul(19.0))))
-            .mul(0.24),
-        );
-        return float(1.0).sub(smoothstep(rad.mul(0.52), rad.mul(lobe), dist)).mul(uCol.w);
-      };
-
-      const m0 = evalSlot(hits.pos0, hits.col0);
-      const m1 = evalSlot(hits.pos1, hits.col1);
-      const m2 = evalSlot(hits.pos2, hits.col2);
-      const m3 = evalSlot(hits.pos3, hits.col3);
-
-      let paintRgb = vec3(0.0, 0.0, 0.0);
-      paintRgb = mix(paintRgb, hits.col0.xyz, m0);
-      paintRgb = mix(paintRgb, hits.col1.xyz, m1);
-      paintRgb = mix(paintRgb, hits.col2.xyz, m2);
-      paintRgb = mix(paintRgb, hits.col3.xyz, m3);
-      const coverage = clamp(max(max(m0, m1), max(m2, m3)), float(0.0), float(1.0));
-      return vec4(paintRgb, coverage);
-    });
-
-    const hitEval = evalPaintHits();
+  if (opts.hits) {
+    const off = opts.localOffset ?? [0, 0, 0];
+    const sampleP = positionLocal.add(vec3(off[0], off[1], off[2]));
+    const { colorCov: hitEval, wetness: hitWet } = buildOrganicPaintHitNodes(
+      sampleP,
+      opts.hits,
+      opts.zoneCode,
+    );
 
     mat.colorNode = Fn(() => {
       const kitRgb = evalKitRgb();
-      return mix(kitRgb, hitEval.xyz.mul(1.12), hitEval.w);
+      const paintPigment = hitEval.xyz.mul(mix(float(1.02), float(1.16), hitWet));
+      return mix(kitRgb, paintPigment, hitEval.w);
     })();
 
-    mat.roughnessNode = mix(kitRoughNode, float(0.07), hitEval.w);
-    mat.clearcoatNode = mix(float(opts.baseClearcoat), float(1.0), hitEval.w);
-    mat.clearcoatRoughnessNode = mix(float(opts.baseClearcoatRoughness), float(0.04), hitEval.w);
+    mat.roughnessNode = mix(kitRoughNode, mix(float(0.5), float(0.08), hitWet), hitEval.w);
+    mat.clearcoatNode = mix(float(opts.baseClearcoat), mix(float(0.18), float(1.0), hitWet), hitEval.w);
+    mat.clearcoatRoughnessNode = mix(
+      float(opts.baseClearcoatRoughness),
+      mix(float(0.42), float(0.04), hitWet),
+      hitEval.w,
+    );
 
     mat.emissiveNode = Fn(() => {
-      const ndotv = clamp(abs(dot(normalView, positionViewDirection)), float(0.0), float(1.0));
+      const viewDir = positionViewDirection;
+      const viewNorm = normalView;
+      const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
       const rim = pow(float(1.0).sub(ndotv), float(2.85));
-      const rimGlow = uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)));
-      return mix(rimGlow, hitEval.xyz.mul(0.24), hitEval.w);
+      const silhouetteRim = pow(float(1.0).sub(ndotv), float(2.1)).mul(uVisRimBoost);
+      const wetGlint = pow(float(1.0).sub(ndotv), float(4.0)).mul(hitWet).mul(0.28);
+      const rimGlow = uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)).add(silhouetteRim));
+      const paintEm = hitEval.xyz.mul(mix(float(0.08), float(0.22), hitWet)).add(vec3(wetGlint, wetGlint, wetGlint));
+      return mix(rimGlow, paintEm, hitEval.w);
     })();
   } else {
     mat.colorNode = evalKitRgb();
     mat.roughnessNode = kitRoughNode;
     mat.emissiveNode = Fn(() => {
-      const ndotv = clamp(abs(dot(normalView, positionViewDirection)), float(0.0), float(1.0));
+      const viewDir = positionViewDirection;
+      const viewNorm = normalView;
+      const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
       const rim = pow(float(1.0).sub(ndotv), float(3.0));
-      return uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)));
+      const silhouetteRim = pow(float(1.0).sub(ndotv), float(2.1)).mul(uVisRimBoost);
+      return uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)).add(silhouetteRim));
     })();
   }
 
@@ -1402,6 +1682,7 @@ function createKitPartMaterial(opts: {
     uTeamColor,
     uUvRect,
     uAtlasMode,
+    uVisRimBoost,
   };
 }
 
@@ -1416,6 +1697,7 @@ export interface IqmAthleteMaterialHandle {
   uAtlasMode: ReturnType<typeof uniform<number>>;
   uFaceRoughness: ReturnType<typeof uniform<number>>;
   uFaceMetalness: ReturnType<typeof uniform<number>>;
+  uVisRimBoost: ReturnType<typeof uniform<number>>;
   applyAtlas(atlas: SharedAthleteAtlas): void;
 }
 
@@ -1423,15 +1705,20 @@ export interface IqmAthleteMaterialHandle {
  * Builds the 1-draw-call GPU-skinned TSL `MeshPhysicalNodeMaterial` for `players/male/tris.iqm`:
  * - Drives ALL 7 IQM sub-meshes (`jersey`, `pants`, `shoes`, `gloves`, `face`, `mask`, `lens`)
  *   in strictly **1 single `SkinnedMesh` draw call** using per-vertex `aPartRect` & `aPartParams`!
+ * - Passes pre-skinning rest-pose coordinates via `varying(attribute('position', 'vec3'), 'vIqmRestPos')`
+ *   (0 extra vertex buffers, strictly `7 <= 8` vertex attributes in BOTH WebGPU & WebGL2!) so all
+ *   **8 persistent wet-to-dry paint splats** (`MAX_CHARACTER_PAINT_HITS = 8`) with jagged lobes,
+ *   micro-satellites, & downward `-Y` gravity drips stick **rigidly** to mask/jersey/limbs with ZERO sliding!
  * - Zero `If(...)` statements (`Fn()`-safe branchless `mix`), finite acyclic `getCacheKey()`,
- *   instant GPU team tinting for ALL 4 team colors (`red`/`blue`/`yellow`/`purple`) + `neutral`,
- *   33 KB baked `face_{albedo,normal}.webp` support, visor iridescence/clearcoat, Fresnel rim,
- *   and 4 live wet clearcoat paint-splat hit slots!
+ *   instant GPU team tinting for ALL 4 team colors (`red`/`blue`/`yellow`/`purple`) + `neutral` +
+ *   arbitrary hex palettes (`setDisplayColor`), depth-tested visible-only Fresnel silhouette boost
+ *   (`uVisRimBoost`, strictly clamped `0..0.35`, `depthTest === true` ALWAYS!), and 33 KB `face` PBR!
  */
 export function createIqmAthleteMaterial(opts: {
   teamHex: number;
   hits?: PaintHitUniforms;
   atlas?: SharedAthleteAtlas | null;
+  visibilityRimStrength?: number;
 }): IqmAthleteMaterialHandle {
   const mat = new THREE.MeshPhysicalNodeMaterial({
     roughness: 0.66,
@@ -1441,26 +1728,23 @@ export function createIqmAthleteMaterial(opts: {
     iridescence: 0.28,
     iridescenceIOR: 1.45,
     envMapIntensity: 1.0,
+    depthTest: true,
   });
 
-  const hits: PaintHitUniforms = opts.hits ?? {
-    pos0: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    pos1: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    pos2: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    pos3: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    col0: uniform(new THREE.Vector4(1, 0, 0, 0)),
-    col1: uniform(new THREE.Vector4(1, 0, 0, 0)),
-    col2: uniform(new THREE.Vector4(1, 0, 0, 0)),
-    col3: uniform(new THREE.Vector4(1, 0, 0, 0)),
-  };
+  const hits: PaintHitUniforms = opts.hits ?? createPaintHitUniforms(false);
 
   const uTeamColor = uniform(new THREE.Color(opts.teamHex));
   const uAtlasMode = uniform(opts.atlas ? 1.0 : 0.0);
   const uFaceRoughness = uniform(opts.atlas?.faceRoughness ?? 0.722);
   const uFaceMetalness = uniform(opts.atlas?.faceMetalness ?? 0.0);
+  const uVisRimBoost = uniform(
+    opts.visibilityRimStrength !== undefined ? clampVisibilityRimStrength(opts.visibilityRimStrength) : 0.0,
+  );
 
   const aPartRect = attribute('aPartRect', 'vec4');
   const aPartParams = attribute('aPartParams', 'vec4');
+  // Pre-skinning rest-pose vertex position (`y=0` feet .. `1.75m` crown) -> ZERO sliding during animations!
+  const vIqmRestPos = varying(attribute('position', 'vec3'), 'vIqmRestPos');
   const isLens = aPartParams.x;
   const isFace = aPartParams.y;
   const minTeamTint = aPartParams.z;
@@ -1481,39 +1765,8 @@ export function createIqmAthleteMaterial(opts: {
     vec2(0.75, 0.75),
   );
 
-  // Shared 4-slot GPU wet paint-splat evaluator in rig-local space (IQM local y - 0.75 == rig root y!)
-  const evalPaintHits = Fn(() => {
-    const p = positionLocal.add(vec3(0.0, -0.75, 0.0));
-    const evalSlot = (
-      uPos: ReturnType<typeof uniform<THREE.Vector4>>,
-      uCol: ReturnType<typeof uniform<THREE.Vector4>>,
-    ) => {
-      const d = p.sub(uPos.xyz);
-      const dist = length(d);
-      const rad = max(uPos.w, float(0.0001));
-      const lobe = float(1.0).add(
-        sin(d.x.mul(36.0).add(d.y.mul(27.0)))
-          .mul(cos(d.z.mul(31.0).sub(d.x.mul(19.0))))
-          .mul(0.24),
-      );
-      return float(1.0).sub(smoothstep(rad.mul(0.52), rad.mul(lobe), dist)).mul(uCol.w);
-    };
-
-    const m0 = evalSlot(hits.pos0, hits.col0);
-    const m1 = evalSlot(hits.pos1, hits.col1);
-    const m2 = evalSlot(hits.pos2, hits.col2);
-    const m3 = evalSlot(hits.pos3, hits.col3);
-
-    let paintRgb = vec3(0.0, 0.0, 0.0);
-    paintRgb = mix(paintRgb, hits.col0.xyz, m0);
-    paintRgb = mix(paintRgb, hits.col1.xyz, m1);
-    paintRgb = mix(paintRgb, hits.col2.xyz, m2);
-    paintRgb = mix(paintRgb, hits.col3.xyz, m3);
-    const coverage = clamp(max(max(m0, m1), max(m2, m3)), float(0.0), float(1.0));
-    return vec4(paintRgb, coverage);
-  });
-
-  const hitEval = evalPaintHits();
+  // 8-slot rest-pose organic wet-to-dry paint-splat evaluator (ZERO branching, WebGPU + WebGL2 identical!)
+  const { colorCov: hitEval, wetness: hitWet } = buildOrganicPaintHitNodes(vIqmRestPos, hits);
 
   mat.colorNode = Fn(() => {
     const baseRgb = albedoNode.rgb;
@@ -1524,14 +1777,15 @@ export function createIqmAthleteMaterial(opts: {
     const maskBlend = mix(effMask.mul(0.75), effMask, uAtlasMode);
     const kitRgb = mix(baseRgb, tintedKit, maskBlend);
     const bodyRgb = mix(kitRgb, faceAlbedoNode.rgb, isFace);
-    return mix(bodyRgb, hitEval.xyz.mul(1.12), hitEval.w);
+    const paintPigment = hitEval.xyz.mul(mix(float(1.02), float(1.16), hitWet));
+    return mix(bodyRgb, paintPigment, hitEval.w);
   })();
 
   mat.roughnessNode = Fn(() => {
     const atlasRough = mix(float(0.66), clamp(maskRoughNode.g, float(0.07), float(0.94)), uAtlasMode);
     const kitOrLens = mix(atlasRough, float(0.08), isLens);
     const bodyRough = mix(kitOrLens, uFaceRoughness, isFace);
-    return mix(bodyRough, float(0.07), hitEval.w);
+    return mix(bodyRough, mix(float(0.5), float(0.08), hitWet), hitEval.w);
   })();
 
   mat.metalnessNode = Fn(() => {
@@ -1542,12 +1796,12 @@ export function createIqmAthleteMaterial(opts: {
 
   mat.clearcoatNode = Fn(() => {
     const baseCc = mix(mix(float(0.14), float(1.0), isLens), float(0.04), isFace);
-    return mix(baseCc, float(1.0), hitEval.w);
+    return mix(baseCc, mix(float(0.18), float(1.0), hitWet), hitEval.w);
   })();
 
   mat.clearcoatRoughnessNode = Fn(() => {
     const baseCcR = mix(float(0.42), float(0.03), isLens);
-    return mix(baseCcR, float(0.04), hitEval.w);
+    return mix(baseCcR, mix(float(0.42), float(0.04), hitWet), hitEval.w);
   })();
 
   mat.emissiveNode = Fn(() => {
@@ -1555,9 +1809,12 @@ export function createIqmAthleteMaterial(opts: {
     const viewNorm = normalView;
     const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
     const rim = pow(float(1.0).sub(ndotv), float(2.85));
+    const silhouetteRim = pow(float(1.0).sub(ndotv), float(2.1)).mul(uVisRimBoost).mul(float(1.0).sub(isFace));
+    const wetGlint = pow(float(1.0).sub(ndotv), float(4.0)).mul(hitWet).mul(0.28);
     const baseEm = mix(float(0.05), float(0.16), isLens).mul(float(1.0).sub(isFace));
-    const rimGlow = uTeamColor.mul(baseEm.add(rim.mul(rimWeight)));
-    return mix(rimGlow, hitEval.xyz.mul(0.24), hitEval.w);
+    const rimGlow = uTeamColor.mul(baseEm.add(rim.mul(rimWeight)).add(silhouetteRim));
+    const paintEm = hitEval.xyz.mul(mix(float(0.08), float(0.22), hitWet)).add(vec3(wetGlint, wetGlint, wetGlint));
+    return mix(rimGlow, paintEm, hitEval.w);
   })();
 
   const applyAtlas = (atlas: SharedAthleteAtlas) => {
@@ -1582,6 +1839,7 @@ export function createIqmAthleteMaterial(opts: {
     uAtlasMode,
     uFaceRoughness,
     uFaceMetalness,
+    uVisRimBoost,
     applyAtlas,
   };
 }
@@ -1740,6 +1998,14 @@ const IQM_HAND_TO_MARKER_QUAT = new THREE.Quaternion().setFromRotationMatrix(
   ),
 );
 
+// Scratch vectors for paint-hit inverse-skinning & limb-local attachment (zero allocations!)
+const TMP_HIT_IQM_POS = new THREE.Vector3();
+const TMP_HIT_REST_POS = new THREE.Vector3();
+const TMP_HIT_WORLD = new THREE.Vector3();
+const TMP_HIT_PROC = new THREE.Vector3();
+const TMP_HIT_OFFSET_LOCAL = new THREE.Vector3();
+const TMP_HIT_COLOR = new THREE.Color();
+
 // ============================================================================
 // MAIN ARTICULATED TOURNAMENT PAINTBALL ATHLETE RIG FACTORY
 // ============================================================================
@@ -1758,26 +2024,40 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   const geoms = getSharedRigGeometries();
 
   let currentColor: RigTeamColor = initialColor;
+  let currentDisplayHex: number = resolveRigColorHex(initialColor);
+  let visRimEnabled = false;
+  let visRimStrength = 0;
   let currentMarker: MarkerId = 'autococker';
   let aliveState = true;
   let explicitElimPose: EliminatedPose = 'none';
   let usingSingleAtlas = false;
   let disposed = false;
 
-  // Shared 4-slot GPU wet paint-splat hit uniforms across procedural rig AND skeletal IQM!
-  const hitUniforms: PaintHitUniforms = {
-    pos0: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    pos1: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    pos2: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    pos3: uniform(new THREE.Vector4(0, 0, 0, 0)),
-    col0: uniform(new THREE.Vector4(1, 0, 0, 0)),
-    col1: uniform(new THREE.Vector4(1, 0, 0, 0)),
-    col2: uniform(new THREE.Vector4(1, 0, 0, 0)),
-    col3: uniform(new THREE.Vector4(1, 0, 0, 0)),
-  };
-  const hitPosArr = [hitUniforms.pos0, hitUniforms.pos1, hitUniforms.pos2, hitUniforms.pos3];
-  const hitColArr = [hitUniforms.col0, hitUniforms.col1, hitUniforms.col2, hitUniforms.col3];
+  // 8-slot persistent wet-to-dry paint-splat uniforms:
+  // - `iqmHitUniforms`: rigid rest-pose coordinates in IQM model space (`y=0..1.75m`, ZERO sliding!)
+  // - `procHitUniforms`: limb-local coordinates + zone code (`0..4`) for procedural fallback parity!
+  const iqmHitUniforms = createPaintHitUniforms(false);
+  const procHitUniforms = createPaintHitUniforms(true);
+
+  const paintRecords: CharacterPaintHitRecord[] = Array.from(
+    { length: MAX_CHARACTER_PAINT_HITS },
+    (_, slot): CharacterPaintHitRecord => ({
+      slot,
+      restPos: [0, 0, 0],
+      localPos: [0, 0, 0],
+      hitZone: 'torso',
+      boneIndex: -1,
+      radius: 0,
+      colorHex: 0xff3b4d,
+      ageSec: 0,
+      wetness: 0,
+      seed: 0,
+    }),
+  );
+  const paintActive = new Uint8Array(MAX_CHARACTER_PAINT_HITS);
+  let activeHitCount = 0;
   let hitCursor = 0;
+  let explicitUpdateUsed = false;
 
   const initHex = resolveRigColorHex(initialColor);
 
@@ -1806,7 +2086,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
   const initFallback = makeInitialKitFallback(initialColor);
 
-  // --- All 6 Kit Part TSL Physical Materials (100% single-atlas GPU-tinted + seamless fallback!) ---
+  // --- Kit Part TSL Physical Materials for Procedural Fallback (all 5 zones carry 8 wet-to-dry hits rigidly!) ---
   const jerseySurface = createKitPartMaterial({
     part: 'jersey',
     initialAlbedo: initFallback.jersey,
@@ -1819,8 +2099,40 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     baseClearcoatRoughness: 0.42,
     baseEmissive: 0.08,
     rimStrength: 0.34,
-    localOffset: [0, 0, 0],
-    hits: hitUniforms,
+    zoneCode: HIT_ZONE_TO_CODE.torso,
+    hits: procHitUniforms,
+  });
+
+  const leftArmJerseySurface = createKitPartMaterial({
+    part: 'jersey',
+    initialAlbedo: initFallback.jersey,
+    initialNormal: initFallback.jerseyNormal,
+    normalScale: 0.72,
+    teamHex: initHex,
+    baseRoughness: 0.68,
+    baseMetalness: 0.05,
+    baseClearcoat: 0.14,
+    baseClearcoatRoughness: 0.42,
+    baseEmissive: 0.06,
+    rimStrength: 0.26,
+    zoneCode: HIT_ZONE_TO_CODE.arm_l,
+    hits: procHitUniforms,
+  });
+
+  const rightArmJerseySurface = createKitPartMaterial({
+    part: 'jersey',
+    initialAlbedo: initFallback.jersey,
+    initialNormal: initFallback.jerseyNormal,
+    normalScale: 0.72,
+    teamHex: initHex,
+    baseRoughness: 0.68,
+    baseMetalness: 0.05,
+    baseClearcoat: 0.14,
+    baseClearcoatRoughness: 0.42,
+    baseEmissive: 0.06,
+    rimStrength: 0.26,
+    zoneCode: HIT_ZONE_TO_CODE.arm_r,
+    hits: procHitUniforms,
   });
 
   const maskSurface = createKitPartMaterial({
@@ -1835,8 +2147,8 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     baseClearcoatRoughness: 0.24,
     baseEmissive: 0.06,
     rimStrength: 0.38,
-    localOffset: [0, 0.59, 0],
-    hits: hitUniforms,
+    zoneCode: HIT_ZONE_TO_CODE.head,
+    hits: procHitUniforms,
   });
 
   const visorSurface = createKitPartMaterial({
@@ -1855,8 +2167,8 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     minTeamTint: 0.58,
     tintBoost: 1.32,
     minAtlasMetalness: 0.72,
-    localOffset: [0, 0.59, 0],
-    hits: hitUniforms,
+    zoneCode: HIT_ZONE_TO_CODE.head,
+    hits: procHitUniforms,
   });
 
   const pantsSurface = createKitPartMaterial({
@@ -1871,9 +2183,11 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     baseClearcoatRoughness: 0.6,
     baseEmissive: 0.03,
     rimStrength: 0.14,
+    zoneCode: HIT_ZONE_TO_CODE.leg,
+    hits: procHitUniforms,
   });
 
-  const glovesSurface = createKitPartMaterial({
+  const leftGlovesSurface = createKitPartMaterial({
     part: 'gloves',
     initialAlbedo: initFallback.gloves,
     initialNormal: initFallback.glovesNormal,
@@ -1885,6 +2199,26 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     baseClearcoatRoughness: 0.45,
     baseEmissive: 0.02,
     rimStrength: 0.12,
+    localOffset: [0, -0.27, 0],
+    zoneCode: HIT_ZONE_TO_CODE.arm_l,
+    hits: procHitUniforms,
+  });
+
+  const rightGlovesSurface = createKitPartMaterial({
+    part: 'gloves',
+    initialAlbedo: initFallback.gloves,
+    initialNormal: initFallback.glovesNormal,
+    normalScale: 0.8,
+    teamHex: initHex,
+    baseRoughness: 0.64,
+    baseMetalness: 0.1,
+    baseClearcoat: 0.12,
+    baseClearcoatRoughness: 0.45,
+    baseEmissive: 0.02,
+    rimStrength: 0.12,
+    localOffset: [0, -0.27, 0],
+    zoneCode: HIT_ZONE_TO_CODE.arm_r,
+    hits: procHitUniforms,
   });
 
   const shoesSurface = createKitPartMaterial({
@@ -1899,14 +2233,20 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     baseClearcoatRoughness: 0.5,
     baseEmissive: 0.02,
     rimStrength: 0.1,
+    localOffset: [0, -0.67, 0],
+    zoneCode: HIT_ZONE_TO_CODE.leg,
+    hits: procHitUniforms,
   });
 
   const allKitSurfaces: KitPartMaterialHandle[] = [
     jerseySurface,
+    leftArmJerseySurface,
+    rightArmJerseySurface,
     maskSurface,
     visorSurface,
     pantsSurface,
-    glovesSurface,
+    leftGlovesSurface,
+    rightGlovesSurface,
     shoesSurface,
   ];
 
@@ -1939,17 +2279,27 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
   const applyLegacyFallbackKit = (kit: TeamKitTextures) => {
     if (usingSingleAtlas) return;
-    jerseySurface.albedoNode.value = kit.jersey;
-    if (jerseySurface.normalTexNode) jerseySurface.normalTexNode.value = kit.jerseyNormal;
-    maskSurface.albedoNode.value = kit.mask;
-    if (maskSurface.normalTexNode) maskSurface.normalTexNode.value = kit.maskNormal;
-    visorSurface.albedoNode.value = kit.lens;
-    pantsSurface.albedoNode.value = kit.pants;
-    if (pantsSurface.normalTexNode) pantsSurface.normalTexNode.value = kit.pantsNormal;
-    glovesSurface.albedoNode.value = kit.gloves;
-    if (glovesSurface.normalTexNode) glovesSurface.normalTexNode.value = kit.glovesNormal;
-    shoesSurface.albedoNode.value = kit.shoes;
-    if (shoesSurface.normalTexNode) shoesSurface.normalTexNode.value = kit.shoesNormal;
+    for (let i = 0; i < allKitSurfaces.length; i++) {
+      const s = allKitSurfaces[i];
+      if (s.part === 'jersey') {
+        s.albedoNode.value = kit.jersey;
+        if (s.normalTexNode) s.normalTexNode.value = kit.jerseyNormal;
+      } else if (s.part === 'mask') {
+        s.albedoNode.value = kit.mask;
+        if (s.normalTexNode) s.normalTexNode.value = kit.maskNormal;
+      } else if (s.part === 'lens') {
+        s.albedoNode.value = kit.lens;
+      } else if (s.part === 'pants') {
+        s.albedoNode.value = kit.pants;
+        if (s.normalTexNode) s.normalTexNode.value = kit.pantsNormal;
+      } else if (s.part === 'gloves') {
+        s.albedoNode.value = kit.gloves;
+        if (s.normalTexNode) s.normalTexNode.value = kit.glovesNormal;
+      } else if (s.part === 'shoes') {
+        s.albedoNode.value = kit.shoes;
+        if (s.normalTexNode) s.normalTexNode.value = kit.shoesNormal;
+      }
+    }
   };
 
   // Bind single baked 270 KB atlas immediately if cached, or stream asynchronously (fallback to PNGs only if absent!)
@@ -2062,14 +2412,17 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     shoulder.position.set(side * 0.245, 0.445, -0.005);
     upperBody.add(shoulder);
 
-    const upperMesh = new THREE.Mesh(geoms.upperArm, jerseySurface.material);
+    const upperMat = side < 0 ? leftArmJerseySurface.material : rightArmJerseySurface.material;
+    const foreMat = side < 0 ? leftGlovesSurface.material : rightGlovesSurface.material;
+
+    const upperMesh = new THREE.Mesh(geoms.upperArm, upperMat);
     shoulder.add(upperMesh);
 
     const elbow = new THREE.Group();
     elbow.position.set(0, -0.27, 0);
     shoulder.add(elbow);
 
-    const foreMesh = new THREE.Mesh(geoms.forearmGlove, glovesSurface.material);
+    const foreMesh = new THREE.Mesh(geoms.forearmGlove, foreMat);
     if (side < 0) foreMesh.scale.x = -1;
     elbow.add(foreMesh);
 
@@ -2168,6 +2521,26 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   const boneOverlay: IqmPoseBoneOverlay = {};
   const handWorldOut = new THREE.Matrix4();
 
+  // Zero-GC helper: advances wet-to-dry drying (12s) and downward gravity drips (2.5s) across all active slots
+  const stepPaintHits = (dtSec: number) => {
+    if (activeHitCount === 0 || !Number.isFinite(dtSec) || dtSec <= 0) return;
+    const clampedDt = Math.min(dtSec, 60);
+    for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+      if (paintActive[i] === 0) continue;
+      const rec = paintRecords[i];
+      rec.ageSec += clampedDt;
+      const wet = Math.max(0, 1 - rec.ageSec / PAINT_HIT_DRY_DURATION_SEC);
+      rec.wetness = wet;
+      // Gravity drip elongates smoothly over the first ~2.5s while wet, then freezes permanently!
+      const dripFrac = Math.min(1, rec.ageSec / PAINT_HIT_DRIP_GROW_SEC);
+      const dripLen = rec.radius * 0.85 * dripFrac * (2 - dripFrac);
+      iqmHitUniforms.meta[i].value.x = wet;
+      iqmHitUniforms.meta[i].value.y = dripLen;
+      procHitUniforms.meta[i].value.x = wet;
+      procHitUniforms.meta[i].value.y = dripLen;
+    }
+  };
+
   // Promote smoothly from procedural fallback to real GPU-skinned `players/male/tris.iqm`!
   const promoteToIqm = (loaded: LoadedPlayerIqm) => {
     if (disposed || iqmMesh) return;
@@ -2178,9 +2551,10 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
     iqmSkeleton = createIqmSkeleton(loaded.model);
     iqmSurface = createIqmAthleteMaterial({
-      teamHex: resolveRigColorHex(currentColor),
-      hits: hitUniforms,
+      teamHex: currentDisplayHex,
+      hits: iqmHitUniforms,
       atlas: resolvedSharedAtlas ?? null,
+      visibilityRimStrength: visRimEnabled ? visRimStrength : 0,
     });
 
     iqmMesh = new THREE.SkinnedMesh(loaded.geometry, iqmSurface.material);
@@ -2218,6 +2592,33 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     sampleIqmClipFrame(curClip, curClipTime, loaded.model.numFrames, sampleCur);
     applyIqmBlendedPoseToBones(loaded.model, sampleCur, null, 0, iqmSkeleton.bones);
 
+    // Re-project any paint hits already stamped on the procedural fallback onto rigid IQM rest-pose space!
+    if (activeHitCount > 0) {
+      for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+        if (paintActive[i] === 0) continue;
+        const rec = paintRecords[i];
+        TMP_HIT_IQM_POS.set(rec.localPos[0], rec.localPos[1] + 0.75, rec.localPos[2]);
+        const res = unskinHitToIqmRestPose(
+          loaded.model,
+          iqmSkeleton.bones,
+          TMP_HIT_IQM_POS,
+          rec.hitZone,
+          TMP_HIT_REST_POS,
+        );
+        rec.boneIndex = res.boneIndex;
+        rec.hitZone = res.hitZone;
+        rec.restPos[0] = TMP_HIT_REST_POS.x;
+        rec.restPos[1] = TMP_HIT_REST_POS.y;
+        rec.restPos[2] = TMP_HIT_REST_POS.z;
+        iqmHitUniforms.pos[i].value.set(
+          TMP_HIT_REST_POS.x,
+          TMP_HIT_REST_POS.y,
+          TMP_HIT_REST_POS.z,
+          rec.radius,
+        );
+      }
+    }
+
     procGroup.visible = false;
     iqmGroup.visible = true;
   };
@@ -2233,40 +2634,168 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   }
 
   const clearPaintHits = () => {
-    for (let i = 0; i < 4; i++) {
-      hitPosArr[i].value.set(0, 0, 0, 0);
-      hitColArr[i].value.set(1, 0, 0, 0);
+    for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+      iqmHitUniforms.pos[i].value.set(0, 0, 0, 0);
+      iqmHitUniforms.col[i].value.set(1, 0, 0, 0);
+      iqmHitUniforms.meta[i].value.set(0, 0, 0, 1);
+      procHitUniforms.pos[i].value.set(0, 0, 0, 0);
+      procHitUniforms.col[i].value.set(1, 0, 0, 0);
+      procHitUniforms.meta[i].value.set(0, 0, 0, 1);
+      if (procHitUniforms.zone) procHitUniforms.zone[i].value = -1;
+      paintActive[i] = 0;
+      const rec = paintRecords[i];
+      rec.radius = 0;
+      rec.ageSec = 0;
+      rec.wetness = 0;
+      rec.boneIndex = -1;
     }
+    activeHitCount = 0;
     hitCursor = 0;
+  };
+
+  const getProcLimbGroupForZone = (zone: CharacterHitZone, lx: number): THREE.Object3D => {
+    if (zone === 'head') return headGroup;
+    if (zone === 'arm_l') return leftArm.shoulder;
+    if (zone === 'arm_r') return rightArm.shoulder;
+    if (zone === 'leg') return lx < 0 ? leftLeg.hip : rightLeg.hip;
+    return upperBody;
   };
 
   const addPaintHit = (
     localPos: THREE.Vector3 | [number, number, number],
-    color: TeamColor,
+    color: PaintHitColorInput,
     radius = 0.21,
+    hitZone?: CharacterHitZone,
   ) => {
-    const slot = hitCursor & 3;
+    const slot = hitCursor % MAX_CHARACTER_PAINT_HITS;
     hitCursor++;
+    if (paintActive[slot] === 0) {
+      paintActive[slot] = 1;
+      activeHitCount = Math.min(MAX_CHARACTER_PAINT_HITS, activeHitCount + 1);
+    }
+
     const lx = Array.isArray(localPos) ? localPos[0] : localPos.x;
     const ly = Array.isArray(localPos) ? localPos[1] : localPos.y;
     const lz = Array.isArray(localPos) ? localPos[2] : localPos.z;
-    const c = new THREE.Color(TEAM_HEX[color] ?? 0xff3b4d);
-    hitPosArr[slot].value.set(lx, ly, lz, Math.max(0.08, Math.min(0.4, radius)));
-    hitColArr[slot].value.set(c.r, c.g, c.b, 1.0);
+    const safeRadius = Math.max(0.08, Math.min(0.4, Number.isFinite(radius) ? radius : 0.21));
+    const colorHex = resolvePaintColorHex(color);
+    TMP_HIT_COLOR.setHex(colorHex);
+
+    // 1. Resolve rigid rest-pose model coordinates (`y = 0..1.75m`) via inverse skinning on active IQM skeleton
+    TMP_HIT_IQM_POS.set(lx, ly + 0.75, lz);
+    let resolvedZone: CharacterHitZone = hitZone ?? inferHitZoneFromRigLocal(lx, ly);
+    let resolvedBone = -1;
+    if (iqmLoaded && iqmSkeleton) {
+      const res = unskinHitToIqmRestPose(
+        iqmLoaded.model,
+        iqmSkeleton.bones,
+        TMP_HIT_IQM_POS,
+        hitZone,
+        TMP_HIT_REST_POS,
+      );
+      resolvedZone = res.hitZone;
+      resolvedBone = res.boneIndex;
+    } else {
+      TMP_HIT_REST_POS.copy(TMP_HIT_IQM_POS);
+    }
+
+    // 2. Transform hit cleanly into the matching procedural limb group's local space (standalone fallback parity!)
+    root.updateMatrixWorld(true);
+    TMP_HIT_WORLD.set(lx, ly, lz).applyMatrix4(root.matrixWorld);
+    const procLimb = getProcLimbGroupForZone(resolvedZone, lx);
+    TMP_HIT_PROC.copy(TMP_HIT_WORLD);
+    procLimb.worldToLocal(TMP_HIT_PROC);
+
+    // Deterministic organic splatter orientation seed per hit
+    const seed =
+      ((slot + 1) * 1.913 + Math.abs(TMP_HIT_REST_POS.x * 13.7 + TMP_HIT_REST_POS.y * 7.3 + TMP_HIT_REST_POS.z * 11.1)) %
+      (Math.PI * 2);
+    const sinSeed = Math.sin(seed);
+    const cosSeed = Math.cos(seed);
+
+    const rec = paintRecords[slot];
+    rec.slot = slot;
+    rec.restPos[0] = TMP_HIT_REST_POS.x;
+    rec.restPos[1] = TMP_HIT_REST_POS.y;
+    rec.restPos[2] = TMP_HIT_REST_POS.z;
+    rec.localPos[0] = lx;
+    rec.localPos[1] = ly;
+    rec.localPos[2] = lz;
+    rec.hitZone = resolvedZone;
+    rec.boneIndex = resolvedBone;
+    rec.radius = safeRadius;
+    rec.colorHex = colorHex;
+    rec.ageSec = 0;
+    rec.wetness = 1.0;
+    rec.seed = seed;
+
+    iqmHitUniforms.pos[slot].value.set(
+      TMP_HIT_REST_POS.x,
+      TMP_HIT_REST_POS.y,
+      TMP_HIT_REST_POS.z,
+      safeRadius,
+    );
+    iqmHitUniforms.col[slot].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
+    iqmHitUniforms.meta[slot].value.set(1.0, 0.0, sinSeed, cosSeed);
+
+    procHitUniforms.pos[slot].value.set(
+      TMP_HIT_PROC.x,
+      TMP_HIT_PROC.y,
+      TMP_HIT_PROC.z,
+      safeRadius,
+    );
+    procHitUniforms.col[slot].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
+    procHitUniforms.meta[slot].value.set(1.0, 0.0, sinSeed, cosSeed);
+    if (procHitUniforms.zone) {
+      procHitUniforms.zone[slot].value = HIT_ZONE_TO_CODE[resolvedZone];
+    }
+  };
+
+  const addPaintHitFromOffset = (
+    hitLocalOffset: Vec3,
+    color: PaintHitColorInput,
+    hitZone?: CharacterHitZone,
+    radius = 0.21,
+  ) => {
+    convertHitLocalOffsetToRigLocal(hitLocalOffset, TMP_HIT_OFFSET_LOCAL);
+    addPaintHit(TMP_HIT_OFFSET_LOCAL, color, radius, hitZone);
+  };
+
+  const getPaintHitCount = (): number => activeHitCount;
+
+  const getPaintHits = (): readonly CharacterPaintHitRecord[] => {
+    const out: CharacterPaintHitRecord[] = [];
+    for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
+      if (paintActive[i] !== 0) {
+        const r = paintRecords[i];
+        out.push({
+          ...r,
+          restPos: [r.restPos[0], r.restPos[1], r.restPos[2]],
+          localPos: [r.localPos[0], r.localPos[1], r.localPos[2]],
+        });
+      }
+    }
+    return out;
+  };
+
+  const applyDisplayHexImpl = (hex: number) => {
+    const cleanHex = (Number.isFinite(hex) ? Math.round(hex) : NEUTRAL_HEX) & 0xffffff;
+    currentDisplayHex = cleanHex;
+    for (let i = 0; i < allKitSurfaces.length; i++) {
+      allKitSurfaces[i].uTeamColor.value.setHex(cleanHex);
+    }
+    if (iqmSurface) {
+      iqmSurface.uTeamColor.value.setHex(cleanHex);
+    }
+    podMat.color.setHex(cleanHex);
+    podMat.emissive.setHex(cleanHex);
   };
 
   const setTeamColorImpl = (color: RigTeamColor) => {
-    if (color === currentColor) return;
-    currentColor = color;
     const hex = resolveRigColorHex(color);
-    for (let i = 0; i < allKitSurfaces.length; i++) {
-      allKitSurfaces[i].uTeamColor.value.setHex(hex);
-    }
-    if (iqmSurface) {
-      iqmSurface.uTeamColor.value.setHex(hex);
-    }
-    podMat.color.setHex(hex);
-    podMat.emissive.setHex(hex);
+    if (color === currentColor && currentDisplayHex === hex) return;
+    currentColor = color;
+    applyDisplayHexImpl(hex);
 
     // In single-atlas mode, changing `uTeamColor` updates ALL kit parts & IQM instantaneously (0 texture swaps!)
     if (!usingSingleAtlas && resolvedSharedAtlas === null && color !== 'neutral') {
@@ -2279,13 +2808,73 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     }
   };
 
+  const setDisplayColorImpl = (color: number | RigTeamColor) => {
+    if (typeof color === 'string') {
+      setTeamColorImpl(color);
+      return;
+    }
+    applyDisplayHexImpl(color);
+  };
+
+  const setVisibilityRimImpl = (enabled: boolean, strength?: number) => {
+    const clamped = enabled
+      ? clampVisibilityRimStrength(strength !== undefined ? strength : DEFAULT_VISIBILITY_RIM_STRENGTH)
+      : 0;
+    visRimEnabled = enabled && clamped > 0;
+    visRimStrength = visRimEnabled ? clamped : 0;
+    for (let i = 0; i < allKitSurfaces.length; i++) {
+      allKitSurfaces[i].uVisRimBoost.value = visRimStrength;
+      allKitSurfaces[i].material.depthTest = true;
+    }
+    if (iqmSurface) {
+      iqmSurface.uVisRimBoost.value = visRimStrength;
+      iqmSurface.material.depthTest = true;
+    }
+  };
+
+  const getVisibilityRimStateImpl = (): VisibilityRimState => ({
+    enabled: visRimEnabled,
+    strength: visRimEnabled ? visRimStrength : 0,
+  });
+
+  const applyTeamPaletteImpl = (
+    playerTeam: TeamId | 0 | null | undefined,
+    localTeam: TeamId | 0 | null | undefined,
+    mapColors: TeamColorsMap | undefined,
+    mode: TeamPaletteMode,
+    highContrastRim: boolean | number = false,
+  ): ResolvedPlayerDisplayColor => {
+    const resolved = resolvePlayerDisplayColor(playerTeam, localTeam, mapColors, mode, highContrastRim);
+    if (resolved.isNeutral) {
+      setTeamColorImpl('neutral');
+    } else if (mode === 'classic_map' && resolved.semanticColor !== 'neutral') {
+      setTeamColorImpl(resolved.semanticColor);
+    } else {
+      setDisplayColorImpl(resolved.hex);
+    }
+    setVisibilityRimImpl(resolved.rimStrength > 0, resolved.rimStrength);
+    return resolved;
+  };
+
   return {
     root,
 
     setTeamColor: setTeamColorImpl,
+    setDisplayColor: setDisplayColorImpl,
+    setVisibilityRim: setVisibilityRimImpl,
+    getVisibilityRimState: getVisibilityRimStateImpl,
+    applyTeamPalette: applyTeamPaletteImpl,
+
+    update(dtSec: number) {
+      explicitUpdateUsed = true;
+      stepPaintHits(dtSec);
+    },
 
     addPaintHit,
+    addPaintHitFromOffset,
     clearPaintHits,
+    getPaintHitCount,
+    getPaintHits,
 
     setActiveMarker(marker: MarkerId) {
       if (marker !== currentMarker) {
@@ -2362,6 +2951,9 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       const rawDt = extra?.dt ?? (nowMs - lastPosePerfMs) * 0.001;
       lastPosePerfMs = nowMs;
       const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) && rawDt > 0 ? rawDt : 0.016));
+      if (!explicitUpdateUsed) {
+        stepPaintHits(dt);
+      }
 
       const cx = root.position.x;
       const cy = root.position.y;

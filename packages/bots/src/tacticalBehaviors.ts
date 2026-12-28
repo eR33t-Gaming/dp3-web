@@ -1,0 +1,787 @@
+import { TeamId, Vec3 } from '@dp3/bsp';
+import {
+  BARREL_RANK,
+  GameMode,
+  MARKER_PROFILES,
+  MARKER_RANK,
+  MatchWorld,
+  PHYSICS_PRESETS,
+  SimPickup,
+  SimPlayer,
+  normalizeBarrelId,
+  normalizeHopperCapacity,
+  normalizeMarkerId,
+} from '@dp3/sim';
+
+/**
+ * Competitive 4-role tactical model for both 2-team and 4-team DP2 CTF:
+ * - `runner`: Primary flag assault / live flag carrier.
+ * - `escort`: Actively shadows & screens the live friendly flag carrier (or wings the runner on breakout).
+ * - `anchor`: Holds forward home-base defense bunker, collapses on base intruders, & returns dropped friendly flags.
+ * - `flanker`: Works opposite lanes, contests power markers, & pressures enemy carriers.
+ */
+export type BotRole = 'runner' | 'escort' | 'anchor' | 'flanker';
+
+export type RolloutTargetKind = 'none' | 'power_marker' | 'bunker' | 'flag_lane';
+
+export type SnapPeekPhase = 'open' | 'peek_out' | 'tuck';
+
+export interface BotTacticalSnapshot {
+  readonly botId: string;
+  readonly team: TeamId;
+  readonly role: BotRole;
+  readonly lane: -1 | 0 | 1;
+  readonly rolloutActive: boolean;
+  readonly rolloutKind: RolloutTargetKind;
+  readonly snapPhase: SnapPeekPhase;
+  readonly snapShotsRemaining: number;
+  readonly suppressing: boolean;
+  readonly suppressBallsRemaining: number;
+  readonly escortingCarrierId: string | null;
+}
+
+export interface StrafeRolloutOutput {
+  forward: number;
+  right: number;
+  wantJump: boolean;
+  nextAirStrafeSign: number;
+}
+
+export interface BunkerSnapInput {
+  now: number;
+  tick: number;
+  slot: number;
+  mode: GameMode;
+  isClutch: boolean;
+  markerId: SimPlayer['marker'];
+  nearCover: number;
+  coverPeekX: number;
+  coverPeekY: number;
+  targetDistSq: number;
+  lookYaw: number;
+  baseForward: number;
+  baseRight: number;
+  speed2d: number;
+  onGround: boolean;
+  carryingFlag: boolean;
+  noAir: boolean;
+  muzzleClear: boolean;
+  shotsFiredSinceLastTick: number;
+}
+
+export interface BunkerSnapState {
+  phase: SnapPeekPhase;
+  phaseEndMs: number;
+  shotsRemaining: number;
+  strafeSign: number;
+  peeksCompleted: number;
+  slideUntilMs: number;
+  slideCooldownMs: number;
+}
+
+export interface BunkerSnapOutput {
+  forward: number;
+  right: number;
+  wantCrouch: boolean;
+  wantJump: boolean;
+  allowFire: boolean;
+  triggerSlide: boolean;
+}
+
+export interface SuppressionEconomyResult {
+  allowed: boolean;
+  burstBalls: number;
+  co2Ratio: number;
+}
+
+export interface EscortGoalOutput {
+  goalX: number;
+  goalY: number;
+  goalZ: number;
+  screeningThreat: boolean;
+  priorityThreatId: string | null;
+}
+
+/**
+ * Narrow duck-typed view so bots gracefully respect intermission, pre-round countdowns,
+ * and future or live Scrim Warmup / Ready-Up / Pause flags without breaking strict types.
+ */
+interface ScrimAwareWorldView {
+  roundState?: string;
+  roundCountdownMs?: number;
+  scrimWarmup?: boolean;
+  isScrimWarmup?: boolean;
+  warmupActive?: boolean;
+  scrimState?: string;
+  matchPhase?: string;
+  paused?: boolean;
+  scrim?: {
+    phase?: string;
+    warmup?: boolean;
+    readyCheck?: boolean;
+    paused?: boolean;
+  } | null;
+}
+
+export const OPENING_ROLLOUT_DURATION_MS = 3600;
+export const SUPPRESSION_MIN_AMMO = 16;
+export const SUPPRESSION_MIN_CO2_RATIO = 0.22;
+export const SUPPRESSION_CONSERVE_CO2_RATIO = 0.34;
+export const SUPPRESSION_HEALTHY_CO2_RATIO = 0.48;
+
+// Preallocated zero-GC per-team scratch buckets for dynamic role assignment
+const TEAM_BOTS: readonly SimPlayer[][] = [[], [], [], [], []];
+
+function wrapDeltaRad(delta: number): number {
+  let d = delta;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+/**
+ * Returns `true` when bots must stand down (hold fire, grenades, movement, & stuck counters):
+ * - Intermission / post-match vote
+ * - Pre-round countdown (`roundCountdownMs > 0`)
+ * - Scrim warmup / ready-up / pause states
+ */
+export function isScrimOrMatchStandDown(world: MatchWorld): boolean {
+  const w = world as unknown as ScrimAwareWorldView;
+  if (w.roundState === 'intermission' || w.roundState === 'warmup' || w.roundState === 'paused' || w.roundState === 'ready') {
+    return true;
+  }
+  if ((w.roundCountdownMs ?? 0) > 0) {
+    return true;
+  }
+  if (w.scrimWarmup === true || w.isScrimWarmup === true || w.warmupActive === true || w.paused === true) {
+    return true;
+  }
+  if (w.scrimState === 'warmup' || w.scrimState === 'ready_check' || w.scrimState === 'paused') {
+    return true;
+  }
+  if (w.matchPhase === 'warmup' || w.matchPhase === 'paused') {
+    return true;
+  }
+  const scrim = w.scrim;
+  if (scrim && (scrim.warmup === true || scrim.paused === true || scrim.readyCheck === true || scrim.phase === 'warmup' || scrim.phase === 'paused')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a bot has sufficient CO2 & paintball reserves to spend 2–3 arcing balls
+ * on lane suppression or bunker-edge pre-firing without starving itself dry.
+ */
+export function evaluateSuppressionEconomy(
+  bot: Pick<SimPlayer, 'noAir' | 'co2SwappingMs' | 'ammo' | 'co2' | 'co2Max' | 'co2Spares'>,
+  isInstagib: boolean,
+): SuppressionEconomyResult {
+  if (isInstagib) {
+    return { allowed: true, burstBalls: 2, co2Ratio: 1 };
+  }
+  if (bot.noAir || bot.co2SwappingMs > 0 || bot.ammo <= SUPPRESSION_MIN_AMMO) {
+    return { allowed: false, burstBalls: 0, co2Ratio: 0 };
+  }
+  const co2Ratio = bot.co2Max > 0 ? bot.co2 / bot.co2Max : 0;
+  const spareCount =
+    bot.co2Spares.g12 + bot.co2Spares.oz7 + bot.co2Spares.oz12 + bot.co2Spares.oz20;
+
+  if (co2Ratio < SUPPRESSION_MIN_CO2_RATIO) {
+    return { allowed: false, burstBalls: 0, co2Ratio };
+  }
+  if (co2Ratio < SUPPRESSION_CONSERVE_CO2_RATIO && spareCount <= 1) {
+    return { allowed: false, burstBalls: 0, co2Ratio };
+  }
+  const burstBalls =
+    co2Ratio >= SUPPRESSION_HEALTHY_CO2_RATIO && bot.ammo >= 36 ? 3 : 2;
+  return { allowed: true, burstBalls, co2Ratio };
+}
+
+/**
+ * Computes disciplined 2–4 ball snap-shot rope budget scaled to the bot's equipped marker & mode.
+ */
+export function computeSnapBurstQuota(
+  markerId: SimPlayer['marker'],
+  mode: GameMode,
+  slot: number,
+  peeksCompleted: number,
+): number {
+  if (mode === 'instagib') return 2;
+  const prof = MARKER_PROFILES[markerId];
+  const rof = prof?.fireIntervalMs ?? 110;
+  // Pump / slow semi markers (PGP, Stingray) snap 2 tight balls; high-ROF speedball markers rope 3-4!
+  if (rof >= 220) return 2;
+  const mix = (slot + peeksCompleted) % 3;
+  if (mode === 'elim') return mix === 0 ? 2 : 3;
+  return mix === 0 ? 4 : mix === 1 ? 3 : 2;
+}
+
+/**
+ * Zero-GC dynamic per-team role assignment supporting 2-team AND 4-team CTF cleanly.
+ *
+ * Guarantees per team:
+ * - Active friendly flag carrier (bot or human): closest alive non-carrier bot becomes `escort`,
+ *   next base-closest bot becomes `anchor`, remaining become `flanker` (carrier bot itself is `runner`).
+ * - No friendly carrier yet: balanced `runner` / `escort` / `anchor` / `flanker` squad split
+ *   (and in 4-team 2v2v2v2 with 2 bots/team: `runner` + `flanker`, switching to `anchor` when own
+ *   flag is stolen/dropped and immediately switching to `escort` when teammate picks up a flag!).
+ */
+export function assignDynamicTeamRoles(
+  players: readonly SimPlayer[],
+  activeTeamCount: 2 | 4,
+  friendlyCarriers: readonly (SimPlayer | null)[],
+  ourFlagStolenBy: readonly (SimPlayer | null)[],
+  ourFlagDropped: readonly boolean[],
+  teamBaseCenters: readonly (Vec3 | null)[],
+  teamAnchors: Readonly<Record<TeamId, Vec3>>,
+  setBotAssignment: (botId: string, role: BotRole, lane: -1 | 0 | 1, escortCarrierId: string | null) => void,
+): void {
+  const maxTeam = activeTeamCount === 4 ? 4 : 2;
+  for (let t = 1; t <= maxTeam; t++) {
+    TEAM_BOTS[t].length = 0;
+  }
+
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (!p.isBot || !p.alive || p.isSpectator) continue;
+    if (p.team >= 1 && p.team <= maxTeam) {
+      TEAM_BOTS[p.team].push(p);
+    }
+  }
+
+  for (let t = 1; t <= maxTeam; t++) {
+    const teamId = t as TeamId;
+    const bots = TEAM_BOTS[t];
+    const count = bots.length;
+    if (count === 0) continue;
+
+    const carrier = friendlyCarriers[t];
+    const base = teamBaseCenters[t] ?? teamAnchors[teamId];
+    const homeThreatened = ourFlagStolenBy[t] !== null || ourFlagDropped[t];
+
+    // Sort deterministically by slot so assignments don't flap randomly between identical distances
+    if (count > 1) {
+      for (let i = 1; i < count; i++) {
+        const cur = bots[i];
+        let j = i - 1;
+        while (j >= 0 && bots[j].slot > cur.slot) {
+          bots[j + 1] = bots[j];
+          j--;
+        }
+        bots[j + 1] = cur;
+      }
+    }
+
+    if (carrier) {
+      // 1. Live friendly flag carrier (human OR bot): assign closest non-carrier bot as dedicated ESCORT!
+      let escortIdx = -1;
+      let bestEscortDistSq = Infinity;
+      const cx = carrier.pmove.origin[0];
+      const cy = carrier.pmove.origin[1];
+      const cz = carrier.pmove.origin[2];
+
+      for (let i = 0; i < count; i++) {
+        const b = bots[i];
+        if (b.id === carrier.id) continue;
+        const dx = b.pmove.origin[0] - cx;
+        const dy = b.pmove.origin[1] - cy;
+        const dz = (b.pmove.origin[2] - cz) * 1.4;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < bestEscortDistSq) {
+          bestEscortDistSq = dSq;
+          escortIdx = i;
+        }
+      }
+
+      // 2. Pick closest remaining non-carrier, non-escort bot to home base as ANCHOR
+      let anchorIdx = -1;
+      let bestAnchorDistSq = Infinity;
+      if (base) {
+        for (let i = 0; i < count; i++) {
+          if (i === escortIdx || bots[i].id === carrier.id) continue;
+          const b = bots[i];
+          const dx = b.pmove.origin[0] - base[0];
+          const dy = b.pmove.origin[1] - base[1];
+          const dSq = dx * dx + dy * dy;
+          if (dSq < bestAnchorDistSq) {
+            bestAnchorDistSq = dSq;
+            anchorIdx = i;
+          }
+        }
+      }
+
+      let flankerCount = 0;
+      for (let i = 0; i < count; i++) {
+        const b = bots[i];
+        if (b.id === carrier.id) {
+          setBotAssignment(b.id, 'runner', 0, null);
+        } else if (i === escortIdx) {
+          setBotAssignment(b.id, 'escort', 0, carrier.id);
+        } else if (i === anchorIdx) {
+          setBotAssignment(b.id, 'anchor', 0, null);
+        } else {
+          const lane: -1 | 0 | 1 = (flankerCount++ & 1) === 0 ? 1 : -1;
+          setBotAssignment(b.id, 'flanker', lane, null);
+        }
+      }
+      continue;
+    }
+
+    // No live friendly carrier: crisp competitive squad split across all team sizes (1..4+ bots)
+    if (count === 1) {
+      setBotAssignment(bots[0].id, 'runner', 0, null);
+    } else if (count === 2) {
+      // Classic 4-team 2v2v2v2 or 2v2: 1 primary runner + 1 flanker (or anchor when home flag is threatened!)
+      setBotAssignment(bots[0].id, 'runner', 0, null);
+      setBotAssignment(bots[1].id, homeThreatened ? 'anchor' : 'flanker', homeThreatened ? 0 : (teamId & 1 ? 1 : -1), null);
+    } else if (count === 3) {
+      setBotAssignment(bots[0].id, 'runner', 0, null);
+      setBotAssignment(bots[1].id, 'flanker', 1, null);
+      setBotAssignment(bots[2].id, 'anchor', -1, null);
+    } else {
+      // 4+ bots/team: full competitive 4-role core (runner, escort, flanker, anchor, then alternating flankers)
+      const baseRoles: readonly BotRole[] = ['runner', 'escort', 'flanker', 'anchor'];
+      const baseLanes: readonly (-1 | 0 | 1)[] = [0, 1, -1, 0];
+      for (let i = 0; i < count; i++) {
+        const role: BotRole = i < 4 ? baseRoles[i] : 'flanker';
+        const lane: -1 | 0 | 1 = i < 4 ? baseLanes[i] : (i & 1) === 0 ? 1 : -1;
+        setBotAssignment(bots[i].id, role, lane, null);
+      }
+    }
+  }
+}
+
+/**
+ * Computes coordinated positioning for an active `escort` bot shadowing their team's live flag carrier.
+ * - If an enemy is actively threatening/chasing the carrier within 560u, screens between carrier & threat!
+ * - Otherwise runs ~140u ahead & slightly offset laterally along the carrier's route home so the escort
+ *   clears corners without body-blocking the carrier's bunny-hop line.
+ */
+export function computeEscortGoalInto(
+  bot: SimPlayer,
+  carrier: SimPlayer,
+  homeBase: Vec3 | null,
+  players: readonly SimPlayer[],
+  out: EscortGoalOutput,
+): void {
+  const cx = carrier.pmove.origin[0];
+  const cy = carrier.pmove.origin[1];
+  const cz = carrier.pmove.origin[2];
+
+  // Scan for closest alive enemy threatening our flag carrier within 560u
+  let threat: SimPlayer | null = null;
+  let bestThreatSq = 560 * 560;
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (!p.alive || p.isSpectator || p.team === bot.team) continue;
+    const dx = p.pmove.origin[0] - cx;
+    const dy = p.pmove.origin[1] - cy;
+    const dz = p.pmove.origin[2] - cz;
+    const dSq = dx * dx + dy * dy + dz * dz * 0.5;
+    if (dSq < bestThreatSq) {
+      bestThreatSq = dSq;
+      threat = p;
+    }
+  }
+
+  const distBotToCarrier = Math.hypot(bot.pmove.origin[0] - cx, bot.pmove.origin[1] - cy);
+
+  if (threat) {
+    // Interpose ~45% of the way from carrier toward the pursuing threat to screen & engage!
+    const tx = threat.pmove.origin[0];
+    const ty = threat.pmove.origin[1];
+    const tz = threat.pmove.origin[2];
+    const dtx = tx - cx;
+    const dty = ty - cy;
+    const dLen = Math.hypot(dtx, dty) || 1;
+    const screenDist = Math.min(180, Math.max(85, dLen * 0.45));
+    out.goalX = cx + (dtx / dLen) * screenDist;
+    out.goalY = cy + (dty / dLen) * screenDist;
+    out.goalZ = (cz + tz) * 0.5;
+    out.screeningThreat = true;
+    out.priorityThreatId = threat.id;
+    return;
+  }
+
+  out.screeningThreat = false;
+  out.priorityThreatId = null;
+
+  if (distBotToCarrier > 320 || !homeBase) {
+    // Sprint straight to close distance onto carrier's flank
+    out.goalX = cx;
+    out.goalY = cy;
+    out.goalZ = cz;
+    return;
+  }
+
+  // Lead 135u ahead of carrier toward home base + 54u lateral wing offset so we never block their jump line!
+  const dx = homeBase[0] - cx;
+  const dy = homeBase[1] - cy;
+  const len = Math.hypot(dx, dy) || 1;
+  const fwdX = dx / len;
+  const fwdY = dy / len;
+  const sideSign = (bot.slot & 1) === 0 ? 1 : -1;
+  const wingX = -fwdY * sideSign;
+  const wingY = fwdX * sideSign;
+  const lead = Math.min(155, len * 0.45);
+  const wing = len > 240 ? 52 : 24;
+
+  out.goalX = cx + fwdX * lead + wingX * wing;
+  out.goalY = cy + fwdY * lead + wingY * wing;
+  out.goalZ = cz;
+}
+
+/**
+ * Finds a high-value midfield/lane upgrade pickup (especially power markers like Carbine/Automag/Autococker)
+ * for an opening breakout rollout without derailing bots into unreachable rooms or back-base detours.
+ */
+export function findRolloutPowerPickupInto(
+  bot: SimPlayer,
+  pickups: readonly SimPickup[],
+  preferredLane: -1 | 0 | 1,
+  role: BotRole,
+  myComp: number,
+  arenaCenterX: number,
+  arenaCenterY: number,
+  nearestNodeFn: (pos: Vec3) => number,
+  componentIdArr: Int32Array,
+  laneArr: Int8Array,
+  outGoal: Vec3,
+): boolean {
+  const n = pickups.length;
+  if (n === 0 || role === 'anchor') return false;
+
+  const bx = bot.pmove.origin[0];
+  const by = bot.pmove.origin[1];
+  const bz = bot.pmove.origin[2];
+  const botCenterDist = Math.hypot(bx - arenaCenterX, by - arenaCenterY);
+  const curMarkerRank = MARKER_RANK[bot.marker];
+  const curBarrelRank = BARREL_RANK[bot.barrel];
+  const maxDist = role === 'runner' ? 560 : 920;
+
+  let bestScore = -Infinity;
+  let found = false;
+
+  for (let i = 0; i < n; i++) {
+    const pk = pickups[i];
+    if (!pk.available) continue;
+
+    let value = 0;
+    if (pk.kind === 'marker') {
+      const rank = MARKER_RANK[normalizeMarkerId(pk.subtype, 'pgp')];
+      if (rank <= curMarkerRank) continue;
+      // Runners only detour for a true power marker jump (+2 tiers or top-tier Automag/Carbine)
+      if (role === 'runner' && rank < curMarkerRank + 2) continue;
+      value = 500 + (rank - curMarkerRank) * 140;
+    } else if (role !== 'runner' && pk.kind === 'barrel') {
+      const rank = BARREL_RANK[normalizeBarrelId(pk.subtype, 'none')];
+      if (rank <= curBarrelRank) continue;
+      value = 260 + (rank - curBarrelRank) * 70;
+    } else if (role !== 'runner' && pk.kind === 'hopper') {
+      const cap = normalizeHopperCapacity(pk.subtype);
+      if (cap <= bot.hopperMax) continue;
+      value = 240;
+    } else {
+      continue;
+    }
+
+    const dx = pk.origin[0] - bx;
+    const dy = pk.origin[1] - by;
+    const dz = pk.origin[2] - bz;
+    if (dz > 128 || dz < -160) continue;
+    const dist2d = Math.hypot(dx, dy);
+    if (dist2d < 90 || dist2d > maxDist) continue;
+
+    // Must advance toward midfield / arena center — NEVER pull bots backward into spawn side-closets!
+    const pkCenterDist = Math.hypot(pk.origin[0] - arenaCenterX, pk.origin[1] - arenaCenterY);
+    if (pkCenterDist > botCenterDist + 80) continue;
+
+    const pNode = nearestNodeFn(pk.origin);
+    if (pNode < 0) continue;
+    if (myComp >= 0 && componentIdArr[pNode] !== myComp) continue;
+
+    const laneBonus = laneArr[pNode] === preferredLane ? 160 : laneArr[pNode] === 0 ? 60 : -90;
+    const forwardBonus = Math.min(180, Math.max(0, (botCenterDist - pkCenterDist) * 0.35));
+    const score = value + laneBonus + forwardBonus - dist2d * 0.58;
+    if (score > bestScore) {
+      bestScore = score;
+      outGoal[0] = pk.origin[0];
+      outGoal[1] = pk.origin[1];
+      outGoal[2] = pk.origin[2];
+      found = true;
+    }
+  }
+
+  return found && bestScore > 60;
+}
+
+/**
+ * Authentic Q2/DP2 opening strafe-jump & high-speed bunny-hop kinematics solver.
+ *
+ * Matches `stepPmove()` (`PM_Accelerate(airAccel)` for `q2` and `airAccelerate(30)` for `qw`)
+ * so bots smoothly carve opening strafe-jump arcs off spawn and accelerate cleanly to 360–445 u/s
+ * without drifting into bunker walls or gateposts.
+ */
+export function computeStrafeJumpRolloutInto(
+  velX: number,
+  velY: number,
+  speed2d: number,
+  onGround: boolean,
+  jumpHeld: boolean,
+  moveYaw: number,
+  lookYaw: number,
+  airStrafeSign: number,
+  physicsPresetId: keyof typeof PHYSICS_PRESETS,
+  isRollout: boolean,
+  strafeCap: number,
+  baseForward: number,
+  baseRight: number,
+  out: StrafeRolloutOutput,
+): void {
+  const phys = PHYSICS_PRESETS[physicsPresetId] ?? PHYSICS_PRESETS.q2_plus_arena;
+  out.forward = baseForward;
+  out.right = baseRight;
+  out.wantJump = false;
+  out.nextAirStrafeSign = airStrafeSign;
+
+  // During opening rollout, trigger Hop #1 early (~215 u/s) with a diagonal circle-jump launch!
+  const takeoffSpeed = isRollout ? 215 : 265;
+  if (onGround) {
+    if (!jumpHeld && speed2d >= takeoffSpeed) {
+      out.wantJump = true;
+      if (isRollout && speed2d < 310) {
+        // Subtle 22-deg circle-jump pre-turn off the ground gives an immediate Q2 launch boost!
+        const launchAngle = moveYaw + airStrafeSign * 0.36;
+        const rel = launchAngle - lookYaw;
+        out.forward = Math.cos(rel);
+        out.right = -Math.sin(rel);
+      }
+    }
+    return;
+  }
+
+  // Airborne optimal strafe-jump arc: steer wish vector to the exact acceleration edge!
+  const minAirSpeed = isRollout ? 190 : 260;
+  if (speed2d < minAirSpeed || speed2d >= strafeCap) {
+    return;
+  }
+
+  const velYaw = Math.atan2(velY, velX);
+  const drift = wrapDeltaRad(velYaw - moveYaw);
+  const maxDrift = isRollout ? 0.56 : 0.45;
+  if (Math.abs(drift) >= maxDrift) {
+    return;
+  }
+
+  const flipThresh = isRollout ? 0.085 : 0.07;
+  let nextSign = airStrafeSign;
+  if (drift > flipThresh) nextSign = -1;
+  else if (drift < -flipThresh) nextSign = 1;
+  out.nextAirStrafeSign = nextSign;
+
+  let optAngle: number;
+  if (phys.airAccelMode === 'qw') {
+    // QuakeWorld airAccelerate caps wishSpeed at 30u/s -> steep ~80-86 deg optimal air-strafe!
+    const wishCap = 30;
+    const accelStep = Math.min(wishCap, phys.airAccel * (1 / 64) * wishCap);
+    const cosA = Math.min(0.99, Math.max(0.05, (wishCap - accelStep) / Math.max(wishCap, speed2d)));
+    optAngle = Math.acos(cosA);
+  } else {
+    // Authentic Quake 2 / DP2 PM_Accelerate(airAccel): dot(vel, wish) <= 300 - (airAccel * 300 / 64)
+    const accelStep = (phys.airAccel * 300) / 64;
+    const cosA = Math.min(0.995, Math.max(0.15, (300 - accelStep) / Math.max(300, speed2d)));
+    optAngle = Math.acos(cosA);
+  }
+
+  const wishAngle = velYaw + nextSign * optAngle;
+  const relWish = wishAngle - lookYaw;
+  out.forward = Math.cos(relWish);
+  out.right = -Math.sin(relWish);
+}
+
+/**
+ * Updates Bunker-Peeking & Snap-Shooting state machine in place (ZERO allocations!).
+ *
+ * When engaging an opponent near cover (`nearCover >= 1`, beyond point-blank, not carrying flag):
+ * - Alternates brief `peek_out` snap-shooting bursts (firing a disciplined 2–4 ball rope counted via
+ *   actual shots fired!) with crisp `tuck` micro-retreats behind cover + crouch-slides into bunkers.
+ * - Mixes up peek sides every 2–3 peeks so human opponents cannot farm a static head angle.
+ */
+export function updateBunkerPeekAndSnapInto(
+  input: BunkerSnapInput,
+  state: BunkerSnapState,
+  out: BunkerSnapOutput,
+): void {
+  const {
+    now,
+    tick,
+    slot,
+    mode,
+    isClutch,
+    markerId,
+    nearCover,
+    coverPeekX,
+    coverPeekY,
+    targetDistSq,
+    lookYaw,
+    baseForward,
+    baseRight,
+    speed2d,
+    onGround,
+    carryingFlag,
+    noAir,
+    muzzleClear,
+    shotsFiredSinceLastTick,
+  } = input;
+
+  out.forward = baseForward;
+  out.right = baseRight;
+  out.wantCrouch = false;
+  out.wantJump = false;
+  out.allowFire = true;
+  out.triggerSlide = false;
+
+  const isElim = mode === 'elim';
+  const isDuel = mode === 'duel';
+  const isInstagib = mode === 'instagib';
+
+  // Flag carriers & CO2-starved bots NEVER stop to bunker-peek: bunny-hop sprint straight to objective!
+  if (carryingFlag || noAir) {
+    state.phase = 'open';
+    out.right = Math.max(-1, Math.min(1, baseRight + state.strafeSign * 0.25));
+    return;
+  }
+
+  const bunkerPeekDistSq = isElim
+    ? 230 * 230
+    : isInstagib
+      ? 260 * 260
+      : isDuel
+        ? 380 * 380
+        : 310 * 310;
+
+  // Near cover & outside point-blank -> active Snap-Shooting & Bunker-Peeking!
+  if (nearCover >= 1 && targetDistSq > bunkerPeekDistSq) {
+    if (state.phase === 'open') {
+      // Enter snap-peek cycle immediately in peek_out with a fresh 2–4 ball rope quota
+      state.phase = 'peek_out';
+      state.shotsRemaining = computeSnapBurstQuota(markerId, mode, slot, state.peeksCompleted);
+      const maxPeekMs = isInstagib ? 360 : isElim ? 440 : isDuel ? 480 : 520;
+      state.phaseEndMs = now + maxPeekMs + (slot % 3) * 45;
+    }
+
+    if (state.phase === 'peek_out' && shotsFiredSinceLastTick > 0) {
+      state.shotsRemaining = Math.max(0, state.shotsRemaining - shotsFiredSinceLastTick);
+    }
+
+    // Transition peek_out -> tuck when the 2–4 ball rope completes OR max exposure timer elapses
+    if (state.phase === 'peek_out' && (state.shotsRemaining <= 0 || now >= state.phaseEndMs)) {
+      state.phase = 'tuck';
+      state.peeksCompleted++;
+      const tuckMs = isInstagib
+        ? 190 + (slot % 2) * 55
+        : isElim
+          ? isClutch
+            ? 290 + (slot % 2) * 80
+            : 340 + (slot % 2) * 90
+          : isDuel
+            ? 210 + (slot % 2) * 65
+            : 230 + (slot % 2) * 80;
+      state.phaseEndMs = now + tuckMs;
+
+      // Crouch-slide cleanly into cover if retreating with speed!
+      if (onGround && speed2d > 205 && now >= state.slideCooldownMs) {
+        state.slideUntilMs = now + 320;
+        state.slideCooldownMs = now + 1900;
+        out.triggerSlide = true;
+      }
+    } else if (state.phase === 'tuck' && now >= state.phaseEndMs) {
+      // Transition tuck -> peek_out with a fresh 2–4 ball snap quota (and periodic side mix-up!)
+      state.phase = 'peek_out';
+      if (state.peeksCompleted > 0 && state.peeksCompleted % 2 === 0) {
+        state.strafeSign = -state.strafeSign;
+      }
+      state.shotsRemaining = computeSnapBurstQuota(markerId, mode, slot, state.peeksCompleted);
+      const maxPeekMs = isInstagib ? 360 : isElim ? 440 : isDuel ? 480 : 520;
+      state.phaseEndMs = now + maxPeekMs + (slot % 3) * 45;
+    }
+
+    const peekingOut = state.phase === 'peek_out';
+    const peekDir = peekingOut ? state.strafeSign : -state.strafeSign;
+    const px = coverPeekX * peekDir;
+    const py = coverPeekY * peekDir;
+
+    if (Math.abs(px) + Math.abs(py) > 0.1) {
+      const peekYaw = Math.atan2(py, px);
+      const pr = peekYaw - lookYaw;
+      const lateralWeight = peekingOut ? 0.88 : 0.96;
+      const fwdBlend = isElim ? 0.2 : 0.3;
+      out.forward = Math.cos(pr) * (peekingOut ? 0.52 : 0.42) + baseForward * fwdBlend;
+      out.right = -Math.sin(pr) * lateralWeight;
+    } else {
+      out.forward = baseForward * (isElim ? 0.22 : 0.35);
+      out.right = peekDir * (peekingOut ? 0.88 : 0.95);
+    }
+
+    if (!peekingOut) {
+      // Brief tuck behind bunker: cut fire cleanly and crouch behind waist cover!
+      out.allowFire = false;
+      const tuckCrouchDistSq = isElim ? 340 * 340 : 480 * 480;
+      if (targetDistSq > tuckCrouchDistSq) {
+        out.wantCrouch = true;
+      }
+    } else {
+      out.allowFire = state.shotsRemaining > 0;
+      // If barrel clipped bunker lip while peeking out, push crisply further past edge & stay upright!
+      if (!muzzleClear) {
+        out.right = state.strafeSign;
+        out.wantCrouch = false;
+      }
+    }
+    return;
+  }
+
+  // Open-lane duel (no nearby bunker cover or point-blank brawl)
+  state.phase = 'open';
+  if (isDuel) {
+    out.right = Math.max(-1, Math.min(1, baseRight * 0.2 + state.strafeSign * 0.95));
+    if (targetDistSq < 260 * 260) {
+      out.forward = -0.45;
+    } else if (targetDistSq > 720 * 720) {
+      out.forward = Math.max(0.55, baseForward);
+    }
+  } else if (isInstagib) {
+    out.right = Math.max(-1, Math.min(1, baseRight * 0.25 + state.strafeSign * 0.92));
+    if (targetDistSq < 240 * 240) {
+      out.forward = -0.4;
+    } else if (targetDistSq > 850 * 850) {
+      out.forward = Math.max(0.55, baseForward);
+    }
+  } else if (isElim && !isClutch) {
+    out.right = Math.max(-1, Math.min(1, baseRight * 0.3 + state.strafeSign * 0.9));
+    if (targetDistSq < 340 * 340) {
+      out.forward = -0.5;
+    } else if (targetDistSq > 1100 * 1100) {
+      out.forward = Math.max(0.25, baseForward * 0.5);
+    } else {
+      out.forward = baseForward * 0.25;
+    }
+  } else {
+    out.right = Math.max(-1, Math.min(1, baseRight * 0.35 + state.strafeSign * 0.9));
+    if (targetDistSq < 280 * 280) {
+      out.forward = -0.45;
+    } else if (targetDistSq > 950 * 950) {
+      out.forward = Math.max(0.5, baseForward);
+    }
+  }
+
+  // Periodic crouch-dip at medium/long range tightens silhouette & dodges headshots
+  if (targetDistSq > 420 * 420 && (tick + slot * 17) % 110 < 24) {
+    out.wantCrouch = true;
+  }
+  if (!muzzleClear) {
+    out.right = state.strafeSign;
+    out.wantCrouch = false;
+  }
+}

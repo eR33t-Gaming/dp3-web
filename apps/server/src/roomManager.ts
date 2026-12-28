@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { BotDirector } from '@dp3/bots';
 import {
   BreakableShatterEvent,
@@ -10,6 +11,8 @@ import {
   RoomSettings,
   RoomSummary,
   SIM_TICK_RATE,
+  ScrimConfigUpdate,
+  ScrimState,
   ServerMessage,
   ShotEvent,
   SpectateMode,
@@ -17,12 +20,32 @@ import {
   TeamId,
   WorldSnapshot,
   encodeBinarySnapshot,
+  getEffectiveScoreLimit,
+  normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
+import {
+  DEFAULT_HISTORY_LIMIT,
+  MatchAnalyticsCollector,
+  MatchAnalyticsHistory,
+  type MatchSummaryRecord,
+  type RecentMatchRecord,
+  formatDiscordMatchRecap,
+} from './matchAnalytics.js';
 
 const CHAT_MAX_LEN = 140;
 const CHAT_RATE_LIMIT_MAX = 5;
 const CHAT_RATE_LIMIT_WINDOW_MS = 4000;
+export const SCRIM_IDLE_REAP_MS = 120_000;
+
+export interface GameRoomScrimOptions {
+  slug: string;
+  botsEnabled?: boolean;
+  teamsLocked?: boolean;
+  readyRequired?: boolean;
+  halftimeAtScore?: number;
+  hostPlayerId?: string | null;
+}
 
 export interface ClientConnection {
   id: string;
@@ -37,14 +60,20 @@ export class GameRoom {
   readonly id: string;
   readonly name: string;
   readonly maxPlayers: number;
+  readonly isScrim: boolean;
+  readonly scrimSlug: string | null;
+  emptySinceMs: number | null;
   world: MatchWorld;
   bots: BotDirector;
+  analytics!: MatchAnalyticsCollector;
   readonly clients = new Map<string, ClientConnection>();
   private readonly createdAtMs = Date.now();
   private lastTickTimeMs = Date.now();
   private accumulatorMs = 0;
   private nextChatId = 1;
   private readonly chatTimestamps = new Map<string, number[]>();
+  private analyticsFinalizedForMatch = false;
+  private prevMatchOver = false;
 
   constructor(
     id: string,
@@ -53,15 +82,129 @@ export class GameRoom {
     mapName: string,
     mode: GameMode,
     maxPlayers = 8,
+    scrimOpts?: GameRoomScrimOptions,
+    private readonly onMatchComplete?: (summary: MatchSummaryRecord) => void,
   ) {
     this.id = id;
     this.name = name;
     this.maxPlayers = maxPlayers;
+    this.isScrim = Boolean(scrimOpts);
+    this.scrimSlug = scrimOpts ? scrimOpts.slug : null;
+    this.emptySinceMs = this.isScrim ? Date.now() : null;
     const map = maps.getMap(mapName);
     this.world = new MatchWorld(id, name, map, mode);
     this.world.setMapPool(maps.listCatalog());
+    if (scrimOpts) {
+      this.world.enableScrim(scrimOpts.slug, {
+        botsEnabled: scrimOpts.botsEnabled ?? false,
+        teamsLocked: scrimOpts.teamsLocked,
+        readyRequired: scrimOpts.readyRequired,
+        halftimeAtScore: scrimOpts.halftimeAtScore,
+        hostPlayerId: scrimOpts.hostPlayerId,
+      });
+    }
     this.bots = new BotDirector(this.world);
     this.rebalanceBots();
+    this.resetAnalytics(Date.now());
+  }
+
+  private resetAnalytics(startedAtMs = Date.now()): void {
+    this.analytics = new MatchAnalyticsCollector({
+      roomId: this.id,
+      scrimSlug: this.world.scrim?.slug ?? this.scrimSlug ?? undefined,
+      mapName: this.world.map.name,
+      mapTitle: this.world.map.title,
+      mode: this.world.mode,
+      activeTeamCount: this.world.activeTeamCount,
+      teamColors: this.world.teamColors,
+      mapBounds: this.world.map.bounds,
+      startedAtMs,
+      scoreLimit: getEffectiveScoreLimit(this.world.mode, this.world.settings),
+    });
+    this.analyticsFinalizedForMatch = false;
+    this.prevMatchOver = this.world.matchOver;
+    for (const p of this.world.players.values()) {
+      if (!p.isSpectator) {
+        this.analytics.registerPlayer({ id: p.id, name: p.name, team: p.team, isBot: p.isBot });
+      }
+    }
+  }
+
+  private finalizeCurrentMatch(
+    endedAtMs: number,
+    pendingSplats: SplatEvent[] = [],
+    pendingGrenadeEvents: GrenadeEvent[] = [],
+    pendingShotEvents: ShotEvent[] = [],
+    pendingShatterEvents: BreakableShatterEvent[] = [],
+  ): MatchSummaryRecord | null {
+    if (this.analyticsFinalizedForMatch) return null;
+    this.analyticsFinalizedForMatch = true;
+    const finalSnap = this.world.buildSnapshot(
+      [],
+      pendingSplats,
+      pendingGrenadeEvents,
+      pendingShotEvents,
+      pendingShatterEvents,
+    );
+    this.analytics.ingestSnapshotDelta(finalSnap);
+    const summary = this.analytics.finalize({
+      endedAtMs,
+      scores: this.world.scores,
+      roundsPlayed: this.world.roundNumber,
+    });
+    this.onMatchComplete?.(summary);
+    return summary;
+  }
+
+  private checkMatchLifecycleTransition(
+    nowMs: number,
+    pendingSplats: SplatEvent[] = [],
+    pendingGrenadeEvents: GrenadeEvent[] = [],
+    pendingShotEvents: ShotEvent[] = [],
+    pendingShatterEvents: BreakableShatterEvent[] = [],
+  ): void {
+    const isOver = this.world.matchOver;
+    if (this.prevMatchOver && !isOver) {
+      this.resetAnalytics(nowMs);
+    } else if (!this.prevMatchOver && isOver && !this.analyticsFinalizedForMatch) {
+      this.finalizeCurrentMatch(
+        nowMs,
+        pendingSplats,
+        pendingGrenadeEvents,
+        pendingShotEvents,
+        pendingShatterEvents,
+      );
+    }
+    this.prevMatchOver = isOver;
+  }
+
+  getScrimState(): ScrimState | undefined {
+    if (!this.world.scrim) return undefined;
+    return {
+      ...this.world.scrim,
+      readyPlayerIds: [...this.world.scrim.readyPlayerIds],
+    };
+  }
+
+  setScrimReady(
+    playerId: string,
+    ready: boolean,
+  ): { ok: boolean; started?: boolean; error?: string } {
+    return this.world.setScrimReady(playerId, ready);
+  }
+
+  updateScrimConfig(
+    playerId: string,
+    cfg: ScrimConfigUpdate,
+  ): { ok: boolean; error?: string; botsEnabledChanged?: boolean } {
+    const res = this.world.updateScrimConfig(playerId, cfg);
+    if (!res.ok) return res;
+    if (res.botsEnabledChanged) {
+      this.rebalanceBots();
+    }
+    this.checkMatchLifecycleTransition(Date.now());
+    this.world.metaVersion++;
+    return res;
   }
 
   get humanCount(): number {
@@ -104,6 +247,13 @@ export class GameRoom {
    * - After team switches, bots rebalance evenly across all active teams!
    */
   rebalanceBots(): void {
+    if (this.world.scrim?.isScrim && !this.world.scrim.botsEnabled) {
+      while (this.world.retireOneBot()) {
+        // Retire all bots cleanly when scrim has bots disabled
+      }
+      return;
+    }
+
     const numTeams = this.world.activeTeamCount;
     const initial = this.getActiveTeamStats();
     const targetTotal =
@@ -173,14 +323,19 @@ export class GameRoom {
     this.world.retireOneBot(team);
     conn.lastSentMetaVersion = 0;
     this.clients.set(conn.id, conn);
+    this.emptySinceMs = null;
     this.world.addPlayer(conn.id, name, false, team);
+    this.analytics.registerPlayer({ id: conn.id, name, team, isBot: false });
     this.rebalanceBots();
   }
 
-  removeHuman(playerId: string): void {
-    this.clients.delete(playerId);
+  removeHuman(playerId: string, nowMs = Date.now()): void {
+    const hadClient = this.clients.delete(playerId);
     this.chatTimestamps.delete(playerId);
     this.world.removePlayer(playerId);
+    if (this.clients.size === 0 && (hadClient || this.emptySinceMs === null)) {
+      this.emptySinceMs = nowMs;
+    }
     this.rebalanceBots();
   }
 
@@ -337,6 +492,7 @@ export class GameRoom {
     const catalog = this.maps.listCatalog();
     const metaMsg = this.world.buildMetaMessage(allRooms);
     const metaStr = JSON.stringify(metaMsg);
+    const scrim = this.getScrimState();
     for (const c of this.clients.values()) {
       c.send({
         type: 'welcome',
@@ -349,8 +505,9 @@ export class GameRoom {
         settings: { ...this.world.settings },
         maps: catalog,
         rooms: allRooms,
+        ...(scrim ? { scrim } : {}),
       });
-      if (c.binary) {
+      if (c.binary || this.isScrim) {
         if (c.sendRawJson) c.sendRawJson(metaStr);
         else c.send(metaMsg);
       }
@@ -368,9 +525,21 @@ export class GameRoom {
   }
 
   switchMap(mapName: string, mode?: GameMode): void {
+    if (!this.analyticsFinalizedForMatch && this.world.matchOver) {
+      this.finalizeCurrentMatch(Date.now());
+    }
     const nextMap = this.maps.getMap(mapName);
     const nextMode = mode ?? this.world.mode;
     const prevSettings = { ...this.world.settings };
+    const prevScrim = this.world.scrim
+      ? {
+          hostPlayerId: this.world.scrim.hostPlayerId ?? null,
+          botsEnabled: this.world.scrim.botsEnabled,
+          teamsLocked: this.world.scrim.teamsLocked,
+          readyRequired: this.world.scrim.readyRequired,
+          halftimeAtScore: this.world.scrim.halftimeAtScore,
+        }
+      : null;
     const existingHumans = [...this.world.players.values()]
       .filter((p) => !p.isBot)
       .map((p) => ({
@@ -382,6 +551,9 @@ export class GameRoom {
 
     this.world = new MatchWorld(this.id, this.name, nextMap, nextMode, prevSettings);
     this.world.setMapPool(this.maps.listCatalog());
+    if (this.isScrim && this.scrimSlug) {
+      this.world.enableScrim(this.scrimSlug, prevScrim ?? undefined);
+    }
     this.bots = new BotDirector(this.world);
     for (const h of existingHumans) {
       const validTeam = h.team <= this.world.activeTeamCount ? h.team : undefined;
@@ -394,9 +566,11 @@ export class GameRoom {
       c.lastSentMetaVersion = 0;
     }
     this.rebalanceBots();
+    this.resetAnalytics(Date.now());
   }
 
   stepRealTime(nowMs: number, allRooms: RoomSummary[], roomsVersion: number): WorldSnapshot | null {
+    this.checkMatchLifecycleTransition(nowMs);
     if (this.clients.size === 0) {
       this.lastTickTimeMs = nowMs;
       return null;
@@ -422,6 +596,14 @@ export class GameRoom {
       if (tickShatterEvents.length > 0) accumulatedShatterEvents.push(...tickShatterEvents);
       this.accumulatorMs -= stepMs;
       stepped = true;
+
+      this.checkMatchLifecycleTransition(
+        nowMs,
+        accumulatedSplats,
+        accumulatedGrenadeEvents,
+        accumulatedShotEvents,
+        accumulatedShatterEvents,
+      );
 
       // Apply pending map rotation cleanly (from intermission vote or passed callvote)
       if (this.flushPendingMapRotation(allRooms)) {
@@ -458,6 +640,9 @@ export class GameRoom {
       accumulatedShotEvents,
       accumulatedShatterEvents,
     );
+    if (!this.analyticsFinalizedForMatch) {
+      this.analytics.ingestSnapshotDelta(snap);
+    }
     const combinedMetaVersion = this.world.metaVersion * 100000 + roomsVersion;
 
     // 1. FULL 64Hz BINARY BROADCAST (encoded ONCE per room tick as an immutable slice safe for async ws.send queues!)
@@ -494,6 +679,8 @@ export class GameRoom {
 
 export class RoomManager {
   readonly rooms = new Map<string, GameRoom>();
+  readonly scrimRooms = new Map<string, GameRoom>();
+  readonly matchHistory = new MatchAnalyticsHistory(DEFAULT_HISTORY_LIMIT);
   private roomSeq = 1;
   private roomsVersion = 1;
 
@@ -501,18 +688,130 @@ export class RoomManager {
     this.createRoom(maps.getDefaultMapName(), 'ctf');
   }
 
+  private readonly handleMatchComplete = (summary: MatchSummaryRecord): void => {
+    this.matchHistory.push(summary);
+  };
+
+  listRecentMatches(limit?: number): RecentMatchRecord[] {
+    const maxCap = this.matchHistory.maxEntries;
+    const clamped =
+      typeof limit === 'number' && Number.isFinite(limit)
+        ? Math.max(1, Math.min(maxCap, Math.floor(limit)))
+        : maxCap;
+    const raw = this.matchHistory.list();
+    const count = Math.min(clamped, raw.length);
+    const out = new Array<RecentMatchRecord>(count);
+    for (let i = 0; i < count; i++) {
+      const summary = raw[i];
+      out[i] = {
+        ...summary,
+        discordRecap: formatDiscordMatchRecap(summary),
+      };
+    }
+    return out;
+  }
+
+  bumpRoomsVersion(): void {
+    this.roomsVersion++;
+  }
+
   createRoom(mapName: string, mode: GameMode): GameRoom {
     const id = `room-${this.roomSeq}`;
     const label = `eR33t Live #${this.roomSeq}`;
     this.roomSeq++;
-    const room = new GameRoom(id, label, this.maps, mapName, mode, this.maxPlayersPerRoom);
+    const room = new GameRoom(
+      id,
+      label,
+      this.maps,
+      mapName,
+      mode,
+      this.maxPlayersPerRoom,
+      undefined,
+      this.handleMatchComplete,
+    );
     this.rooms.set(id, room);
     this.roomsVersion++;
     return room;
   }
 
-  listSummaries(): RoomSummary[] {
-    return [...this.rooms.values()].map((r) => r.getSummary());
+  private generateUniqueScrimSlug(): string {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const slug = `scrim-${crypto.randomBytes(2).toString('hex')}`;
+      if (!this.scrimRooms.has(slug) && !this.rooms.has(`scrim-${slug}`)) {
+        return slug;
+      }
+    }
+    return `scrim-${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  getScrimRoom(slug: string): GameRoom | null {
+    const normalized = normalizeScrimSlug(slug);
+    if (!normalized) return null;
+    return this.scrimRooms.get(normalized) ?? null;
+  }
+
+  createOrJoinScrim(
+    rawSlug?: string,
+    mapName?: string,
+    mode?: GameMode,
+    botsEnabled?: boolean,
+  ): { room: GameRoom; slug: string; created: boolean } {
+    let slug: string;
+    if (rawSlug !== undefined) {
+      const normalized = normalizeScrimSlug(rawSlug);
+      if (!normalized) {
+        throw new Error('Invalid scrim slug');
+      }
+      slug = normalized;
+    } else {
+      slug = this.generateUniqueScrimSlug();
+    }
+
+    const existing = this.scrimRooms.get(slug);
+    if (existing) {
+      return { room: existing, slug, created: false };
+    }
+
+    const id = `scrim-${slug}`;
+    const label = `Scrim /${slug}`;
+    const resolvedMap = mapName ?? this.maps.getDefaultMapName();
+    const resolvedMode = mode ?? 'ctf';
+    const room = new GameRoom(
+      id,
+      label,
+      this.maps,
+      resolvedMap,
+      resolvedMode,
+      this.maxPlayersPerRoom,
+      {
+        slug,
+        botsEnabled: botsEnabled ?? false,
+      },
+      this.handleMatchComplete,
+    );
+    room.emptySinceMs = Date.now();
+    this.rooms.set(id, room);
+    this.scrimRooms.set(slug, room);
+    this.roomsVersion++;
+    return { room, slug, created: true };
+  }
+
+  listSummaries(includeScrims = false): RoomSummary[] {
+    const out: RoomSummary[] = [];
+    for (const r of this.rooms.values()) {
+      if (!includeScrims && r.isScrim) continue;
+      out.push(r.getSummary());
+    }
+    return out;
+  }
+
+  listSummariesForRoom(roomId?: string): RoomSummary[] {
+    const out: RoomSummary[] = [];
+    for (const r of this.rooms.values()) {
+      if (r.isScrim && r.id !== roomId) continue;
+      out.push(r.getSummary());
+    }
+    return out;
   }
 
   getTelemetry() {
@@ -547,14 +846,14 @@ export class RoomManager {
   assignRoomForJoin(requestedRoomId?: string, requestedMap?: string, requestedMode?: GameMode): GameRoom {
     if (requestedRoomId) {
       const target = this.rooms.get(requestedRoomId);
-      if (target && !target.isFullForHumans) {
+      if (target && !target.isScrim && !target.isFullForHumans) {
         this.ensureWarmOverflowRoom(target.id);
         return target;
       }
     }
 
     const candidates = [...this.rooms.values()]
-      .filter((r) => !r.isFullForHumans)
+      .filter((r) => !r.isScrim && !r.isFullForHumans)
       .filter((r) => !requestedMap || r.world.map.name === requestedMap)
       .filter((r) => !requestedMode || r.world.mode === requestedMode)
       .sort((a, b) => b.humanCount - a.humanCount);
@@ -570,13 +869,13 @@ export class RoomManager {
   }
 
   ensureWarmOverflowRoom(protectRoomId?: string): void {
-    const rooms = [...this.rooms.values()];
-    const hasSpaciousRoom = rooms.some((r) => r.humanCount < this.maxPlayersPerRoom - 1);
-    if (!hasSpaciousRoom && rooms.length < 16) {
+    const publicRooms = [...this.rooms.values()].filter((r) => !r.isScrim);
+    const hasSpaciousRoom = publicRooms.some((r) => r.humanCount < this.maxPlayersPerRoom - 1);
+    if (!hasSpaciousRoom && publicRooms.length < 16) {
       this.createRoom(this.maps.getDefaultMapName(), 'ctf');
     }
-    if (rooms.length > 2) {
-      const empties = rooms.filter((r) => r.humanCount === 0 && r.id !== protectRoomId);
+    if (publicRooms.length > 2) {
+      const empties = publicRooms.filter((r) => r.humanCount === 0 && r.id !== protectRoomId);
       while (empties.length > 1) {
         const drop = empties.pop()!;
         this.rooms.delete(drop.id);
@@ -585,10 +884,50 @@ export class RoomManager {
     }
   }
 
+  reapIdleScrims(nowMs = Date.now(), idleMs = SCRIM_IDLE_REAP_MS): number {
+    let reaped = 0;
+    for (const room of [...this.rooms.values()]) {
+      if (
+        room.isScrim &&
+        room.humanCount === 0 &&
+        room.emptySinceMs !== null &&
+        nowMs - room.emptySinceMs >= idleMs
+      ) {
+        this.rooms.delete(room.id);
+        if (room.scrimSlug && this.scrimRooms.get(room.scrimSlug) === room) {
+          this.scrimRooms.delete(room.scrimSlug);
+        }
+        reaped++;
+      }
+    }
+    if (reaped > 0) {
+      this.roomsVersion++;
+    }
+    return reaped;
+  }
+
   tickAll(nowMs: number): void {
-    const summaries = this.listSummaries();
+    this.reapIdleScrims(nowMs);
+    const publicSummaries = this.listSummaries(false);
     for (const room of this.rooms.values()) {
-      room.stepRealTime(nowMs, summaries, this.roomsVersion);
+      const summaries = room.isScrim
+        ? [...publicSummaries, room.getSummary()]
+        : publicSummaries;
+      try {
+        room.stepRealTime(nowMs, summaries, this.roomsVersion);
+      } catch (err) {
+        console.error(
+          '[DP3][RoomTickError]',
+          JSON.stringify({
+            roomId: room.id,
+            mapName: room.world.map.name,
+            mode: room.world.mode,
+            tick: room.world.tick,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          err,
+        );
+      }
     }
   }
 }

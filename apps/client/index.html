@@ -355,8 +355,9 @@
         >
           <div class="panel-stack">
             <div>
-              <label class="field-label" for="map-select">MAP</label>
-              <select id="map-select" class="select-input"></select>
+              <label class="field-label" for="map-select">MAP VAULT</label>
+              <div id="map-browser-mount" class="map-browser-mount"></div>
+              <select id="map-select" class="select-input hidden" aria-hidden="true" tabindex="-1"></select>
             </div>
 
             <div class="mode-section">
@@ -376,6 +377,8 @@
                 <option value="instagib">INSTAGIB</option>
               </select>
             </div>
+
+            <div id="scrim-panel-mount" class="scrim-panel-mount"></div>
 
             <div class="maps-action-row">
               <button type="button" id="switch-map-btn" class="btn-primary hidden">LOAD MAP</button>
@@ -557,6 +560,24 @@
                     <option value="minimal">Minimal (Icon Only)</option>
                     <option value="full">Full (Labels &amp; Distance)</option>
                   </select>
+                </div>
+                <div class="team-palette-row">
+                  <div class="team-palette-field">
+                    <label class="field-label" for="team-palette-select">
+                      TEAM COLORS <span class="hint-inline">· Visibility &amp; Colorblind</span>
+                    </label>
+                    <select id="team-palette-select" class="select-input compact-select">
+                      <option value="classic_map" selected>Classic Map Colors</option>
+                      <option value="forced_high_contrast">High Contrast (Esports)</option>
+                      <option value="colorblind_deutan">Deuteranopia / Protanopia Safe</option>
+                      <option value="colorblind_tritan">Tritanopia Safe</option>
+                    </select>
+                  </div>
+                  <label class="toggle-row clarity-rim-toggle" for="clarity-rim-toggle">
+                    <input id="clarity-rim-toggle" class="toggle-check" type="checkbox" />
+                    <span>Silhouette Clarity Rim</span>
+                    <span class="hint-inline">(Visible Only)</span>
+                  </label>
                 </div>
               </div>
             </details>

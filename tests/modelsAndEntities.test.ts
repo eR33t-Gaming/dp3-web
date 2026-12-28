@@ -17,18 +17,28 @@ import type {
 import {
   DEFAULT_PLAYER_IQM_URL,
   IQM_PLAYER_CLIPS,
+  IQM_Q2_TO_M,
   IQM_VERSION,
   applyIqmBlendedPoseToBones,
   buildIqmBufferGeometry,
+  computeIqmBoneModelMatrices,
   createIqmSkeleton,
   evaluateIqmPose,
+  getIqmZoneJointIndices,
   parseIqm,
   registerLoadedPlayerIqm,
+  resolveIqmHitZoneFromBone,
   sampleIqmClipFrame,
+  unskinHitToIqmRestPose,
+  type IqmHitZone,
 } from '../apps/client/src/render/iqmLoader.js';
 import {
+  MAX_CHARACTER_PAINT_HITS,
+  PAINT_HIT_DRY_DURATION_SEC,
+  convertHitLocalOffsetToRigLocal,
   createCharacterRig,
   createIqmAthleteMaterial,
+  type CharacterHitZone,
 } from '../apps/client/src/render/characterRig.js';
 import {
   ITEM_MODEL_PATHS,
@@ -112,6 +122,8 @@ function assertAcyclicNodeMaterial(mat: THREE.Material, label: string): void {
     'normalNode',
     'roughnessNode',
     'metalnessNode',
+    'clearcoatNode',
+    'clearcoatRoughnessNode',
     'aoNode',
     'vertexNode',
     'positionNode',
@@ -190,6 +202,170 @@ function compileMeshWithWgslNodeBuilder(
   expect(fragmentShader, `${label} fragmentShader NaN/undefined`).not.toMatch(/\bundefined\b|\bNaN\b/);
   return { vertexShader, fragmentShader };
 }
+
+function compileMeshWithGlslNodeBuilder(
+  mesh: THREE.Object3D,
+  label: string,
+): { vertexShader: string; fragmentShader: string } {
+  // Three.js r175 GLSLNodeBuilder checks `tex.image instanceof ImageBitmap` in setupUV()
+  const g = globalThis as unknown as { ImageBitmap?: unknown };
+  if (typeof g.ImageBitmap === 'undefined') {
+    g.ImageBitmap = class ImageBitmapStub {};
+  }
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(90, 16 / 9, 0.06, 200);
+  const sun = new THREE.DirectionalLight(0xffffff, 1.8);
+  sun.position.set(10, 20, 10);
+  scene.add(sun);
+  scene.add(new THREE.HemisphereLight(0xaaccff, 0x332211, 0.8));
+
+  const stubGl = {
+    getExtension: () => null,
+    getParameter: () => 8,
+    MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+    MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8b4c,
+    MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8b4d,
+  };
+  const stubCanvas = {
+    width: 1280,
+    height: 720,
+    style: {},
+    getContext: () => stubGl,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const mockRenderer = new THREE.WebGPURenderer({ canvas: stubCanvas, forceWebGL: true });
+  (mockRenderer as unknown as { _initialized: boolean })._initialized = true;
+  const backend = mockRenderer.backend as unknown as {
+    createNodeBuilder: (obj: THREE.Object3D, r: THREE.WebGPURenderer) => {
+      scene: THREE.Scene;
+      camera: THREE.Camera;
+      lightsNode: THREE.LightsNode;
+      vertexShader: string;
+      fragmentShader: string;
+      build: () => void;
+    };
+    compatibilityMode: boolean;
+    getMaxAnisotropy: () => number;
+    hasFeature: () => boolean;
+    hasCompatibility: () => boolean;
+    gl: unknown;
+  };
+  backend.gl = stubGl;
+  backend.compatibilityMode = true;
+  backend.getMaxAnisotropy = () => 8;
+  backend.hasFeature = () => false;
+  backend.hasCompatibility = () => false;
+
+  const builder = backend.createNodeBuilder(mesh, mockRenderer);
+  builder.scene = scene;
+  builder.camera = camera;
+  builder.lightsNode = new THREE.LightsNode().setLights([sun]);
+  builder.build();
+
+  const vertexShader = String(builder.vertexShader ?? '');
+  const fragmentShader = String(builder.fragmentShader ?? '');
+  expect(vertexShader.length, `${label} GLSL vertexShader length`).toBeGreaterThan(100);
+  expect(fragmentShader.length, `${label} GLSL fragmentShader length`).toBeGreaterThan(100);
+  expect(vertexShader, `${label} GLSL vertexShader NaN/undefined`).not.toMatch(/\bundefined\b|\bNaN\b/);
+  expect(fragmentShader, `${label} GLSL fragmentShader NaN/undefined`).not.toMatch(/\bundefined\b|\bNaN\b/);
+  return { vertexShader, fragmentShader };
+}
+
+describe('Wave 4 #8 (Pre-IQM Standalone): Hit Offset Basis & Procedural Fallback Persistent Paint Splats', () => {
+  it('converts Team 1 [localForward, localRight, localUp] Q2 hitLocalOffset accurately into rig-local meters', () => {
+    expect(MAX_CHARACTER_PAINT_HITS).toBe(8);
+    expect(PAINT_HIT_DRY_DURATION_SEC).toBe(12);
+
+    // +forward -> -Z (front chest/mask), +right -> +X (right arm), +up -> +Y (1/32 scale)
+    const frontChest = convertHitLocalOffsetToRigLocal([16, 0, 8]);
+    expect(frontChest.x).toBeCloseTo(0, 6);
+    expect(frontChest.y).toBeCloseTo(8 * IQM_Q2_TO_M, 6);
+    expect(frontChest.z).toBeCloseTo(-16 * IQM_Q2_TO_M, 6);
+
+    const backLeftHead = convertHitLocalOffsetToRigLocal([-12, -10, 32]);
+    expect(backLeftHead.x).toBeCloseTo(-10 * IQM_Q2_TO_M, 6);
+    expect(backLeftHead.y).toBeCloseTo(1.0, 6); // +32 Q2 units = +1.0m crown
+    expect(backLeftHead.z).toBeCloseTo(12 * IQM_Q2_TO_M, 6); // -forward -> +Z back
+
+    const rightFeet = convertHitLocalOffsetToRigLocal([0, 16, -24]);
+    expect(rightFeet.x).toBeCloseTo(0.5, 6);
+    expect(rightFeet.y).toBeCloseTo(-0.75, 6); // -24 Q2 units = -0.75m feet
+    expect(rightFeet.z).toBeCloseTo(0, 6);
+  });
+
+  it('accumulates 8 wet-to-dry hits across all 5 zones, rolls over, and clears on standalone procedural rig (WGSL + GLSL clean)', () => {
+    const procRig = createCharacterRig('blue');
+    expect(procRig.isUsingIqm?.() ?? false).toBe(false);
+    expect(procRig.getPaintHitCount()).toBe(0);
+
+    const zones: CharacterHitZone[] = ['head', 'torso', 'arm_l', 'arm_r', 'leg'];
+    const offsets: [number, number, number][] = [
+      [8, 0, 26],   // head
+      [10, 2, 10],  // torso
+      [4, -12, 8],  // arm_l
+      [4, 12, 8],   // arm_r
+      [6, 5, -14],  // leg
+    ];
+    for (let i = 0; i < zones.length; i++) {
+      procRig.addPaintHitFromOffset?.(offsets[i], i % 2 === 0 ? 'yellow' : 0xff3b4d, zones[i], 0.16);
+    }
+    expect(procRig.getPaintHitCount()).toBe(5);
+
+    // Fill to 8 slots, then verify ring-buffer rollover stays capped at 8
+    procRig.addPaintHit([0.05, 0.25, -0.18], 'purple', 0.14, 'torso');
+    procRig.addPaintHit([-0.22, 0.18, -0.10], new THREE.Color(0x3ea6ff), 0.15, 'arm_l');
+    procRig.addPaintHit([0.10, -0.35, -0.12], 0xffd24c, 0.15, 'leg');
+    expect(procRig.getPaintHitCount()).toBe(8);
+
+    // 9th & 10th hits roll over cleanly (cap = 8)
+    procRig.addPaintHit([0, 0.72, -0.14], 'red', 0.18, 'head');
+    procRig.addPaintHit([0.24, 0.22, -0.08], 'blue', 0.16, 'arm_r');
+    expect(procRig.getPaintHitCount()).toBe(MAX_CHARACTER_PAINT_HITS);
+
+    // Verify 12s wet-to-dry drying progression (1.0 -> ~0.5 @ 6s -> 0.0 @ 12.5s)
+    const initialHits = procRig.getPaintHits();
+    expect(initialHits.length).toBe(8);
+    expect(initialHits.every((h) => h.wetness === 1)).toBe(true);
+
+    procRig.update?.(6.0);
+    for (const h of procRig.getPaintHits()) {
+      expect(h.ageSec).toBeCloseTo(6.0, 2);
+      expect(h.wetness).toBeCloseTo(0.5, 2);
+    }
+
+    procRig.update?.(6.5);
+    for (const h of procRig.getPaintHits()) {
+      expect(h.ageSec).toBeCloseTo(12.5, 2);
+      expect(h.wetness).toBe(0);
+    }
+
+    // Exercise poses (run, crouch, hands_up, kneel) & verify zero NaNs on procedural rig
+    procRig.setPose(true, 1.4, 0.2, null, { dt: 0.016, eliminatedPose: 'hands_up' });
+    procRig.setPose(false, 2.0, -0.1, null, { dt: 0.016, eliminatedPose: 'kneel' });
+
+    // Compile a procedural rig mesh with BOTH WGSLNodeBuilder & GLSLNodeBuilder
+    let procMesh: THREE.Mesh | null = null;
+    procRig.root.traverse((obj) => {
+      if (!procMesh && (obj as THREE.Mesh).isMesh && obj.visible) {
+        const m = obj as THREE.Mesh;
+        if ((m.material as THREE.MeshStandardMaterial)?.isMaterial) procMesh = m;
+      }
+    });
+    expect(procMesh).not.toBeNull();
+    assertAcyclicNodeMaterial((procMesh! as THREE.Mesh).material as THREE.Material, 'procRigMesh');
+    compileMeshWithWgslNodeBuilder(procMesh!, 'ProcRigPaintSplat-WGSL');
+    compileMeshWithGlslNodeBuilder(procMesh!, 'ProcRigPaintSplat-GLSL');
+
+    // Clear resets count & records cleanly
+    procRig.clearPaintHits();
+    expect(procRig.getPaintHitCount()).toBe(0);
+    expect(procRig.getPaintHits().length).toBe(0);
+    procRig.dispose?.();
+  });
+});
 
 function countVisibleMeshes(root: THREE.Object3D): number {
   let n = 0;
@@ -746,5 +922,193 @@ describe('Team 3 #4: Sliding func_door, Shattering func_breakable, func_model & 
     expect(typeof Dp3WebGpuEngine.prototype.attachWorldEntities).toBe('function');
 
     entSys.dispose();
+  });
+});
+
+describe('Wave 4 #8 (Skeletal tris.iqm): Rest-Pose Inverse Skinning, 8-Slot Drying & Dual-Backend WGSL+GLSL', () => {
+  it('unskins animated impacts across ALL 5 HitZones and run/crouch/hands_up/kneel poses with sub-millimeter accuracy', () => {
+    const bytes = readPballBytes('players/male/tris.iqm');
+    if (!bytes) return;
+
+    const iqm = parseIqm(bytes);
+    const skel = createIqmSkeleton(iqm);
+    const bindMats = new Float32Array(iqm.joints.length * 16);
+    const currMats = new Float32Array(iqm.joints.length * 16);
+
+    // Compute bind-pose bone model matrices once
+    const bindSkel = createIqmSkeleton(iqm);
+    computeIqmBoneModelMatrices(iqm, bindSkel.bones, bindMats);
+
+    const zones: IqmHitZone[] = ['head', 'torso', 'arm_l', 'arm_r', 'leg'];
+    const poses: Array<{
+      name: string;
+      clip: keyof typeof IQM_PLAYER_CLIPS;
+      t: number;
+      overlay?: { aimPitchRad?: number; surrenderWeight?: number; crouchWeight?: number };
+    }> = [
+      { name: 'run', clip: 'run', t: 0.31, overlay: { aimPitchRad: 0.12 } },
+      { name: 'crouch', clip: 'crouch_walk', t: 0.42, overlay: { aimPitchRad: -0.15 } },
+      { name: 'hands_up', clip: 'elim_surrender', t: 0.5, overlay: { surrenderWeight: 1.0 } },
+      { name: 'kneel', clip: 'crouch_idle', t: 0.25, overlay: { surrenderWeight: 0.85 } },
+    ];
+
+    const mBind = new THREE.Matrix4();
+    const mBindInv = new THREE.Matrix4();
+    const mCurr = new THREE.Matrix4();
+    const mSkin = new THREE.Matrix4();
+    const restVert = new THREE.Vector3();
+    const animVert = new THREE.Vector3();
+    const unskinnedOut = new THREE.Vector3();
+
+    for (const zone of zones) {
+      const zoneJoints = getIqmZoneJointIndices(iqm, zone);
+      expect(zoneJoints.length, `zone ${zone} joints`).toBeGreaterThan(0);
+      for (const j of zoneJoints) {
+        expect(resolveIqmHitZoneFromBone(iqm, j)).toBe(zone);
+      }
+
+      // Find a rigid single-bone vertex belonging to this zone for exact analytical round-trip verification
+      const jointSet = new Set(zoneJoints);
+      let chosenVert = -1;
+      let chosenJoint = -1;
+      for (let v = 0; v < iqm.numVertexes; v++) {
+        const w0 = iqm.blendWeights[v * 4];
+        const j0 = iqm.blendIndexes[v * 4];
+        if (w0 >= 0.99 && jointSet.has(j0)) {
+          chosenVert = v;
+          chosenJoint = j0;
+          break;
+        }
+      }
+      expect(chosenVert, `rigid single-bone vertex for zone ${zone}`).toBeGreaterThanOrEqual(0);
+      restVert.set(
+        iqm.positions[chosenVert * 3],
+        iqm.positions[chosenVert * 3 + 1],
+        iqm.positions[chosenVert * 3 + 2],
+      );
+
+      for (const p of poses) {
+        const sample = sampleIqmClipFrame(iqm, p.clip, p.t);
+        applyIqmBlendedPoseToBones(iqm, sample, sample, 0, skel.bones, p.overlay);
+        computeIqmBoneModelMatrices(iqm, skel.bones, currMats);
+
+        // Compute exact forward-skinned animated position of restVert under chosenJoint
+        mBindInv.fromArray(iqm.inverseBindMatrices, chosenJoint * 16);
+        mCurr.fromArray(currMats, chosenJoint * 16);
+        mSkin.multiplyMatrices(mCurr, mBindInv);
+        animVert.copy(restVert).applyMatrix4(mSkin);
+
+        const res = unskinHitToIqmRestPose(iqm, skel.bones, animVert, zone, unskinnedOut, {
+          softSurfaceSnap: false,
+        });
+        expect(res.hitZone).toBe(zone);
+        expect(res.boneIndex).toBeGreaterThanOrEqual(0);
+        // Sub-millimeter round-trip precision proves zero splat sliding across animations!
+        expect(
+          unskinnedOut.distanceTo(restVert),
+          `unskin accuracy ${zone}@${p.name}`,
+        ).toBeLessThan(0.001);
+      }
+    }
+  });
+
+  it('tracks 8 persistent wet-to-dry hits on promoted tris.iqm rig (1 body draw call, <=7 attrs) and compiles in BOTH WGSL & GLSL', () => {
+    const bytes = readPballBytes('players/male/tris.iqm');
+    if (!bytes) return;
+
+    const iqm = parseIqm(bytes);
+    registerLoadedPlayerIqm(iqm, DEFAULT_PLAYER_IQM_URL);
+
+    // 1. Verify promoted IQM rig 8-slot accumulation, rollover, 12s wet-to-dry & clearPaintHits()
+    const rig = createCharacterRig('purple');
+    rig.setPose(false, 0.4, 0.05, null, { dt: 0.016 });
+    expect(rig.isUsingIqm?.()).toBe(true);
+
+    let bodySkinned: THREE.SkinnedMesh | null = null;
+    let skinnedCount = 0;
+    rig.root.traverse((obj) => {
+      if ((obj as THREE.SkinnedMesh).isSkinnedMesh && obj.visible) {
+        skinnedCount++;
+        bodySkinned = obj as THREE.SkinnedMesh;
+      }
+    });
+    expect(skinnedCount).toBe(1);
+    expect(bodySkinned).not.toBeNull();
+
+    // Verify <= 7 vertex attributes (strictly <= 8 WebGPU vertex buffer limit!)
+    const attrNames = Object.keys((bodySkinned! as THREE.SkinnedMesh).geometry.attributes);
+    expect(attrNames.length).toBeLessThanOrEqual(7);
+
+    // Stamp across all 5 hit zones + rollover past 8
+    const zoneOffsets: Array<[CharacterHitZone, [number, number, number], 'red' | 'blue' | 'yellow' | number]> = [
+      ['head', [8, 0, 28], 'yellow'],
+      ['torso', [10, 0, 12], 'red'],
+      ['arm_l', [4, -12, 10], 'blue'],
+      ['arm_r', [4, 12, 10], 0x39d353],
+      ['leg', [6, 5, -14], 'yellow'],
+      ['torso', [-10, 2, 10], 'red'],
+      ['head', [-6, 3, 26], 'blue'],
+      ['leg', [-4, -5, -16], 0xff5500],
+      ['arm_r', [6, 13, 6], 'yellow'], // 9th hit -> ring-buffer rollover!
+    ];
+    for (const [zone, off, col] of zoneOffsets) {
+      rig.addPaintHitFromOffset?.(off, col, zone, 0.16);
+    }
+    expect(rig.getPaintHitCount()).toBe(MAX_CHARACTER_PAINT_HITS);
+
+    // Rest-pose coordinates must remain invariant when rig transitions across run/crouch/hands_up/kneel!
+    const snapshotRestBefore = rig.getPaintHits().map((h) => [...h.restPos]);
+    expect(rig.getPaintHits().every((h) => h.boneIndex >= 0)).toBe(true);
+
+    rig.setPose(true, 1.5, 0.15, null, { dt: 0.016 });
+    rig.setEliminatedPose?.('hands_up');
+    rig.setPose(false, 2.2, -0.1, null, { dt: 0.016, eliminatedPose: 'hands_up' });
+    rig.setEliminatedPose?.('kneel');
+    rig.setPose(true, 2.6, 0.0, null, { dt: 0.016, eliminatedPose: 'kneel' });
+
+    const hitsAfterPoses = rig.getPaintHits();
+    for (let i = 0; i < hitsAfterPoses.length; i++) {
+      expect(hitsAfterPoses[i].restPos[0]).toBeCloseTo(snapshotRestBefore[i][0], 5);
+      expect(hitsAfterPoses[i].restPos[1]).toBeCloseTo(snapshotRestBefore[i][1], 5);
+      expect(hitsAfterPoses[i].restPos[2]).toBeCloseTo(snapshotRestBefore[i][2], 5);
+    }
+
+    // 12s wet-to-dry drying progression (stepped via update(dtSec))
+    rig.clearPaintHits();
+    expect(rig.getPaintHitCount()).toBe(0);
+    rig.addPaintHit([0, 0.25, -0.18], 'yellow', 0.18, 'torso');
+    expect(rig.getPaintHits()[0].wetness).toBe(1);
+    rig.update?.(6.0);
+    expect(rig.getPaintHits()[0].wetness).toBeCloseTo(0.5, 2);
+    rig.update?.(6.5);
+    expect(rig.getPaintHits()[0].wetness).toBe(0);
+
+    // Clear resets to 0
+    rig.clearPaintHits();
+    expect(rig.getPaintHitCount()).toBe(0);
+
+    // 2. Dual-Backend WGSLNodeBuilder (WebGPU) + GLSLNodeBuilder (WebGL2) Guardrail!
+    const matHandle = createIqmAthleteMaterial({ teamHex: 0xb65cff });
+    assertAcyclicNodeMaterial(matHandle.material, 'Wave4-IqmAthleteMaterial');
+
+    const geom = buildIqmBufferGeometry(iqm);
+    const skel = createIqmSkeleton(iqm);
+    const testSkinned = new THREE.SkinnedMesh(geom, matHandle.material);
+    testSkinned.add(skel.rootBone);
+    testSkinned.bind(skel.skeleton);
+
+    const wgsl = compileMeshWithWgslNodeBuilder(testSkinned, 'Wave4-IQM-WGSL');
+    const glsl = compileMeshWithGlslNodeBuilder(testSkinned, 'Wave4-IQM-GLSL');
+
+    // Verify pre-skinning vIqmRestPos varying is emitted in BOTH WGSL and GLSL, with 0 texelFetch!
+    expect(wgsl.vertexShader).toContain('vIqmRestPos');
+    expect(wgsl.fragmentShader).toContain('vIqmRestPos');
+    expect(glsl.vertexShader).toContain('vIqmRestPos');
+    expect(glsl.fragmentShader).toContain('vIqmRestPos');
+    expect(glsl.fragmentShader).not.toContain('texelFetch');
+
+    geom.dispose();
+    matHandle.material.dispose();
+    rig.dispose?.();
   });
 });

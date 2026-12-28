@@ -2003,6 +2003,35 @@ body.hud-clean-mode #dp3-chat-hud {
   margin-bottom: 0;
 }
 
+.team-palette-row {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 10px;
+  align-items: end;
+  margin-top: 10px;
+}
+
+.team-palette-field .compact-select {
+  margin-bottom: 0;
+}
+
+.clarity-rim-toggle {
+  margin-top: 0;
+  padding-bottom: 7px;
+}
+
+.map-browser-mount,
+.scrim-panel-mount {
+  width: 100%;
+  min-width: 0;
+}
+
+@media (max-width: 780px) {
+  .team-palette-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .lobby-cam-badge {
   position: fixed;
   bottom: 14px;

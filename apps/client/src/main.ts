@@ -29,6 +29,7 @@ import {
   MarkerId,
   PHYSICS_PRESETS,
   PhysicsPresetId,
+  PlatColliderBox,
   PlatSnapshot,
   PlayerInputPacket,
   PlayerSnapshot,
@@ -41,6 +42,7 @@ import {
   RulesetId,
   SIM_DT,
   STAND_EYE_Z,
+  ScrimState,
   TeamId,
   WorldSnapshot,
   getTeamColor,
@@ -93,11 +95,16 @@ import {
   ChatHudController,
   Dp2HudWidgets,
   LobbyMenuController,
+  MapBrowserController,
   ScoreboardHudController,
+  ScrimPanelController,
+  buildScrimInviteUrl,
   isWeaponVisualStyle,
+  parseScrimDeepLink,
   toJoinTeamTarget,
   type DemoCatalogEntry,
   type ScoreboardInput,
+  type ScrimDeepLink,
   type TeamSwitchChoice,
 } from './ui/index.js';
 import {
@@ -135,6 +142,11 @@ import {
   normalizeObjectiveHudMode,
 } from './visuals/objectiveHud.js';
 import { VisorOpticsOverlay } from './visuals/visorOptics.js';
+import {
+  DEFAULT_TEAM_PALETTE_MODE,
+  isTeamPaletteMode,
+  type TeamPaletteMode,
+} from './visuals/teamPalette.js';
 import { WorldEntitiesVfxSystem } from './visuals/worldEntitiesVfx.js';
 import { WorldPickupsSystem } from './visuals/worldPickups.js';
 import './style.css';
@@ -249,6 +261,8 @@ interface UserSettings {
   cameraFeel: CameraFeelMode;
   speedFov: boolean;
   hudWaypoints: ObjectiveHudMode;
+  teamPaletteMode: TeamPaletteMode;
+  highContrastRim: boolean;
   armoryFinish: AnodizedFinishId;
   weaponStyle: FirstPersonVisualStyle;
 }
@@ -281,6 +295,8 @@ function loadSettings(): UserSettings {
     cameraFeel: 'esports_full',
     speedFov: true,
     hudWaypoints: DEFAULT_OBJECTIVE_HUD_MODE,
+    teamPaletteMode: DEFAULT_TEAM_PALETTE_MODE,
+    highContrastRim: false,
     armoryFinish: 'factory_classic',
     weaponStyle: 'hero_sota',
   };
@@ -310,6 +326,11 @@ function loadSettings(): UserSettings {
         parsed.hudWaypoints !== undefined
           ? normalizeObjectiveHudMode(parsed.hudWaypoints)
           : defaults.hudWaypoints,
+      teamPaletteMode: isTeamPaletteMode(parsed.teamPaletteMode)
+        ? parsed.teamPaletteMode
+        : defaults.teamPaletteMode,
+      highContrastRim:
+        typeof parsed.highContrastRim === 'boolean' ? parsed.highContrastRim : defaults.highContrastRim,
       armoryFinish: isAnodizedFinishId(parsed.armoryFinish) ? parsed.armoryFinish : defaults.armoryFinish,
       weaponStyle: isWeaponVisualStyle(parsed.weaponStyle) ? parsed.weaponStyle : defaults.weaponStyle,
     };
@@ -368,10 +389,27 @@ class Dp3WebApp {
   private readonly armoryBench: ArmoryBenchController;
   private readonly net: Dp3NetClient;
   private readonly lobbyMenu: LobbyMenuController;
+  private readonly mapBrowser: MapBrowserController;
+  private readonly scrimPanel: ScrimPanelController;
   private readonly chatHud: ChatHudController;
   private readonly scoreboardHud: ScoreboardHudController;
   private readonly dp2Hud = new Dp2HudWidgets();
   private pendingDemoDeepLink: DemoDeepLink | null = null;
+  private pendingScrimDeepLink: ScrimDeepLink | null = null;
+  private activeScrimState: ScrimState | null = null;
+  private lastSession: {
+    name: string;
+    roomId?: string;
+    scrimSlug?: string;
+    mapName?: string;
+    mode?: GameMode;
+  } | null = null;
+  private pendingAutoRejoin = false;
+  private userDisconnected = false;
+  private mapLoadGen = 0;
+  private lastLocalTeam: TeamId | 0 = 0;
+  private readonly dynamicColliderPool: PlatColliderBox[] = [];
+  private readonly activeDynamicBoxes: PlatColliderBox[] = [];
   private pendingArmoryDeepLink = false;
   private armoryDeploying = false;
   private prevCo2SwappingMs = 0;
@@ -434,6 +472,8 @@ class Dp3WebApp {
   private readonly rulesetSelect = document.getElementById('ruleset-select') as HTMLSelectElement;
   private readonly cameraFeelSelect = document.getElementById('camera-feel-select') as HTMLSelectElement | null;
   private readonly hudWaypointsSelect = document.getElementById('hud-waypoints-select') as HTMLSelectElement | null;
+  private readonly teamPaletteSelect = document.getElementById('team-palette-select') as HTMLSelectElement | null;
+  private readonly clarityRimToggle = document.getElementById('clarity-rim-toggle') as HTMLInputElement | null;
   private readonly speedFovToggle = document.getElementById('speed-fov-toggle') as HTMLInputElement | null;
   private readonly dynamicChToggle = document.getElementById('dynamic-ch-toggle') as HTMLInputElement;
   private readonly lobbyCamLabelEl = document.getElementById('lobby-cam-label');
@@ -795,6 +835,61 @@ class Dp3WebApp {
     this.lobbyMenu.mount(this.lobbyEl);
     this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
 
+    this.mapBrowser = new MapBrowserController({
+      onSelectMap: (entry) => {
+        if (this.mapSelect.value !== entry.name) {
+          this.mapSelect.value = entry.name;
+        }
+      },
+      onLoadMap: (entry) => {
+        this.sound.unlock();
+        this.mapSelect.value = entry.name;
+        if (this.joinedRoomId) {
+          this.net.send({ type: 'switch_map', mapName: entry.name, mode: this.selectedMode });
+          this.lobbyEl.classList.add('hidden');
+          this.hudEl.classList.remove('hidden');
+          this.requestRawPointerLock();
+        } else {
+          this.joinMatch(undefined, entry.name, this.selectedMode);
+        }
+      },
+    });
+    const mapBrowserRoot = document.getElementById('map-browser-mount');
+    if (mapBrowserRoot) {
+      this.mapBrowser.mount(mapBrowserRoot);
+    }
+
+    this.scrimPanel = new ScrimPanelController({
+      callbacks: {
+        onCreateScrim: (opts) => {
+          this.createPrivateScrim(opts);
+        },
+        onSetReady: (ready) => {
+          if (this.joinedRoomId) {
+            this.net.setScrimReady(ready);
+          }
+        },
+        onHostConfig: (patch) => {
+          if (this.joinedRoomId) {
+            this.net.updateScrimConfig(patch);
+          }
+        },
+        onCopyInviteLink: (slug, shareUrl) => {
+          const finalUrl =
+            buildScrimInviteUrl(slug, `${window.location.origin}${window.location.pathname}`) || shareUrl;
+          if (finalUrl && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(finalUrl).catch(() => {});
+          }
+          this.showStudioToast(`COPIED SCRIM INVITE: ?scrim=${slug}`, 2000);
+        },
+      },
+    });
+    const scrimMountRoot = document.getElementById('scrim-panel-mount');
+    if (scrimMountRoot) {
+      this.scrimPanel.mount(scrimMountRoot);
+    }
+    this.scrimPanel.mountBanner(this.hudEl);
+
     this.armoryBench = new ArmoryBenchController({
       initialMarker: this.activeMarker,
       initialBarrel: this.activeBarrel,
@@ -866,13 +961,7 @@ class Dp3WebApp {
       },
       onTypingChange: (typing) => {
         if (typing) {
-          this.keys.clear();
-          this.mouseDown = false;
-          this.mouse2Down = false;
-          this.jumpQueued = false;
-          this.fireQueued = false;
-          this.smokeLatch = false;
-          this.cancelGrenadeCook();
+          this.sendNeutralSuspendInput();
           if (this.pointerLocked) {
             this.suppressLobbyOnPointerUnlock = true;
             document.exitPointerLock?.();
@@ -903,16 +992,10 @@ class Dp3WebApp {
     // Lane L: DP2 Demo Recorder (always-on <1MB rolling 20s highlight ring) & Scrubbable Replay Studio
     this.demoStudio = createDemoStudio({
       onReplayStart: (header) => {
-        this.mouseDown = false;
-        this.mouse2Down = false;
-        this.jumpQueued = false;
-        this.fireQueued = false;
-        this.smokeLatch = false;
+        this.sendNeutralSuspendInput();
         this.replayFreeCamInitialized = false;
         this.replayDragLooking = false;
-        this.cancelGrenadeCook();
         this.chatHud.closeInput();
-        this.keys.clear();
         this.engine.clearIntermissionCamera();
         this.dp2Hud.setReplayBarActive(true);
         const rawTitle = (header.sourceFilename || header.mapName || 'DEMO')
@@ -1013,14 +1096,22 @@ class Dp3WebApp {
       },
       disconnect: () => {
         if (this.demoStudio.isReplaying()) this.demoStudio.exitReplay();
+        this.sendNeutralSuspendInput();
+        this.userDisconnected = true;
+        this.lastSession = null;
+        this.pendingAutoRejoin = false;
+        this.net.leaveRoom();
         this.loadingBarrier.cancelActive();
         this.joinedRoomId = null;
         this.playerId = null;
         this.latestSnap = null;
+        this.activeScrimState = null;
         this.clearRemoteRigs();
         this.chatHud.clear();
         this.dp2Hud.reset();
         this.scoreboardHud.resetDirty();
+        this.scrimPanel.update(null);
+        this.scrimPanel.updateBanner(null);
         this.engine.clearIntermissionCamera();
         this.lobbyMenu.setInMatch(false);
         if (this.pointerLocked) document.exitPointerLock?.();
@@ -1031,7 +1122,7 @@ class Dp3WebApp {
       toggleMenu: () => {
         if (!this.joinedRoomId) return;
         if (this.lobbyEl.classList.contains('hidden')) {
-          this.cancelGrenadeCook();
+          this.sendNeutralSuspendInput();
           this.chatHud.closeInput();
           document.exitPointerLock?.();
           this.lobbyMenu.setInMatch(true);
@@ -1090,12 +1181,7 @@ class Dp3WebApp {
       },
       onOpenChange: (open) => {
         if (open) {
-          this.keys.clear();
-          this.mouseDown = false;
-          this.mouse2Down = false;
-          this.jumpQueued = false;
-          this.smokeLatch = false;
-          this.cancelGrenadeCook();
+          this.sendNeutralSuspendInput();
           if (this.pointerLocked) {
             this.suppressLobbyOnPointerUnlock = true;
             document.exitPointerLock?.();
@@ -1177,12 +1263,37 @@ class Dp3WebApp {
 
     this.net = new Dp3NetClient({
       onOpen: () => {
-        this.statusLine.textContent = this.inviteRoomId
-          ? `Connected — invite ready for ${this.inviteRoomId.toUpperCase()}!`
-          : 'Connected — click PLAY NOW or pick a live room.';
+        if (this.pendingAutoRejoin && this.lastSession && !this.userDisconnected) {
+          const prev = this.lastSession;
+          this.pendingAutoRejoin = false;
+          this.showStudioToast('RECONNECTED — REJOINING MATCH...', 2200);
+          this.net.send({
+            type: 'join',
+            name: prev.name,
+            ...(prev.roomId ? { roomId: prev.roomId } : {}),
+            ...(prev.scrimSlug ? { scrimSlug: prev.scrimSlug } : {}),
+            ...(prev.mapName ? { mapName: prev.mapName } : {}),
+            ...(prev.mode ? { mode: prev.mode } : {}),
+            binary: true,
+          });
+        } else {
+          this.statusLine.textContent = this.pendingScrimDeepLink
+            ? `Connected — private scrim #${this.pendingScrimDeepLink.slug} ready!`
+            : this.inviteRoomId
+              ? `Connected — invite ready for ${this.inviteRoomId.toUpperCase()}!`
+              : 'Connected — click PLAY NOW or pick a live room.';
+        }
         void this.refreshLobbyMeta();
       },
       onClose: () => {
+        const hadRoom = Boolean(this.joinedRoomId);
+        this.pendingAutoRejoin = hadRoom && !this.userDisconnected && Boolean(this.lastSession);
+        this.joinedRoomId = null;
+        this.playerId = null;
+        this.latestSnap = null;
+        this.activeScrimState = null;
+        this.scrimPanel.update(null);
+        this.scrimPanel.updateBanner(null);
         this.statusLine.textContent = 'Disconnected from server — reconnecting...';
         window.setTimeout(() => this.net.connect(), 1500);
       },
@@ -1193,6 +1304,15 @@ class Dp3WebApp {
         if (msg.type === 'welcome') {
           this.playerId = msg.playerId;
           this.joinedRoomId = msg.roomId;
+          this.activeScrimState = msg.scrim ?? null;
+          this.pendingAutoRejoin = false;
+          this.lastSession = {
+            name: this.settings.callsign,
+            roomId: msg.roomId,
+            scrimSlug: msg.scrim?.isScrim ? msg.scrim.slug : undefined,
+            mapName: msg.mapName,
+            mode: this.selectedMode,
+          };
           this.lobbyMenu.setInMatch(true);
           this.chatHud.clear();
           this.dp2Hud.reset();
@@ -1200,6 +1320,8 @@ class Dp3WebApp {
           this.prevCo2SwappingMs = 0;
           this.fpRig.setNoAir?.(false);
           this.engine.clearIntermissionCamera();
+          this.scrimPanel.update(this.activeScrimState, { localPlayerId: msg.playerId });
+          this.scrimPanel.updateBanner(this.activeScrimState, { localPlayerId: msg.playerId });
           this.demoStudio.recorder.setLocalPlayerId(msg.playerId);
           this.demoStudio.recorder.setMeta({
             roomId: msg.roomId,
@@ -1266,7 +1388,7 @@ class Dp3WebApp {
           this.switchMapBtn.classList.remove('hidden');
           this.spectateBtn?.classList.remove('hidden');
           this.playBtn.textContent = 'RESUME MATCH';
-          this.syncBrowserUrl(msg.roomId, msg.mapName, this.selectedMode);
+          this.syncBrowserUrl(msg.roomId, msg.mapName, this.selectedMode, msg.scrim);
           const curtainMode: LoadingCurtainMode = this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm';
           void this.ensureMapLoaded(msg.mapName, msg.mapSource, {
             curtainMode,
@@ -1277,10 +1399,32 @@ class Dp3WebApp {
           if (isGameMode(msg.mode)) {
             this.setSelectedMode(msg.mode);
           }
+          if (msg.scrim !== undefined) {
+            this.activeScrimState = msg.scrim ?? null;
+            this.scrimPanel.update(this.activeScrimState, {
+              localPlayerId: this.playerId,
+              players: this.latestSnap?.players,
+              countdownMs: msg.roundCountdownMs,
+            });
+            this.scrimPanel.updateBanner(this.activeScrimState, {
+              localPlayerId: this.playerId,
+              players: this.latestSnap?.players,
+              countdownMs: msg.roundCountdownMs,
+            });
+          }
+          if (this.lastSession && this.joinedRoomId === msg.roomId) {
+            this.lastSession.mapName = msg.mapName;
+            this.lastSession.mode = msg.mode;
+            if (msg.scrim?.isScrim && msg.scrim.slug) {
+              this.lastSession.scrimSlug = msg.scrim.slug;
+            }
+          }
           this.applyAuthoritativeRoomSettings(msg.settings);
           this.voteStateSyncPerfMs = performance.now();
           this.renderRoomsListIfDirty();
           this.updateVoteUi(this.voteStateSyncPerfMs);
+        } else if (msg.type === 'error') {
+          this.showStudioToast(msg.message, 2800);
         } else if (msg.type === 'snapshot') {
           this.voteStateSyncPerfMs = performance.now();
         }
@@ -1302,14 +1446,175 @@ class Dp3WebApp {
       this.inviteMapName = map && /^[A-Za-z0-9_-]{1,32}$/.test(map) ? map : null;
       this.inviteMode = modeRaw && isGameMode(modeRaw) ? modeRaw : null;
       this.pendingDemoDeepLink = parseDemoDeepLink(window.location.search);
+      this.pendingScrimDeepLink = parseScrimDeepLink(window.location.search, window.location.pathname);
       this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
     } catch {
       this.inviteRoomId = null;
       this.inviteMapName = null;
       this.inviteMode = null;
       this.pendingDemoDeepLink = null;
+      this.pendingScrimDeepLink = null;
       this.pendingArmoryDeepLink = false;
     }
+  }
+
+  /**
+   * P1-01: Sends one explicit neutral input packet and clears held keys/latches BEFORE
+   * suspending live gameplay input (menu, Armory, Replay, chat, console, pointer unlock, blur).
+   */
+  private sendNeutralSuspendInput(): void {
+    this.keys.clear();
+    this.mouseDown = false;
+    this.mouse2Down = false;
+    this.jumpQueued = false;
+    this.fireQueued = false;
+    this.smokeLatch = false;
+    this.lastSentJump = false;
+    this.jumpReleasedSinceTick = false;
+    this.cancelGrenadeCook();
+
+    if (this.joinedRoomId && this.net.isConnected() && !this.demoStudio.isReplaying()) {
+      const slotIdx = (this.inputRingHead + this.inputRingCount) & (INPUT_POOL_CAP - 1);
+      if (this.inputRingCount < INPUT_POOL_CAP) {
+        this.inputRingCount++;
+      } else {
+        this.inputRingHead = (this.inputRingHead + 1) & (INPUT_POOL_CAP - 1);
+      }
+      const pkt = this.inputPool[slotIdx];
+      pkt.seq = ++this.inputSeq;
+      pkt.dtMs = Math.round(SIM_DT * 1000);
+      pkt.forward = 0;
+      pkt.right = 0;
+      pkt.yaw = this.yaw;
+      pkt.pitch = this.pitch;
+      pkt.jump = false;
+      pkt.crouch = false;
+      pkt.fire = false;
+      pkt.marker = this.activeMarker;
+      pkt.throwGrenade = false;
+      pkt.grenadeCookMs = 0;
+      pkt.throwSmoke = false;
+      this.net.sendInput(pkt);
+    }
+  }
+
+  /**
+   * P1-05: Zero-GC pooled dynamic collider list (interpolated func_plats + func_doors + intact func_breakables)
+   * passed into client `stepPmove()` prediction and server reconciliation!
+   */
+  private refreshDynamicColliderBoxes(): readonly PlatColliderBox[] {
+    let outIdx = 0;
+    const acquireBox = (): PlatColliderBox => {
+      let box = this.dynamicColliderPool[outIdx];
+      if (!box) {
+        box = {
+          id: '',
+          mins: [0, 0, 0],
+          maxs: [0, 0, 0],
+          velocityZ: 0,
+        };
+        this.dynamicColliderPool[outIdx] = box;
+      }
+      outIdx++;
+      return box;
+    };
+
+    const spanSec = Math.max(0.01, (this.currPlatSnapAtPerfMs - this.prevPlatSnapAtPerfMs) * 0.001);
+    for (let i = 0; i < this.interpPlats.length; i++) {
+      const p = this.interpPlats[i];
+      const tr = this.platTracks[i];
+      const box = acquireBox();
+      box.id = p.id;
+      box.mins[0] = p.mins[0];
+      box.mins[1] = p.mins[1];
+      box.mins[2] = p.mins[2] + p.zOffset;
+      box.maxs[0] = p.maxs[0];
+      box.maxs[1] = p.maxs[1];
+      box.maxs[2] = p.maxs[2] + p.zOffset;
+      box.velocityZ = tr ? (tr.nextZ - tr.prevZ) / spanSec : 0;
+    }
+
+    const doors = this.latestSnap?.doors;
+    if (doors && doors.length > 0) {
+      for (let i = 0; i < doors.length; i++) {
+        const d = doors[i];
+        const box = acquireBox();
+        box.id = d.id;
+        box.mins[0] = d.mins[0] + d.originOffset[0];
+        box.mins[1] = d.mins[1] + d.originOffset[1];
+        box.mins[2] = d.mins[2] + d.originOffset[2];
+        box.maxs[0] = d.maxs[0] + d.originOffset[0];
+        box.maxs[1] = d.maxs[1] + d.originOffset[1];
+        box.maxs[2] = d.maxs[2] + d.originOffset[2];
+        box.velocityZ = 0;
+      }
+    }
+
+    const breakables = this.latestSnap?.breakables;
+    if (breakables && breakables.length > 0) {
+      for (let i = 0; i < breakables.length; i++) {
+        const b = breakables[i];
+        if (b.broken) continue;
+        const box = acquireBox();
+        box.id = b.id;
+        box.mins[0] = b.mins[0];
+        box.mins[1] = b.mins[1];
+        box.mins[2] = b.mins[2];
+        box.maxs[0] = b.maxs[0];
+        box.maxs[1] = b.maxs[1];
+        box.maxs[2] = b.maxs[2];
+        box.velocityZ = 0;
+      }
+    }
+
+    this.activeDynamicBoxes.length = outIdx;
+    for (let i = 0; i < outIdx; i++) {
+      this.activeDynamicBoxes[i] = this.dynamicColliderPool[i];
+    }
+    return this.activeDynamicBoxes;
+  }
+
+  private reapplyTeamPalettes(): void {
+    const snap = this.latestSnap;
+    if (!snap) return;
+    const localTeam = this.getLocalPlayerSnap(snap)?.team ?? 0;
+    for (const rem of this.remotes.values()) {
+      rem.rig.applyTeamPalette?.(
+        rem.team,
+        localTeam,
+        snap.teamColors,
+        this.settings.teamPaletteMode,
+        this.settings.highContrastRim,
+      );
+    }
+  }
+
+  private createPrivateScrim(opts?: { slug?: string; botsEnabled?: boolean }): void {
+    this.sound.unlock();
+    const callsign = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
+    if (callsign !== this.settings.callsign) {
+      this.settings.callsign = callsign;
+      saveSettings(this.settings);
+    }
+    this.userDisconnected = false;
+    const mapName = this.mapSelect.value || this.loadedMapName || 'pbcup';
+    const mode = this.selectedMode;
+    if (!this.joinedRoomId) {
+      this.net.send({
+        type: 'join',
+        name: callsign,
+        mapName,
+        mode,
+        binary: true,
+      });
+    }
+    this.net.createScrim({
+      slug: opts?.slug,
+      mapName,
+      mode,
+      botsEnabled: opts?.botsEnabled ?? false,
+    });
+    this.showStudioToast('CREATING PRIVATE SCRIM...', 1800);
   }
 
   private clearArmoryQueryFromUrl(): void {
@@ -1344,11 +1649,9 @@ class Dp3WebApp {
   private openArmoryBench(): void {
     if (this.armoryBench.isOpen()) return;
     this.sound.unlock();
+    this.sendNeutralSuspendInput();
     this.dp2Console.close();
     this.chatHud.closeInput();
-    this.keys.clear();
-    this.mouseDown = false;
-    this.mouse2Down = false;
     if (this.pointerLocked) {
       this.suppressLobbyOnPointerUnlock = true;
       document.exitPointerLock?.();
@@ -1603,6 +1906,8 @@ class Dp3WebApp {
     if (this.speedFovToggle) this.speedFovToggle.checked = this.settings.speedFov;
     this.objectiveHud.setMode(this.settings.hudWaypoints);
     if (this.hudWaypointsSelect) this.hudWaypointsSelect.value = this.settings.hudWaypoints;
+    if (this.teamPaletteSelect) this.teamPaletteSelect.value = this.settings.teamPaletteMode;
+    if (this.clarityRimToggle) this.clarityRimToggle.checked = this.settings.highContrastRim;
 
     const volPct = Math.round(this.settings.volume * 100);
     this.volSlider.value = String(volPct);
@@ -1676,7 +1981,11 @@ class Dp3WebApp {
   }
 
   private syncInviteBanner(): void {
-    if (this.inviteRoomId && !this.joinedRoomId) {
+    if (this.pendingScrimDeepLink && !this.joinedRoomId) {
+      this.inviteText.textContent = `PRIVATE SCRIM · Ready to join #${this.pendingScrimDeepLink.slug}`;
+      this.inviteBanner.classList.remove('hidden');
+      this.playBtn.textContent = `JOIN SCRIM #${this.pendingScrimDeepLink.slug.toUpperCase()}`;
+    } else if (this.inviteRoomId && !this.joinedRoomId) {
       const mapSuffix = this.inviteMapName ? ` (${this.inviteMapName})` : '';
       this.inviteText.textContent = `INVITE LINK · Ready to join ${this.inviteRoomId.toUpperCase()}${mapSuffix}`;
       this.inviteBanner.classList.remove('hidden');
@@ -1935,13 +2244,19 @@ class Dp3WebApp {
     return url.toString();
   }
 
-  private syncBrowserUrl(roomId: string, mapName: string, mode: GameMode): void {
+  private syncBrowserUrl(roomId: string, mapName: string, mode: GameMode, scrim?: ScrimState): void {
     try {
       const url = new URL(window.location.href);
-      url.searchParams.set('room', roomId);
-      url.searchParams.set('map', mapName);
-      if (mode !== 'ctf') url.searchParams.set('mode', mode);
-      else url.searchParams.delete('mode');
+      if (scrim?.isScrim && scrim.slug) {
+        url.search = '';
+        url.searchParams.set('scrim', scrim.slug);
+      } else {
+        url.searchParams.delete('scrim');
+        url.searchParams.set('room', roomId);
+        url.searchParams.set('map', mapName);
+        if (mode !== 'ctf') url.searchParams.set('mode', mode);
+        else url.searchParams.delete('mode');
+      }
       window.history.replaceState(null, '', url.pathname + url.search);
     } catch {
       // Ignore history restrictions in embedded frames
@@ -2056,6 +2371,9 @@ class Dp3WebApp {
       if (m.name === cur) opt.selected = true;
       this.mapSelect.appendChild(opt);
     }
+    this.mapBrowser.setMaps(this.catalog);
+    if (cur) this.mapBrowser.setSelectedMap(cur);
+    if (this.loadedMapName) this.mapBrowser.setActiveMap(this.loadedMapName);
   }
 
   private renderRoomsListIfDirty(): void {
@@ -2216,6 +2534,20 @@ class Dp3WebApp {
       saveSettings(this.settings);
     });
 
+    this.teamPaletteSelect?.addEventListener('change', () => {
+      const raw = this.teamPaletteSelect!.value;
+      const mode: TeamPaletteMode = isTeamPaletteMode(raw) ? raw : DEFAULT_TEAM_PALETTE_MODE;
+      this.settings.teamPaletteMode = mode;
+      this.reapplyTeamPalettes();
+      saveSettings(this.settings);
+    });
+
+    this.clarityRimToggle?.addEventListener('change', () => {
+      this.settings.highContrastRim = this.clarityRimToggle!.checked;
+      this.reapplyTeamPalettes();
+      saveSettings(this.settings);
+    });
+
     this.volSlider.addEventListener('input', () => {
       const pct = clampNum(Math.round(parseFloat(this.volSlider.value) || 0), 0, 100);
       this.settings.volume = pct / 100;
@@ -2239,6 +2571,7 @@ class Dp3WebApp {
     this.clearInviteBtn.addEventListener('click', () => {
       this.inviteRoomId = null;
       this.inviteMapName = null;
+      this.pendingScrimDeepLink = null;
       this.syncInviteBanner();
       this.lastRoomsDigest = '';
       this.renderRoomsListIfDirty();
@@ -2258,10 +2591,12 @@ class Dp3WebApp {
     this.playBtn.addEventListener('click', () => {
       this.sound.unlock();
       if (!this.joinedRoomId) {
+        const scrimSlug = this.pendingScrimDeepLink?.slug;
         this.joinMatch(
-          this.inviteRoomId ?? undefined,
+          scrimSlug ? undefined : (this.inviteRoomId ?? undefined),
           this.inviteMapName ?? this.mapSelect.value,
           this.selectedMode,
+          scrimSlug ? { scrimSlug } : undefined,
         );
       } else {
         this.lobbyEl.classList.add('hidden');
@@ -2303,7 +2638,7 @@ class Dp3WebApp {
       const mode = this.selectedMode;
       this.pendingNewRoomSettings = { ...this.roomSettings };
       if (!this.joinedRoomId) {
-        this.joinMatch(undefined, mapName, mode);
+        this.joinMatch(undefined, mapName, mode, { createNew: true });
       } else {
         this.net.send({ type: 'create_room', mapName, mode });
       }
@@ -2313,25 +2648,41 @@ class Dp3WebApp {
     });
   }
 
-  private joinMatch(roomId?: string, mapName?: string, mode?: GameMode): void {
+  private joinMatch(
+    roomId?: string,
+    mapName?: string,
+    mode?: GameMode,
+    opts?: { scrimSlug?: string; createNew?: boolean },
+  ): void {
     this.sound.unlock();
     const callsign = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
     if (callsign !== this.settings.callsign) {
       this.settings.callsign = callsign;
       saveSettings(this.settings);
     }
+    this.userDisconnected = false;
     const chosenMap = mapName ?? this.mapSelect.value;
     const chosenMode = mode ?? this.selectedMode;
     this.setSelectedMode(chosenMode);
+    this.lastSession = {
+      name: callsign,
+      roomId,
+      scrimSlug: opts?.scrimSlug,
+      mapName: chosenMap,
+      mode: chosenMode,
+    };
     this.net.send({
       type: 'join',
       name: callsign,
-      roomId,
+      ...(roomId ? { roomId } : {}),
+      ...(opts?.scrimSlug ? { scrimSlug: opts.scrimSlug } : {}),
+      ...(opts?.createNew ? { createNew: true } : {}),
       mapName: chosenMap,
       mode: chosenMode,
       binary: true, // Opt into zero-GC full 64Hz binary fast path!
     });
     this.inviteRoomId = null;
+    this.pendingScrimDeepLink = null;
     this.syncInviteBanner();
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
@@ -2704,12 +3055,7 @@ class Dp3WebApp {
     if (intermissionActive && !this.wasIntermissionVoteActive) {
       this.wasIntermissionVoteActive = true;
       this.localVoteChoice = null;
-      this.mouseDown = false;
-      this.mouse2Down = false;
-      this.jumpQueued = false;
-      this.fireQueued = false;
-      this.smokeLatch = false;
-      this.cancelGrenadeCook();
+      this.sendNeutralSuspendInput();
       this.chatHud.closeInput();
       if (this.currentMap?.intermission?.origin) {
         this.engine.setIntermissionCamera(
@@ -2990,12 +3336,7 @@ class Dp3WebApp {
     document.addEventListener('pointerlockchange', () => {
       this.pointerLocked = document.pointerLockElement === this.canvas;
       if (!this.pointerLocked && this.joinedRoomId) {
-        this.mouseDown = false;
-        this.mouse2Down = false;
-        this.jumpQueued = false;
-        this.fireQueued = false;
-        this.smokeLatch = false;
-        this.cancelGrenadeCook();
+        this.sendNeutralSuspendInput();
         if (
           this.suppressLobbyOnPointerUnlock ||
           this.isIntermissionVoteActive() ||
@@ -3015,14 +3356,8 @@ class Dp3WebApp {
     });
 
     window.addEventListener('blur', () => {
-      this.mouseDown = false;
-      this.mouse2Down = false;
-      this.jumpQueued = false;
-      this.fireQueued = false;
-      this.smokeLatch = false;
+      this.sendNeutralSuspendInput();
       this.replayDragLooking = false;
-      this.keys.clear();
-      this.cancelGrenadeCook();
     });
 
     // Classic Q2 Mouse2 (+jump) / Spectator Prev: suppress browser right-click context menu on canvas
@@ -3244,7 +3579,7 @@ class Dp3WebApp {
         }
       } else if (e.code === 'KeyM' && this.joinedRoomId) {
         if (this.lobbyEl.classList.contains('hidden')) {
-          this.cancelGrenadeCook();
+          this.sendNeutralSuspendInput();
           this.chatHud.closeInput();
           document.exitPointerLock?.();
           this.lobbyMenu.setInMatch(true);
@@ -3440,7 +3775,8 @@ class Dp3WebApp {
     },
   ): Promise<void> {
     if (this.loadedMapName === mapName && this.currentMap) return;
-    this.loadedMapName = mapName;
+    // P1-03: Monotonic generation guard + transactional commit ONLY after BSP parse/collider succeed!
+    const loadGen = ++this.mapLoadGen;
     this.lowFpsAdvisor.reset();
     this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
     const tStart = performance.now();
@@ -3453,6 +3789,7 @@ class Dp3WebApp {
 
     let mapData: BspMapData | null = null;
     let built: BuiltBspScene | null = null;
+    let loadFailed = false;
 
     const warmupResult = await this.loadingBarrier.runWarmup(
       {
@@ -3472,38 +3809,70 @@ class Dp3WebApp {
 
           if (source === 'bsp') {
             report(0.15, `${mapName}.bsp`);
+            // Separate REQUIRED .bsp fetch from OPTIONAL .mat/.ent fetches so optional failure NEVER discards a valid BSP!
+            const optionalGlobalMatP =
+              assets?.globalMaterials !== false
+                ? fetch('/assets/pball/materials/pball.mat').catch(() => null)
+                : Promise.resolve(null);
+            const optionalMapMatP = entry?.hasRemasteredMat
+              ? fetch(`/assets/pball/maps/${mapName}.mat`).catch(() => null)
+              : Promise.resolve(null);
+            const optionalEntP = assets?.entityOverlay
+              ? fetch(`/assets/pball/maps/ent/${mapName}.ent`).catch(() => null)
+              : Promise.resolve(null);
+
             try {
-              const [bspResp, globalMatResp, mapMatResp, entResp] = await Promise.all([
-                fetch(`/assets/pball/maps/${mapName}.bsp`),
-                assets?.globalMaterials !== false ? fetch('/assets/pball/materials/pball.mat') : null,
-                entry?.hasRemasteredMat ? fetch(`/assets/pball/maps/${mapName}.mat`) : null,
-                assets?.entityOverlay ? fetch(`/assets/pball/maps/ent/${mapName}.ent`) : null,
-              ]);
+              const bspResp = await fetch(`/assets/pball/maps/${mapName}.bsp`);
               if (!bspResp.ok) throw new Error('BSP HTTP ' + bspResp.status);
               const bspBytes = new Uint8Array(await bspResp.arrayBuffer());
+              if (this.mapLoadGen !== loadGen) return;
+
+              const [globalMatResp, mapMatResp, entResp] = await Promise.all([
+                optionalGlobalMatP,
+                optionalMapMatP,
+                optionalEntP,
+              ]);
+              if (this.mapLoadGen !== loadGen) return;
+
               report(0.55, 'Parsing BSP');
-              entText = entResp?.ok ? await entResp.text() : undefined;
+              entText = entResp?.ok ? await entResp.text().catch(() => undefined) : undefined;
               parsedMap = parseBsp(bspBytes, mapName, entText);
 
               if (globalMatResp?.ok) {
-                matLookup = { ...matLookup, ...parseMatFile(await globalMatResp.text()) };
+                const txt = await globalMatResp.text().catch(() => '');
+                if (txt) matLookup = { ...matLookup, ...parseMatFile(txt) };
               }
               if (mapMatResp?.ok) {
-                matLookup = { ...matLookup, ...parseMatFile(await mapMatResp.text()) };
+                const txt = await mapMatResp.text().catch(() => '');
+                if (txt) matLookup = { ...matLookup, ...parseMatFile(txt) };
               }
-            } catch {
+            } catch (err) {
+              if (this.mapLoadGen !== loadGen) return;
+              // Never silently substitute builtin_speedball during a live authoritative match!
+              if (this.joinedRoomId) {
+                loadFailed = true;
+                const reason = err instanceof Error ? err.message : 'network error';
+                this.statusLine.textContent = `Map "${mapName}" failed to load (${reason}) — retrying on next sync...`;
+                this.showStudioToast(`MAP LOAD FAILED: ${mapName.toUpperCase()} (${reason}) — RETRYING`, 3600);
+                return;
+              }
               parsedMap = buildBuiltinSpeedballMap();
             }
           } else {
             parsedMap = buildBuiltinSpeedballMap();
           }
 
-          if (this.loadedMapName !== mapName) return;
+          if (this.mapLoadGen !== loadGen) return;
           report(0.8, 'Building arena');
 
+          const nextCollider = new BspCollider(parsedMap);
+          if (this.mapLoadGen !== loadGen) return;
+
+          // Commit map identity ONLY after BSP parse + collider build succeed!
           mapData = parsedMap;
+          this.loadedMapName = parsedMap.name;
           this.currentMap = parsedMap;
-          this.currentCollider = new BspCollider(parsedMap);
+          this.currentCollider = nextCollider;
           this.mapSurface = inferSurfaceForMap(parsedMap.name);
           this.predictedStep = 0;
           this.clearLocalPredictedBalls();
@@ -3538,10 +3907,11 @@ class Dp3WebApp {
           this.engine.scene.add(built.group);
           this.engine.configureLightingForMap(parsedMap, null);
           this.sound.setMapAmbience(parsedMap.name, entText);
+          this.mapBrowser.setActiveMap(parsedMap.name);
           report(1);
         },
         loadAssets: async (report) => {
-          if (!mapData || !built || this.loadedMapName !== mapName) return;
+          if (loadFailed || !mapData || !built || this.mapLoadGen !== loadGen) return;
           const targetMap = mapData;
           const texPromises =
             built.streamingPromises && built.streamingPromises.length > 0
@@ -3552,7 +3922,7 @@ class Dp3WebApp {
           const skyPromise: Promise<void> =
             targetMap.source === 'bsp'
               ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
-                  if (this.loadedMapName === mapName && skyCube) {
+                  if (this.mapLoadGen === loadGen && skyCube) {
                     this.engine.configureLightingForMap(targetMap, skyCube);
                   }
                 })
@@ -3573,7 +3943,7 @@ class Dp3WebApp {
           });
         },
         loadModels: async (report) => {
-          if (this.loadedMapName !== mapName) return;
+          if (loadFailed || this.mapLoadGen !== loadGen) return;
           const marker = this.activeMarker;
           const tasks: Promise<unknown>[] = [
             loadSharedAthleteAtlas().catch(() => null),
@@ -3586,22 +3956,22 @@ class Dp3WebApp {
           });
         },
         compileShaders: async () => {
-          if (this.loadedMapName !== mapName) return;
+          if (loadFailed || this.mapLoadGen !== loadGen) return;
           await this.engine.compileSceneShaders();
         },
         bakeShadows: () => {
-          if (this.loadedMapName !== mapName) return;
+          if (loadFailed || this.mapLoadGen !== loadGen) return;
           this.engine.bakeStaticShadows();
         },
         renderWarmupFrame: () => {
-          if (this.loadedMapName !== mapName) return;
+          if (loadFailed || this.mapLoadGen !== loadGen) return;
           this.engine.renderWarmupFrame();
         },
       },
       curtainMode,
     );
 
-    if (this.loadedMapName !== mapName || !mapData || !built || warmupResult.status === 'cancelled') {
+    if (loadFailed || this.mapLoadGen !== loadGen || !mapData || !built || warmupResult.status === 'cancelled') {
       return;
     }
 
@@ -3711,10 +4081,15 @@ class Dp3WebApp {
         } else {
           const hitRem = this.remotes.get(sp.hitPlayerId);
           if (hitRem) {
-            q2ToThreeInto(sp.origin, TMP_POS);
-            hitRem.rig.root.updateMatrixWorld(false);
-            hitRem.rig.root.worldToLocal(TMP_POS);
-            hitRem.rig.addPaintHit?.(TMP_POS, sp.color);
+            const hitRadiusM = sp.radius ? clampNum(sp.radius * Q2_TO_M, 0.12, 0.36) : undefined;
+            if (sp.hitLocalOffset) {
+              hitRem.rig.addPaintHitFromOffset?.(sp.hitLocalOffset, sp.color, sp.hitZone, hitRadiusM);
+            } else {
+              q2ToThreeInto(sp.origin, TMP_POS);
+              hitRem.rig.root.updateMatrixWorld(false);
+              hitRem.rig.root.worldToLocal(TMP_POS);
+              hitRem.rig.addPaintHit?.(TMP_POS, sp.color, hitRadiusM, sp.hitZone);
+            }
           }
         }
       }
@@ -3910,7 +4285,7 @@ class Dp3WebApp {
           }
         }
 
-        // Seed reconciled PmoveState strictly from authoritative mySnap (fixes rapid double-jump rubber-banding!)
+        // Seed reconciled PmoveState strictly from authoritative mySnap (P1-05: preserve water state & dynamic boxes!)
         const rec = this.scratchReconcile;
         rec.origin[0] = mySnap.origin[0];
         rec.origin[1] = mySnap.origin[1];
@@ -3925,13 +4300,14 @@ class Dp3WebApp {
         rec.crouchSliding = mySnap.crouchSliding ?? false;
         rec.eyeHeight = mySnap.ducked ? DUCK_EYE_Z : STAND_EYE_Z;
         rec.stepDeltaZ = 0;
-        rec.waterLevel = 0;
-        rec.waterJumpTime = 0;
+        rec.waterLevel = this.localPmove.waterLevel ?? 0;
+        rec.waterJumpTime = this.localPmove.waterJumpTime ?? 0;
 
         const physicsCfg = PHYSICS_PRESETS[this.roomSettings.physicsPreset];
+        const dynBoxes = this.refreshDynamicColliderBoxes();
         for (let i = 0; i < this.inputRingCount; i++) {
           const pkt = this.inputPool[(this.inputRingHead + i) & (INPUT_POOL_CAP - 1)];
-          stepPmove(this.currentCollider, rec, pkt, SIM_DT, physicsCfg);
+          stepPmove(this.currentCollider, rec, pkt, SIM_DT, physicsCfg, dynBoxes);
         }
 
         const err = Math.hypot(
@@ -3953,6 +4329,8 @@ class Dp3WebApp {
           this.localPmove.crouchSliding = rec.crouchSliding;
           this.localPmove.eyeHeight = rec.eyeHeight;
           this.localPmove.stepDeltaZ = 0;
+          this.localPmove.waterLevel = rec.waterLevel;
+          this.localPmove.waterJumpTime = rec.waterJumpTime;
           this.prevLocalOrigin[0] = rec.origin[0];
           this.prevLocalOrigin[1] = rec.origin[1];
           this.prevLocalOrigin[2] = rec.origin[2];
@@ -3990,6 +4368,22 @@ class Dp3WebApp {
     }
 
     // Push timestamped samples into each remote player's preallocated interpolation ring
+    const localTeam: TeamId | 0 = mySnap?.team ?? 0;
+    const localTeamChanged = localTeam !== this.lastLocalTeam;
+    this.lastLocalTeam = localTeam;
+    const activeScrim = snap.scrim ?? this.activeScrimState;
+    if (activeScrim) {
+      this.scrimPanel.update(activeScrim, {
+        localPlayerId: this.playerId,
+        players: snap.players,
+        countdownMs: snap.roundCountdownMs,
+      });
+      this.scrimPanel.updateBanner(activeScrim, {
+        localPlayerId: this.playerId,
+        players: snap.players,
+        countdownMs: snap.roundCountdownMs,
+      });
+    }
     this.seenRemoteIds.clear();
     for (let i = 0; i < snap.players.length; i++) {
       const p = snap.players[i];
@@ -4006,6 +4400,13 @@ class Dp3WebApp {
         if (!p.alive && elimPose !== 'none') {
           rig.setEliminatedPose?.(elimPose);
         }
+        rig.applyTeamPalette?.(
+          p.team,
+          localTeam,
+          snap.teamColors,
+          this.settings.teamPaletteMode,
+          this.settings.highContrastRim,
+        );
         this.engine.scene.add(rig.root);
         const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
         for (let k = 0; k < REMOTE_RING_CAP; k++) {
@@ -4069,9 +4470,15 @@ class Dp3WebApp {
           rem.marker = p.marker;
           rem.rig.setActiveMarker?.(p.marker);
         }
-        if (rem.team !== p.team) {
+        if (rem.team !== p.team || localTeamChanged) {
           rem.team = p.team;
-          rem.rig.setTeamColor(teamColor);
+          rem.rig.applyTeamPalette?.(
+            p.team,
+            localTeam,
+            snap.teamColors,
+            this.settings.teamPaletteMode,
+            this.settings.highContrastRim,
+          );
         }
       }
 
@@ -4870,6 +5277,7 @@ class Dp3WebApp {
       this.updateSpectateBanner(false, 'chase', '', '', '');
       this.updateGrenadeCookHud(nowPerfMs);
       const physicsCfg = PHYSICS_PRESETS[this.roomSettings.physicsPreset];
+      const liveDynBoxes = this.refreshDynamicColliderBoxes();
 
       const stepPlan = planFixedSubsteps(this.simAccumulator, dtSec, SIM_DT);
       this.simAccumulator = stepPlan.nextAccumulatorSec;
@@ -4885,7 +5293,7 @@ class Dp3WebApp {
         const prevY = this.localPmove.origin[1];
 
         const pkt = this.sampleInputIntoPool(stepIdx);
-        stepPmove(this.currentCollider, this.localPmove, pkt, SIM_DT, physicsCfg);
+        stepPmove(this.currentCollider, this.localPmove, pkt, SIM_DT, physicsCfg, liveDynBoxes);
         this.net.sendInput(pkt);
 
         // Authentic DP2 cl_pred.c stair step accumulation (shifted cleanly out of sub-tick lerp!)
@@ -5374,6 +5782,7 @@ class Dp3WebApp {
       rem.poseExtra.alive = rem.alive;
       rem.poseExtra.dt = dtSec;
       rem.rig.setPose(rem.ducked, rem.stride, TMP_REMOTE_POSE.pitch, rem.carryingFlagColor, rem.poseExtra);
+      rem.rig.update?.(dtSec);
     }
 
     this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);

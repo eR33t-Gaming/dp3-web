@@ -2,7 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MapRepository, formatDemoDisplayName, resolveSky } from '../apps/server/src/mapRepo.js';
+import {
+  CORE_FEATURED_DP2_MAPS,
+  FEATURED_DP2_MAPS,
+  MAP_VAULT_TAGS,
+  MapRepository,
+  formatDemoDisplayName,
+  inferMapVaultTags,
+  isMapVaultTag,
+  resolveSky,
+  type MapVaultTag,
+} from '../apps/server/src/mapRepo.js';
 import { SoundEngine } from '../apps/client/src/audio/soundEngine.js';
 
 afterEach(() => {
@@ -359,6 +369,179 @@ describe('map loading', () => {
       expect(demos[0].id).toBe('reel1_dop_vs_er33t_m1.dm2');
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('infers canonical MapVaultTag[] values and falls back cleanly to builtin_speedball when unmounted', () => {
+    expect(MAP_VAULT_TAGS).toEqual([
+      'speedball',
+      'castle',
+      'woods',
+      '4-team',
+      'night',
+      'indoor',
+      'classic',
+    ]);
+    for (const tag of MAP_VAULT_TAGS) expect(isMapVaultTag(tag)).toBe(true);
+    expect(isMapVaultTag('unknown')).toBe(false);
+
+    // Heuristic inference for non-curated custom maps
+    expect(
+      inferMapVaultTags(
+        {
+          name: 'custom_night_forest',
+          title: 'Moonlight Woods 4-Team',
+          sky: 'night1',
+          activeTeamCount: 4,
+          faces: [],
+        },
+        'night1',
+      ),
+    ).toEqual(['woods', '4-team', 'night', 'classic']);
+
+    expect(
+      inferMapVaultTags({
+        name: 'custom_warehouse_box',
+        title: 'Indoor Warehouse',
+        sky: 'pbsky1',
+        activeTeamCount: 2,
+        faces: [],
+      }),
+    ).toEqual(['indoor', 'classic']);
+
+    expect(
+      inferMapVaultTags({
+        name: 'custom_speed_cup',
+        title: 'Pro Speedball Arena',
+        sky: 'pbsky1',
+        activeTeamCount: 2,
+        faces: [],
+      }),
+    ).toEqual(['speedball', 'classic']);
+
+    expect(
+      inferMapVaultTags({
+        name: 'custom_plain',
+        title: 'Unnamed Field',
+        sky: 'pbsky1',
+        activeTeamCount: 2,
+        faces: [],
+      }),
+    ).toEqual(['classic']);
+
+    // Unmounted / standalone repository advertises ONLY builtin_speedball (zero 404 BSPs!)
+    const unmounted = Object.create(MapRepository.prototype) as MapRepository;
+    Object.defineProperty(unmounted, 'pballDir', { value: null });
+    Object.defineProperty(unmounted, 'cache', { value: new Map() });
+    Object.defineProperty(unmounted, 'catalogCache', { value: null, writable: true });
+
+    const standaloneCatalog = unmounted.listCatalog();
+    expect(standaloneCatalog.length).toBe(1);
+    expect(standaloneCatalog[0]).toMatchObject({
+      name: 'builtin_speedball',
+      source: 'builtin',
+      recommendedSky: 'dusk',
+      tags: ['speedball', 'classic'],
+    });
+  });
+
+  it('expands the audited Classic DP2 Map Vault (35+ maps), preserves exact top-12 order, and validates tags/skies/textures', () => {
+    // Static order check (runs even without mounted pball)
+    expect(FEATURED_DP2_MAPS.slice(0, CORE_FEATURED_DP2_MAPS.length)).toEqual([
+      'pbcup',
+      'blitz',
+      'castle1',
+      'shazam33',
+      'midnight',
+      'midnight2',
+      'propaint1',
+      'pbcup_sassault',
+      'airtime',
+      'shazam44',
+      'kaos',
+      'italy',
+    ]);
+    expect(new Set(FEATURED_DP2_MAPS).size).toBe(FEATURED_DP2_MAPS.length);
+    expect(FEATURED_DP2_MAPS.length).toBe(37);
+
+    const repo = new MapRepository();
+    if (!repo.pballDir) return;
+
+    const catalog = repo.listCatalog();
+    expect(catalog.length).toBeGreaterThanOrEqual(35);
+    expect(catalog.length).toBeLessThanOrEqual(40);
+
+    // Exact top-12 BSP order preserved & builtin_speedball strictly last
+    const mountedCore = CORE_FEATURED_DP2_MAPS.filter((name) =>
+      fs.existsSync(path.join(repo.pballDir!, 'maps', `${name}.bsp`)),
+    );
+    expect(catalog.slice(0, mountedCore.length).map((m) => m.name)).toEqual(mountedCore);
+    expect(catalog[catalog.length - 1]).toMatchObject({
+      name: 'builtin_speedball',
+      source: 'builtin',
+      tags: ['speedball', 'classic'],
+    });
+
+    // Validate tags, skies, retail textures, and 4-team consistency on every vault map
+    const coveredTags = new Set<MapVaultTag>();
+    for (const entry of catalog) {
+      expect(entry.tags.length, `${entry.name} must have >=1 tag`).toBeGreaterThan(0);
+      expect(new Set(entry.tags).size, `${entry.name} duplicate tags`).toBe(entry.tags.length);
+      for (const tag of entry.tags) {
+        expect(isMapVaultTag(tag), `${entry.name} invalid tag ${String(tag)}`).toBe(true);
+        coveredTags.add(tag);
+      }
+
+      if (entry.activeTeamCount === 4) {
+        expect(entry.tags, `${entry.name} 4-team tag`).toContain('4-team');
+      } else {
+        expect(entry.tags, `${entry.name} non-4-team should not carry 4-team tag`).not.toContain('4-team');
+      }
+
+      if (entry.source === 'bsp') {
+        expect(entry.recommendedSky, `${entry.name} sky`).toBeTruthy();
+        expect(entry.assets?.skyExtension, `${entry.name} mounted skybox`).toBeTruthy();
+        expect(entry.assets?.retailTextures.length ?? 0, `${entry.name} retailTextures`).toBeGreaterThan(0);
+        for (const file of entry.assets!.retailTextures) {
+          expect(repo.resolveSafeAssetPath('textures/' + file), `${entry.name} tex ${file}`).toBeTruthy();
+        }
+        for (const face of ['lf', 'rt', 'ft', 'bk', 'up', 'dn']) {
+          expect(
+            repo.resolveSafeAssetPath('env/' + entry.recommendedSky + face + entry.assets!.skyExtension!),
+            `${entry.name} sky face ${face}`,
+          ).toBeTruthy();
+        }
+      }
+    }
+
+    // All 7 locked tag categories represented across the vault!
+    for (const requiredTag of MAP_VAULT_TAGS) {
+      expect(coveredTags.has(requiredTag), `vault must cover tag "${requiredTag}"`).toBe(true);
+    }
+
+    // Spot-check notable new vault mechanics
+    const byName = new Map(catalog.map((m) => [m.name, m]));
+    for (const fourTeamMap of ['shazam44', 'kaos', 'madness', 'mirage', 'ub_4cliff', 'psychotic', 'psychosity']) {
+      if (!byName.has(fourTeamMap)) continue;
+      expect(byName.get(fourTeamMap)!.activeTeamCount, `${fourTeamMap} teams`).toBe(4);
+      expect(byName.get(fourTeamMap)!.tags, `${fourTeamMap} 4-team tag`).toContain('4-team');
+    }
+    if (byName.has('badlands')) {
+      const badlands = repo.getMap('badlands');
+      expect(badlands.entities.filter((e) => e.classname === 'func_plat').length).toBeGreaterThanOrEqual(4);
+      expect(badlands.entities.filter((e) => e.classname === 'func_door').length).toBeGreaterThanOrEqual(4);
+    }
+    if (byName.has('pbcup_2fort5')) {
+      const twoFort = repo.getMap('pbcup_2fort5');
+      expect(twoFort.entities.filter((e) => e.classname === 'func_plat').length).toBeGreaterThanOrEqual(2);
+    }
+    if (byName.has('siegecastle')) {
+      const siege = repo.getMap('siegecastle');
+      expect(siege.entities.filter((e) => e.classname === 'func_door').length).toBeGreaterThanOrEqual(10);
+    }
+    if (byName.has('freedom')) {
+      const freedom = repo.getMap('freedom');
+      expect(freedom.entities.filter((e) => e.classname === 'trigger_push').length).toBeGreaterThanOrEqual(2);
     }
   });
 });

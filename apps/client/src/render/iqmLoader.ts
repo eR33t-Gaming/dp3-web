@@ -31,6 +31,7 @@ export const IQM_FMT_DOUBLE = 8;
 export const IQM_ANIM_LOOP = 1 << 0;
 
 export type IqmKitPart = 'jersey' | 'pants' | 'shoes' | 'gloves' | 'mask' | 'lens' | 'face';
+export type IqmHitZone = 'head' | 'torso' | 'arm_l' | 'arm_r' | 'leg';
 
 export type IqmPlayerClipName =
   | 'stand'
@@ -282,10 +283,18 @@ export interface IqmPoseBoneOverlay {
   recoilKick?: number;
   /** Elimination surrender raise (`0..1`) lifting arms/marker in "HIT! GUN UP!" posture. */
   surrenderBlend?: number;
+  /** Backward-compatible alias for `surrenderBlend`. */
+  surrenderWeight?: number;
   /** Kneel surrender flag (`0..1`) combining crouch knees with raised surrender hands. */
   kneelBlend?: number;
   /** Extra lateral roll tilt (for strafe/slide lean). */
   pelvisRollRad?: number;
+}
+
+export interface UnskinHitResult {
+  boneIndex: number;
+  hitZone: IqmHitZone;
+  snapped: boolean;
 }
 
 export interface IqmSkeletonInstance {
@@ -1169,14 +1178,40 @@ const OVERLAY_EULER = new THREE.Euler(0, 0, 0, 'YXZ');
 
 /**
  * Resolves `(frameA, frameB, alpha)` for any Q2/DP2 clip at `timeSec`.
+ * Supports both `(clipName, timeSec, totalFrames, out?)` and `(iqm, clipName, timeSec, out?)`.
  * Pass `out` to guarantee zero per-frame allocations!
  */
 export function sampleIqmClipFrame(
   clipName: IqmPlayerClipName,
   timeSec: number,
   totalFrames: number,
+  out?: ClipFrameSample,
+): ClipFrameSample;
+export function sampleIqmClipFrame(
+  iqm: ParsedIqmModel,
+  clipName: IqmPlayerClipName,
+  timeSec: number,
+  out?: ClipFrameSample,
+): ClipFrameSample;
+export function sampleIqmClipFrame(
+  clipOrModel: IqmPlayerClipName | ParsedIqmModel,
+  timeOrClip: number | IqmPlayerClipName,
+  totalOrTime: number,
   out: ClipFrameSample = { frameA: 0, frameB: 0, alpha: 0 },
 ): ClipFrameSample {
+  let clipName: IqmPlayerClipName;
+  let timeSec: number;
+  let totalFrames: number;
+  if (typeof clipOrModel === 'string') {
+    clipName = clipOrModel;
+    timeSec = timeOrClip as number;
+    totalFrames = totalOrTime;
+  } else {
+    clipName = timeOrClip as IqmPlayerClipName;
+    timeSec = totalOrTime;
+    totalFrames = clipOrModel.numFrames;
+  }
+
   const clip = IQM_PLAYER_CLIPS[clipName] ?? IQM_PLAYER_CLIPS.stand;
   const maxFrame = Math.max(0, totalFrames - 1);
   const first = Math.min(clip.firstFrame, maxFrame);
@@ -1339,7 +1374,7 @@ export function applyIqmBlendedPoseToBones(
   const aimPitch = overlay?.aimPitchRad ?? 0;
   const spineYaw = overlay?.spineYawRad ?? 0;
   const recoilKick = overlay?.recoilKick ?? 0;
-  const surrender = overlay?.surrenderBlend ?? 0;
+  const surrender = overlay?.surrenderBlend ?? overlay?.surrenderWeight ?? 0;
   const kneel = overlay?.kneelBlend ?? 0;
   const pelvisRoll = overlay?.pelvisRollRad ?? 0;
 
@@ -1547,6 +1582,323 @@ export function skinIqmVerticesCpu(
       }
     }
   }
+}
+
+// ============================================================================
+// REST-POSE BONE-ZONE MAPPING & INVERSE-SKINNING HELPERS (ZERO SLIDING SPLATS!)
+// ============================================================================
+
+const UNSKIN_LOCAL_MAT = new Float32Array(16);
+let unskinModelMatsScratch = new Float32Array(64 * 16);
+const UNSKIN_INV_CURR = new THREE.Matrix4();
+const UNSKIN_BIND_MAT = new THREE.Matrix4();
+const UNSKIN_XFORM = new THREE.Matrix4();
+const UNSKIN_TMP_VEC = new THREE.Vector3();
+
+function pushUniqueValidJoint(out: number[], idx: number, numJoints: number): void {
+  if (idx >= 0 && idx < numJoints && !out.includes(idx)) {
+    out.push(idx);
+  }
+}
+
+/**
+ * Maps a logical `IqmHitZone` (`head | torso | arm_l | arm_r | leg`) to its exact
+ * skeletal joint indices on `iqm` (e.g. `bip01 head`, `bip01 spine1`, `bip01 l upperarm/forearm`, etc.).
+ */
+export function getIqmZoneJointIndices(iqm: ParsedIqmModel, zone: IqmHitZone): number[] {
+  const ji = iqm.jointIndices;
+  const n = iqm.joints.length;
+  const out: number[] = [];
+  if (zone === 'head') {
+    pushUniqueValidJoint(out, ji.head, n);
+    pushUniqueValidJoint(out, ji.neck, n);
+  } else if (zone === 'torso') {
+    pushUniqueValidJoint(out, ji.spine1, n);
+    pushUniqueValidJoint(out, ji.spine, n);
+    pushUniqueValidJoint(out, ji.pelvis, n);
+  } else if (zone === 'arm_l') {
+    pushUniqueValidJoint(out, ji.lUpperArm, n);
+    pushUniqueValidJoint(out, ji.lForearm, n);
+    pushUniqueValidJoint(out, ji.lHand, n);
+    pushUniqueValidJoint(out, ji.lClavicle, n);
+  } else if (zone === 'arm_r') {
+    pushUniqueValidJoint(out, ji.rUpperArm, n);
+    pushUniqueValidJoint(out, ji.rForearm, n);
+    pushUniqueValidJoint(out, ji.rHand, n);
+    pushUniqueValidJoint(out, ji.rClavicle, n);
+  } else {
+    pushUniqueValidJoint(out, ji.lThigh, n);
+    pushUniqueValidJoint(out, ji.lCalf, n);
+    pushUniqueValidJoint(out, ji.lFoot, n);
+    pushUniqueValidJoint(out, ji.rThigh, n);
+    pushUniqueValidJoint(out, ji.rCalf, n);
+    pushUniqueValidJoint(out, ji.rFoot, n);
+  }
+  if (out.length === 0 && n > 0) out.push(0);
+  return out;
+}
+
+/**
+ * Resolves the `IqmHitZone` owning a given skeletal joint index.
+ */
+export function resolveIqmHitZoneFromBone(iqm: ParsedIqmModel, boneIndex: number): IqmHitZone {
+  const ji = iqm.jointIndices;
+  if (boneIndex === ji.head || boneIndex === ji.neck) return 'head';
+  if (
+    boneIndex === ji.lClavicle ||
+    boneIndex === ji.lUpperArm ||
+    boneIndex === ji.lForearm ||
+    boneIndex === ji.lHand
+  ) {
+    return 'arm_l';
+  }
+  if (
+    boneIndex === ji.rClavicle ||
+    boneIndex === ji.rUpperArm ||
+    boneIndex === ji.rForearm ||
+    boneIndex === ji.rHand
+  ) {
+    return 'arm_r';
+  }
+  if (
+    boneIndex === ji.lThigh ||
+    boneIndex === ji.lCalf ||
+    boneIndex === ji.lFoot ||
+    boneIndex === ji.rThigh ||
+    boneIndex === ji.rCalf ||
+    boneIndex === ji.rFoot
+  ) {
+    return 'leg';
+  }
+  const name = iqm.joints[boneIndex]?.name.toLowerCase() ?? '';
+  if (name.includes('head') || name.includes('neck')) return 'head';
+  if (name.includes(' l ') && (name.includes('arm') || name.includes('hand') || name.includes('finger') || name.includes('clav'))) {
+    return 'arm_l';
+  }
+  if (name.includes(' r ') && (name.includes('arm') || name.includes('hand') || name.includes('finger') || name.includes('clav'))) {
+    return 'arm_r';
+  }
+  if (name.includes('thigh') || name.includes('calf') || name.includes('foot') || name.includes('toe')) {
+    return 'leg';
+  }
+  return 'torso';
+}
+
+/**
+ * Computes current IQM model-space 4x4 bone matrices directly from `bones[j]` local TRS
+ * (independent of world scene transform!) with zero runtime allocations.
+ */
+export function computeIqmBoneModelMatrices(
+  iqm: ParsedIqmModel,
+  bones: readonly THREE.Bone[],
+  outModelMats: Float32Array,
+): void {
+  const numJoints = Math.min(iqm.joints.length, bones.length);
+  for (let j = 0; j < numJoints; j++) {
+    const b = bones[j];
+    const p = b.position;
+    const q = b.quaternion;
+    const s = b.scale;
+    writeTrsMatrix4(p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z, UNSKIN_LOCAL_MAT, 0);
+    const parent = iqm.joints[j].parent;
+    const j16 = j * 16;
+    if (parent >= 0 && parent < j) {
+      multiplyMat4Slices(outModelMats, parent * 16, UNSKIN_LOCAL_MAT, 0, outModelMats, j16);
+    } else {
+      outModelMats.set(UNSKIN_LOCAL_MAT, j16);
+    }
+  }
+}
+
+function distSqPointToSegment(
+  px: number,
+  py: number,
+  pz: number,
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const abz = bz - az;
+  const lenSq = abx * abx + aby * aby + abz * abz;
+  let t = 0;
+  if (lenSq > 1e-8) {
+    t = ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / lenSq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+  }
+  const dx = px - (ax + abx * t);
+  const dy = py - (ay + aby * t);
+  const dz = pz - (az + abz * t);
+  return dx * dx + dy * dy + dz * dz;
+}
+
+function getPrimaryChildJoint(iqm: ParsedIqmModel, boneIdx: number): number {
+  const ji = iqm.jointIndices;
+  if (boneIdx === ji.spine) return ji.spine1;
+  if (boneIdx === ji.spine1) return ji.neck;
+  if (boneIdx === ji.lUpperArm) return ji.lForearm;
+  if (boneIdx === ji.lForearm) return ji.lHand;
+  if (boneIdx === ji.rUpperArm) return ji.rForearm;
+  if (boneIdx === ji.rForearm) return ji.rHand;
+  if (boneIdx === ji.lThigh) return ji.lCalf;
+  if (boneIdx === ji.lCalf) return ji.lFoot;
+  if (boneIdx === ji.rThigh) return ji.rCalf;
+  if (boneIdx === ji.rCalf) return ji.rFoot;
+  return -1;
+}
+
+/**
+ * Transforms an impact point in current animated IQM model space (`y = 0` feet .. `1.75m` crown)
+ * back into rigid **rest-pose model space** via `M_bind[bone] * inv(M_curr[bone]) * hitPos`
+ * so skeletal paint splats NEVER slide across mask, jersey, arms, or legs during any animation!
+ *
+ * When `softSurfaceSnap !== false` (default `true`), hits slightly off the sculpted skin
+ * (e.g. coarse Q2 bounding-box impacts) are softly anchored within `<= 0.04m` of the nearest
+ * rest-pose vertex belonging to that `hitZone` while exact surface impacts stay `< 1e-6m` exact.
+ */
+export function unskinHitToIqmRestPose(
+  iqm: ParsedIqmModel,
+  bones: readonly THREE.Bone[],
+  hitIqmLocalPos: THREE.Vector3,
+  hitZone: IqmHitZone | undefined,
+  outRestPos: THREE.Vector3,
+  options?: { softSurfaceSnap?: boolean; maxSurfaceOffsetMeters?: number },
+): UnskinHitResult {
+  const numJoints = Math.min(iqm.joints.length, bones.length);
+  if (numJoints === 0) {
+    outRestPos.copy(hitIqmLocalPos);
+    return { boneIndex: -1, hitZone: hitZone ?? 'torso', snapped: false };
+  }
+
+  if (unskinModelMatsScratch.length < numJoints * 16) {
+    unskinModelMatsScratch = new Float32Array(numJoints * 16);
+  }
+  computeIqmBoneModelMatrices(iqm, bones, unskinModelMatsScratch);
+
+  // Build candidate bone list (either restricted to explicit `hitZone` or all primary body joints)
+  const candidates: number[] = hitZone
+    ? getIqmZoneJointIndices(iqm, hitZone)
+    : (() => {
+        const all: number[] = [];
+        for (const z of ['head', 'torso', 'arm_l', 'arm_r', 'leg'] as const) {
+          const zJoints = getIqmZoneJointIndices(iqm, z);
+          for (let i = 0; i < zJoints.length; i++) pushUniqueValidJoint(all, zJoints[i], numJoints);
+        }
+        return all;
+      })();
+
+  const hx = hitIqmLocalPos.x;
+  const hy = hitIqmLocalPos.y;
+  const hz = hitIqmLocalPos.z;
+
+  let bestBone = candidates[0] ?? 0;
+  let bestDistSq = Infinity;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const j = candidates[i];
+    const j16 = j * 16;
+    const ax = unskinModelMatsScratch[j16 + 12];
+    const ay = unskinModelMatsScratch[j16 + 13];
+    const az = unskinModelMatsScratch[j16 + 14];
+    const child = getPrimaryChildJoint(iqm, j);
+    let dSq: number;
+    if (child >= 0 && child < numJoints) {
+      const c16 = child * 16;
+      dSq = distSqPointToSegment(
+        hx,
+        hy,
+        hz,
+        ax,
+        ay,
+        az,
+        unskinModelMatsScratch[c16 + 12],
+        unskinModelMatsScratch[c16 + 13],
+        unskinModelMatsScratch[c16 + 14],
+      );
+    } else {
+      // Head extends ~12cm upward from `bip01 head` joint toward mask/visor crown
+      const extraY = j === iqm.jointIndices.head ? 0.12 : 0;
+      dSq = distSqPointToSegment(hx, hy, hz, ax, ay, az, ax, ay + extraY, az);
+    }
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestBone = j;
+    }
+  }
+
+  const resolvedZone: IqmHitZone = hitZone ?? resolveIqmHitZoneFromBone(iqm, bestBone);
+
+  // Exact inverse skinning: p_rest = M_bind[bone] * inv(M_curr[bone]) * hitIqmLocalPos
+  UNSKIN_INV_CURR.fromArray(unskinModelMatsScratch, bestBone * 16).invert();
+  UNSKIN_BIND_MAT.fromArray(iqm.bindWorldMatrices, bestBone * 16);
+  UNSKIN_XFORM.multiplyMatrices(UNSKIN_BIND_MAT, UNSKIN_INV_CURR);
+  UNSKIN_TMP_VEC.copy(hitIqmLocalPos).applyMatrix4(UNSKIN_XFORM);
+
+  // Optional soft zone surface anchor so coarse Q2 hitbox hits never float outside sculpted mesh
+  const doSnap = options?.softSurfaceSnap ?? true;
+  const maxOff = options?.maxSurfaceOffsetMeters ?? 0.04;
+  let snapped = false;
+
+  if (doSnap && iqm.numVertexes > 0) {
+    const zoneJoints = getIqmZoneJointIndices(iqm, resolvedZone);
+    const rx = UNSKIN_TMP_VEC.x;
+    const ry = UNSKIN_TMP_VEC.y;
+    const rz = UNSKIN_TMP_VEC.z;
+    const pos = iqm.positions;
+    const bIdx = iqm.blendIndexes;
+    const bWgt = iqm.blendWeights;
+
+    let nearestV = -1;
+    let nearestDistSq = Infinity;
+
+    for (let v = 0; v < iqm.numVertexes; v++) {
+      // Check if vertex is meaningfully weighted to this hit zone
+      const p4 = v * 4;
+      let zoneW = 0;
+      for (let k = 0; k < 4; k++) {
+        const w = bWgt[p4 + k];
+        if (w <= 0.15) continue;
+        const jb = bIdx[p4 + k];
+        if (zoneJoints.includes(jb)) {
+          zoneW += w;
+        }
+      }
+      if (zoneW < 0.25) continue;
+
+      const p3 = v * 3;
+      const dx = rx - pos[p3];
+      const dy = ry - pos[p3 + 1];
+      const dz = rz - pos[p3 + 2];
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq < nearestDistSq) {
+        nearestDistSq = dSq;
+        nearestV = v;
+      }
+    }
+
+    if (nearestV >= 0 && nearestDistSq > maxOff * maxOff) {
+      const p3 = nearestV * 3;
+      const dist = Math.sqrt(nearestDistSq);
+      const keepFrac = Math.min(1, maxOff / dist);
+      outRestPos.set(
+        pos[p3] + (rx - pos[p3]) * keepFrac,
+        pos[p3 + 1] + (ry - pos[p3 + 1]) * keepFrac,
+        pos[p3 + 2] + (rz - pos[p3 + 2]) * keepFrac,
+      );
+      snapped = true;
+    } else {
+      outRestPos.copy(UNSKIN_TMP_VEC);
+    }
+  } else {
+    outRestPos.copy(UNSKIN_TMP_VEC);
+  }
+
+  return { boneIndex: bestBone, hitZone: resolvedZone, snapped };
 }
 
 // ============================================================================

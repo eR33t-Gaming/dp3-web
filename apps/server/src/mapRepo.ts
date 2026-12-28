@@ -9,7 +9,42 @@ import {
 } from '@dp3/bsp';
 import { MapCatalogEntry } from '@dp3/sim';
 
-const FEATURED_DP2_MAPS = [
+export type MapVaultTag =
+  | 'speedball'
+  | 'castle'
+  | 'woods'
+  | '4-team'
+  | 'night'
+  | 'indoor'
+  | 'classic';
+
+export const MAP_VAULT_TAGS: readonly MapVaultTag[] = Object.freeze([
+  'speedball',
+  'castle',
+  'woods',
+  '4-team',
+  'night',
+  'indoor',
+  'classic',
+]);
+
+export function isMapVaultTag(value: unknown): value is MapVaultTag {
+  return (
+    value === 'speedball' ||
+    value === 'castle' ||
+    value === 'woods' ||
+    value === '4-team' ||
+    value === 'night' ||
+    value === 'indoor' ||
+    value === 'classic'
+  );
+}
+
+export interface VaultMapCatalogEntry extends MapCatalogEntry {
+  tags: MapVaultTag[];
+}
+
+export const CORE_FEATURED_DP2_MAPS = [
   'pbcup',
   'blitz',
   'castle1',
@@ -22,7 +57,153 @@ const FEATURED_DP2_MAPS = [
   'shazam44',
   'kaos',
   'italy',
+] as const;
+
+export const VAULT_EXPANSION_DP2_MAPS = [
+  'pbcup_2fort5',
+  'badlands',
+  'siegecastle',
+  'freedom',
+  'ub_cliff',
+  'madness',
+  'mirage',
+  'fort20',
+  'moonlit',
+  'icewar',
+  'ub_4cliff',
+  'psychotic',
+  'wararena',
+  'psychosity',
+  'paintballmadness',
+  'fortress',
+  'encounter',
+  'totus',
+  'pbcup_gladiator',
+  'hillside',
+  'icecap',
+  'kalcastle',
+  'dsc',
+  'warhouse',
+  'sandtrap',
+] as const;
+
+export const FEATURED_DP2_MAPS: readonly string[] = [
+  ...CORE_FEATURED_DP2_MAPS,
+  ...VAULT_EXPANSION_DP2_MAPS,
 ];
+
+const CURATED_MAP_TAGS: Readonly<Record<string, readonly MapVaultTag[]>> = Object.freeze({
+  // Core 12 featured tournament maps (exact top-12 order preserved)
+  pbcup: ['speedball', 'classic'],
+  blitz: ['speedball', 'classic'],
+  castle1: ['castle', 'classic'],
+  shazam33: ['speedball', 'classic'],
+  midnight: ['speedball', 'night', 'classic'],
+  midnight2: ['speedball', 'night', 'classic'],
+  propaint1: ['speedball', 'classic'],
+  pbcup_sassault: ['speedball', 'classic'],
+  airtime: ['speedball', 'classic'],
+  shazam44: ['speedball', '4-team', 'classic'],
+  kaos: ['4-team', 'indoor', 'classic'],
+  italy: ['castle', 'classic'],
+  // Audited 25-map Classic DP2 Vault expansion (100% static + nav + 64Hz soak clean)
+  pbcup_2fort5: ['speedball', 'castle', 'classic'],
+  badlands: ['woods', 'classic'],
+  siegecastle: ['castle', 'classic'],
+  freedom: ['speedball', 'woods', 'classic'],
+  ub_cliff: ['speedball', 'woods', 'classic'],
+  madness: ['speedball', '4-team', 'indoor', 'classic'],
+  mirage: ['speedball', 'woods', '4-team', 'classic'],
+  fort20: ['castle', 'classic'],
+  moonlit: ['woods', 'night', 'classic'],
+  icewar: ['indoor', 'classic'],
+  ub_4cliff: ['speedball', 'woods', '4-team', 'classic'],
+  psychotic: ['speedball', '4-team', 'classic'],
+  wararena: ['speedball', 'woods'],
+  psychosity: ['4-team', 'classic'],
+  paintballmadness: ['speedball', 'woods', 'classic'],
+  fortress: ['castle', 'classic'],
+  encounter: ['woods', 'night'],
+  totus: ['indoor'],
+  pbcup_gladiator: ['speedball', 'castle', 'classic'],
+  hillside: ['speedball', 'woods', 'classic'],
+  icecap: ['woods', 'classic'],
+  kalcastle: ['castle', 'classic'],
+  dsc: ['woods', 'night'],
+  warhouse: ['indoor', 'classic'],
+  sandtrap: ['woods', 'classic'],
+  // Standalone zero-asset fallback
+  builtin_speedball: ['speedball', 'classic'],
+});
+
+const NIGHT_TAG_RE = /(?:night|midnight|moon|dark|twilight|lunar|eclipse|neon|starry|shadow)/i;
+const CASTLE_TAG_RE = /(?:castle|fort|siege|citadel|keep|ruins|rome|italy|temple|medieval|palace|tower)/i;
+const WOODS_TAG_RE =
+  /(?:wood|forest|jungle|creek|canyon|valley|swamp|island|caribbean|beach|alpine|camp|outpost|ridge|river|trail|pine|hill|wild|desert|sand|oasis|arctic|snow)/i;
+const INDOOR_TAG_RE =
+  /(?:indoor|warehouse|factory|concrete|bunker|depot|hangar|metro|subway|lab|office|gym|mall|cargo|container|mill|tunnel|sewer|station|hall|vault|kaos|basement|garage)/i;
+const SPEEDBALL_TAG_RE =
+  /(?:speed|pbcup|airball|xball|hyper|blitz|shazam|propaint|airtime|supair|nppl|psp|tourney|ub_|arena)/i;
+
+/**
+ * Resolves clean, canonical `MapVaultTag[]` filter tags for any DP2/builtin map.
+ * Combines curated tournament tags with live BSP metadata (`activeTeamCount`, sky, title, texture cues).
+ */
+export function inferMapVaultTags(
+  map: Pick<BspMapData, 'name' | 'title' | 'sky' | 'activeTeamCount' | 'faces'>,
+  resolvedSky?: string,
+): MapVaultTag[] {
+  const key = map.name.toLowerCase();
+  const out = new Set<MapVaultTag>();
+
+  const curated = CURATED_MAP_TAGS[key];
+  if (curated) {
+    for (const tag of curated) out.add(tag);
+  }
+
+  if (map.activeTeamCount === 4) {
+    out.add('4-team');
+  }
+
+  if (!curated) {
+    const label = `${map.name} ${map.title ?? ''}`;
+    const skyText = `${resolvedSky ?? ''} ${map.sky ?? ''}`;
+    if (NIGHT_TAG_RE.test(label) || NIGHT_TAG_RE.test(skyText)) out.add('night');
+    if (CASTLE_TAG_RE.test(label)) out.add('castle');
+    if (WOODS_TAG_RE.test(label)) out.add('woods');
+    if (INDOOR_TAG_RE.test(label)) out.add('indoor');
+    if (SPEEDBALL_TAG_RE.test(label)) out.add('speedball');
+
+    // Light texture-name fallback if title/name didn't reveal biome yet
+    if (out.size === 0 || (out.size === 1 && out.has('4-team'))) {
+      let woodHits = 0;
+      let castleHits = 0;
+      let indoorHits = 0;
+      let speedHits = 0;
+      let skyHits = 0;
+      const seenTex = new Set<string>();
+      for (let i = 0; i < map.faces.length; i++) {
+        const tex = map.faces[i].texture.toLowerCase();
+        if (seenTex.has(tex)) continue;
+        seenTex.add(tex);
+        if (tex.includes('sky')) skyHits++;
+        if (/(?:grass|dirt|bark|tree|leaf|foliage|sand|snow|rock|mud|pine|wood)/.test(tex)) woodHits++;
+        if (/(?:castle|brick|cobble|stone|medieval|arch|marble)/.test(tex)) castleHits++;
+        if (/(?:concrete|metal|crate|tile|vent|ceil|steel|girder|warehouse)/.test(tex)) indoorHits++;
+        if (/(?:bunker|airball|inflatable|turf|supair|xball|pbcup)/.test(tex)) speedHits++;
+      }
+      if (speedHits >= 2) out.add('speedball');
+      if (castleHits >= 3) out.add('castle');
+      if (woodHits >= 3 && skyHits > 0) out.add('woods');
+      if (indoorHits >= 4 && skyHits === 0) out.add('indoor');
+    }
+
+    out.add('classic');
+  }
+
+  if (out.size === 0) out.add('classic');
+  return MAP_VAULT_TAGS.filter((tag) => out.has(tag));
+}
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(MODULE_DIR, '../../..');
@@ -203,7 +384,7 @@ function retailTextures(root: string, map: BspMapData): string[] {
 export class MapRepository {
   readonly pballDir: string | null;
   private readonly cache = new Map<string, BspMapData>();
-  private catalogCache: MapCatalogEntry[] | null = null;
+  private catalogCache: VaultMapCatalogEntry[] | null = null;
 
   constructor(explicitDir?: string) {
     const candidates = explicitDir ? [explicitDir, ...DEFAULT_PBALL_CANDIDATES] : DEFAULT_PBALL_CANDIDATES;
@@ -249,9 +430,9 @@ export class MapRepository {
     return name === 'castle1' ? null : this.resolveSafeAssetPath(`maps/ent/${name}.ent`);
   }
 
-  listCatalog(): MapCatalogEntry[] {
+  listCatalog(): VaultMapCatalogEntry[] {
     if (this.catalogCache) return this.catalogCache;
-    const entries: MapCatalogEntry[] = [];
+    const entries: VaultMapCatalogEntry[] = [];
 
     if (this.pballDir) {
       for (const name of FEATURED_DP2_MAPS) {
@@ -263,6 +444,7 @@ export class MapRepository {
           const lookPath = path.join(this.pballDir, 'maps', `${name}.look.cfg`);
           const look = fs.existsSync(lookPath) ? fs.readFileSync(lookPath, 'utf8') : '';
           const { sky, ext } = resolveSky(this.pballDir, name, map.sky, look);
+          const tags = inferMapVaultTags(map, sky);
           entries.push({
             name: map.name,
             title: map.title,
@@ -272,6 +454,7 @@ export class MapRepository {
             ...(map.activeTeamCount ? { activeTeamCount: map.activeTeamCount } : {}),
             hasRemasteredMat,
             recommendedSky: sky,
+            tags,
             assets: {
               globalMaterials: !!this.resolveSafeAssetPath('materials/pball.mat'),
               entityOverlay: !!this.entityOverlay(name),
@@ -295,6 +478,7 @@ export class MapRepository {
       activeTeamCount: builtin.activeTeamCount ?? 2,
       hasRemasteredMat: false,
       recommendedSky: 'dusk',
+      tags: inferMapVaultTags(builtin, 'dusk'),
     });
 
     this.catalogCache = entries;

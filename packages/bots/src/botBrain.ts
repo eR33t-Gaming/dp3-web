@@ -25,6 +25,24 @@ import {
   normalizeHopperCapacity,
   normalizeMarkerId,
 } from '@dp3/sim';
+import {
+  BotRole,
+  BotTacticalSnapshot,
+  BunkerSnapInput,
+  BunkerSnapOutput,
+  BunkerSnapState,
+  EscortGoalOutput,
+  OPENING_ROLLOUT_DURATION_MS,
+  RolloutTargetKind,
+  StrafeRolloutOutput,
+  assignDynamicTeamRoles,
+  computeEscortGoalInto,
+  computeStrafeJumpRolloutInto,
+  evaluateSuppressionEconomy,
+  findRolloutPowerPickupInto,
+  isScrimOrMatchStandDown,
+  updateBunkerPeekAndSnapInto,
+} from './tacticalBehaviors.js';
 
 // Zero-allocation module-level scratch structures (single-threaded synchronous server tick)
 const TR_A = createTraceResult();
@@ -38,6 +56,52 @@ const SCRATCH_P2: Vec3 = [0, 0, 0];
 const SCRATCH_GOAL: Vec3 = [0, 0, 0];
 const SCRATCH_EYE_A: Vec3 = [0, 0, 0];
 const SCRATCH_EYE_B: Vec3 = [0, 0, 0];
+
+const SCRATCH_STRAFE_OUT: StrafeRolloutOutput = {
+  forward: 0,
+  right: 0,
+  wantJump: false,
+  nextAirStrafeSign: 1,
+};
+
+const SCRATCH_SNAP_IN: BunkerSnapInput = {
+  now: 0,
+  tick: 0,
+  slot: 0,
+  mode: 'ctf',
+  isClutch: false,
+  markerId: 'autococker',
+  nearCover: 0,
+  coverPeekX: 0,
+  coverPeekY: 0,
+  targetDistSq: 0,
+  lookYaw: 0,
+  baseForward: 0,
+  baseRight: 0,
+  speed2d: 0,
+  onGround: true,
+  carryingFlag: false,
+  noAir: false,
+  muzzleClear: true,
+  shotsFiredSinceLastTick: 0,
+};
+
+const SCRATCH_SNAP_OUT: BunkerSnapOutput = {
+  forward: 0,
+  right: 0,
+  wantCrouch: false,
+  wantJump: false,
+  allowFire: true,
+  triggerSlide: false,
+};
+
+const SCRATCH_ESCORT_OUT: EscortGoalOutput = {
+  goalX: 0,
+  goalY: 0,
+  goalZ: 0,
+  screeningThreat: false,
+  priorityThreatId: null,
+};
 
 const EDGE_JUMP = 1;
 const EDGE_CROUCH = 2;
@@ -1960,12 +2024,13 @@ const BOT_CALLSIGNS = [
   '[BOT] FlagRun',
 ];
 
-type BotRole = 'runner' | 'flanker' | 'anchor';
-
 interface BotMemory {
   role: BotRole;
   lane: -1 | 0 | 1;
   stagger: number;
+  escortCarrierId: string | null;
+  priorityThreatId: string | null;
+  rolloutKind: RolloutTargetKind;
   // Preallocated zero-GC path buffer
   pathIds: Int32Array;
   pathFlags: Uint8Array;
@@ -1978,16 +2043,22 @@ interface BotMemory {
   // Breakout / tactical timing
   spawnTimeMs: number;
   wasAlive: boolean;
-  // Combat & bunker-peek state
+  // Combat, snap-shooting & CO2-gated suppression state
   targetId: string | null;
   targetDistSq: number;
+  hadTargetLastTick: boolean;
   firstSeenMs: number;
   lastSeenMs: number;
   lastSeenX: number;
   lastSeenY: number;
   lastSeenZ: number;
-  peekPhaseEndMs: number;
-  peekingOut: boolean;
+  lastShotSeq: number;
+  suppressBallsRemaining: number;
+  suppressUntilMs: number;
+  suppressAimOffsetX: number;
+  suppressAimOffsetY: number;
+  wasSuppressing: boolean;
+  snapState: BunkerSnapState;
   muzzleClear: boolean;
   nextGrenadeTryMs: number;
   aimErrorYaw: number;
@@ -2041,7 +2112,17 @@ export class BotDirector {
   private readonly aliveCounts = new Int32Array(5);
   private readonly friendlyCarriers: (SimPlayer | null)[] = [null, null, null, null, null];
   private readonly ourFlagStolenBy: (SimPlayer | null)[] = [null, null, null, null, null];
+  private readonly ourFlagDropped: boolean[] = [false, false, false, false, false];
   private readonly anyCarriers: SimPlayer[] = [];
+  private readonly arenaCenterX: number;
+  private readonly arenaCenterY: number;
+  private readonly nearestNodeBound: (pos: Vec3) => number;
+  private readonly roleAssignCb: (
+    botId: string,
+    role: BotRole,
+    lane: -1 | 0 | 1,
+    escortCarrierId: string | null,
+  ) => void;
 
   constructor(private readonly world: MatchWorld) {
     let cached = NAV_GRAPH_CACHE.get(world.map);
@@ -2056,6 +2137,59 @@ export class BotDirector {
         this.teamBaseCenters[b.team] = b.center;
       }
     }
+    const tCount = this.nav.activeTeamCount;
+    let cx = 0;
+    let cy = 0;
+    for (let t = 1; t <= tCount; t++) {
+      const anc = this.teamBaseCenters[t] ?? this.nav.teamAnchors[t as TeamId];
+      cx += anc[0];
+      cy += anc[1];
+    }
+    this.arenaCenterX = cx / tCount;
+    this.arenaCenterY = cy / tCount;
+    this.nearestNodeBound = (pos: Vec3) => this.nav.nearestNode(pos);
+    this.roleAssignCb = (botId, role, lane, escortCarrierId) => {
+      const p = this.world.players.get(botId);
+      if (!p) return;
+      const mem = this.getMemory(p, this.world.serverTimeMs);
+      const prevEscort = mem.escortCarrierId;
+      const prevRole = mem.role;
+      mem.role = role;
+      mem.lane = lane;
+      mem.escortCarrierId = escortCarrierId;
+      if (prevEscort !== escortCarrierId || (prevRole !== role && role === 'escort')) {
+        // Immediately pivot pathing when a teammate grabs or drops a flag!
+        mem.nextRepathMs = 0;
+        mem.priorityThreatId = null;
+      }
+    };
+  }
+
+  /**
+   * Read-only diagnostic snapshot of a bot's current tactical state (for telemetry & testing).
+   */
+  getBotTacticalSnapshot(botId: string): BotTacticalSnapshot | null {
+    const bot = this.world.players.get(botId);
+    const mem = this.memories.get(botId);
+    if (!bot || !mem) return null;
+    const now = this.world.serverTimeMs;
+    return {
+      botId,
+      team: bot.team,
+      role: mem.role,
+      lane: mem.lane,
+      rolloutActive:
+        bot.alive &&
+        !bot.carryingFlagId &&
+        now - mem.spawnTimeMs < OPENING_ROLLOUT_DURATION_MS &&
+        mem.rolloutKind !== 'none',
+      rolloutKind: mem.rolloutKind,
+      snapPhase: mem.snapState.phase,
+      snapShotsRemaining: mem.snapState.shotsRemaining,
+      suppressing: mem.wasSuppressing,
+      suppressBallsRemaining: mem.suppressBallsRemaining,
+      escortingCarrierId: mem.escortCarrierId,
+    };
   }
 
   nextBotCallsign(): string {
@@ -2068,13 +2202,17 @@ export class BotDirector {
     let mem = this.memories.get(bot.id);
     if (!mem) {
       const ord = this.teamAssignCount[bot.team]++;
-      // Balanced competitive squad: 0=Mid Runner, 1=Right Flanker, 2=Left Flanker, 3=Mid Bunker Anchor
-      const roleOrder: readonly BotRole[] = ['runner', 'flanker', 'flanker', 'anchor'];
+      // Balanced competitive 4-role squad: 0=Mid Runner, 1=Escort/Support, 2=Flanker, 3=Anchor
+      const roleOrder: readonly BotRole[] = ['runner', 'escort', 'flanker', 'anchor'];
       const laneOrder: readonly (-1 | 0 | 1)[] = [0, 1, -1, 0, -1, 1];
+      const initStrafeSign = ord % 2 === 0 ? 1 : -1;
       mem = {
         role: roleOrder[ord % roleOrder.length],
         lane: laneOrder[ord % laneOrder.length],
         stagger: bot.slot & 3,
+        escortCarrierId: null,
+        priorityThreatId: null,
+        rolloutKind: 'none',
         pathIds: new Int32Array(MAX_PATH_LEN),
         pathFlags: new Uint8Array(MAX_PATH_LEN),
         pathLen: 0,
@@ -2087,21 +2225,35 @@ export class BotDirector {
         wasAlive: false,
         targetId: null,
         targetDistSq: Infinity,
+        hadTargetLastTick: false,
         firstSeenMs: 0,
         lastSeenMs: -10000,
         lastSeenX: 0,
         lastSeenY: 0,
         lastSeenZ: 0,
-        peekPhaseEndMs: 0,
-        peekingOut: true,
+        lastShotSeq: bot.shotSeq,
+        suppressBallsRemaining: 0,
+        suppressUntilMs: 0,
+        suppressAimOffsetX: 0,
+        suppressAimOffsetY: 0,
+        wasSuppressing: false,
+        snapState: {
+          phase: 'open',
+          phaseEndMs: 0,
+          shotsRemaining: 3,
+          strafeSign: initStrafeSign,
+          peeksCompleted: 0,
+          slideUntilMs: 0,
+          slideCooldownMs: 0,
+        },
         muzzleClear: true,
         nextGrenadeTryMs: now + 3500 + (ord % 4) * 1400,
         aimErrorYaw: 0,
         aimErrorPitch: 0,
         nextJitterMs: 0,
-        strafeSign: ord % 2 === 0 ? 1 : -1,
+        strafeSign: initStrafeSign,
         nextStrafeFlipMs: now + 600,
-        airStrafeSign: ord % 2 === 0 ? 1 : -1,
+        airStrafeSign: initStrafeSign,
         wasOnGround: true,
         slideUntilMs: 0,
         slideCooldownMs: 0,
@@ -2406,9 +2558,38 @@ export class BotDirector {
       return;
     }
 
-    // 2. CTF tactical coordination (intercept, escort, return, multi-team flag assault)
+    // 2. CTF tactical coordination (coordinated escort, return, intercept, rollout & multi-team flag assault)
+    mem.priorityThreatId = null;
+    mem.rolloutKind = 'none';
     if (mode === 'ctf' && this.world.flags.length > 0) {
-      // 2a. Intercept enemy flag carrier! (Up to 2 bots in 2-team, 1 bot in 4-team 2v2v2v2)
+      // 2a. Dedicated ESCORT shadows & screens our live friendly flag carrier (2-team AND 4-team CTF)!
+      if (mem.role === 'escort' && friendlyCarrier && friendlyCarrier.id !== bot.id) {
+        this.escortAssigned[team] = true;
+        computeEscortGoalInto(
+          bot,
+          friendlyCarrier,
+          this.teamBaseCenters[team] ?? this.nav.teamAnchors[team],
+          players,
+          SCRATCH_ESCORT_OUT,
+        );
+        mem.priorityThreatId = SCRATCH_ESCORT_OUT.priorityThreatId;
+        this.setGoal(mem, SCRATCH_ESCORT_OUT.goalX, SCRATCH_ESCORT_OUT.goalY, SCRATCH_ESCORT_OUT.goalZ);
+        return;
+      }
+
+      // 2b. Return dropped friendly flag immediately (anchor gets first dibs!)
+      if (!this.returnAssigned[team] && (mem.role === 'anchor' || this.aliveCounts[team] <= 2)) {
+        for (let i = 0; i < this.world.flags.length; i++) {
+          const fl = this.world.flags[i];
+          if (fl.team === team && fl.state === 'dropped') {
+            this.returnAssigned[team] = true;
+            this.setGoal(mem, fl.origin[0], fl.origin[1], fl.origin[2]);
+            return;
+          }
+        }
+      }
+
+      // 2c. Intercept enemy flag carrier! (Flankers & anchors collapse; never steals active escort off our carrier!)
       const maxInterceptors = isFourTeam ? 1 : 2;
       const enemyCarrier =
         this.interceptAssigned[team] < maxInterceptors ? this.pickEnemyCarrierToIntercept(bot) : null;
@@ -2432,7 +2613,7 @@ export class BotDirector {
         return;
       }
 
-      // 2b. Return dropped friendly flag immediately!
+      // 2c-fallback. Any non-escort still grabs dropped friendly flag if anchor wasn't alive
       if (!this.returnAssigned[team]) {
         for (let i = 0; i < this.world.flags.length; i++) {
           const fl = this.world.flags[i];
@@ -2444,35 +2625,67 @@ export class BotDirector {
         }
       }
 
-      // 2c. Escort friendly flag carrier home!
+      // 2c-fallback2. Safety fallback if friendly carrier exists and no escort ran yet
       if (friendlyCarrier && friendlyCarrier.id !== bot.id && !this.escortAssigned[team]) {
         this.escortAssigned[team] = true;
-        const cx = friendlyCarrier.pmove.origin[0];
-        const cy = friendlyCarrier.pmove.origin[1];
-        const cz = friendlyCarrier.pmove.origin[2];
-        const homeBase = this.teamBaseCenters[team];
-        if (homeBase) {
-          const dx = homeBase[0] - cx;
-          const dy = homeBase[1] - cy;
-          const len = Math.hypot(dx, dy) || 1;
-          const lead = Math.min(180, len * 0.5);
-          this.setGoal(mem, cx + (dx / len) * lead, cy + (dy / len) * lead, cz);
-        } else {
-          this.setGoal(mem, cx, cy, cz);
-        }
+        computeEscortGoalInto(
+          bot,
+          friendlyCarrier,
+          this.teamBaseCenters[team] ?? this.nav.teamAnchors[team],
+          players,
+          SCRATCH_ESCORT_OUT,
+        );
+        mem.priorityThreatId = SCRATCH_ESCORT_OUT.priorityThreatId;
+        this.setGoal(mem, SCRATCH_ESCORT_OUT.goalX, SCRATCH_ESCORT_OUT.goalY, SCRATCH_ESCORT_OUT.goalZ);
         return;
       }
 
-      // 2d. Opening breakout (first 2.8s after spawn): flankers & anchors burst hard into midfield lanes
-      //     while runners immediately rush center/nearest enemy flag!
+      // 2d. Opening Strafe-Jump Rollout (first 3.6s off spawn):
+      //     Flankers & Escorts race for midfield power markers (Carbine/Automag/Autococker) or wing bunkers;
+      //     Anchors burst to forward home bunkers; Runners blast down lane toward center/enemy flag!
       const timeAliveMs = now - mem.spawnTimeMs;
       const isCenterFlag = this.world.flags.length === 1 && this.world.flags[0].team === 0;
-      if (timeAliveMs < 2800 && !isCenterFlag && mem.role !== 'runner') {
-        const midIdx = this.pickMidfieldNode(mem.lane, bot.slot + Math.floor(now / 12000));
-        if (midIdx >= 0) {
-          this.setGoal(mem, this.nav.nodeX[midIdx], this.nav.nodeY[midIdx], this.nav.nodeZ[midIdx]);
+      if (timeAliveMs < OPENING_ROLLOUT_DURATION_MS) {
+        const myNodeRoll = this.nav.nearestNode(bot.pmove.origin);
+        const myCompRoll = myNodeRoll >= 0 ? this.nav.componentId[myNodeRoll] : this.nav.mainComponent;
+        if (
+          !isInstagib &&
+          mem.role !== 'anchor' &&
+          findRolloutPowerPickupInto(
+            bot,
+            this.world.pickups,
+            mem.lane,
+            mem.role,
+            myCompRoll,
+            this.arenaCenterX,
+            this.arenaCenterY,
+            this.nearestNodeBound,
+            this.nav.componentId,
+            this.nav.lane,
+            SCRATCH_GOAL,
+          )
+        ) {
+          mem.rolloutKind = 'power_marker';
+          this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
           return;
         }
+        if (!isCenterFlag && mem.role !== 'runner') {
+          const targetIdx =
+            mem.role === 'anchor' && this.nav.defenseNodes[team].length > 0
+              ? this.pickCoverNode(this.nav.defenseNodes[team], bot.slot + Math.floor(now / 12000))
+              : this.pickMidfieldNode(mem.lane, bot.slot + Math.floor(now / 12000));
+          if (targetIdx >= 0) {
+            mem.rolloutKind = 'bunker';
+            this.setGoal(
+              mem,
+              this.nav.nodeX[targetIdx],
+              this.nav.nodeY[targetIdx],
+              this.nav.nodeZ[targetIdx],
+            );
+            return;
+          }
+        }
+        mem.rolloutKind = 'flag_lane';
       }
 
       // 2e. Anchor pushes to forward midfield bunker (NEVER camps spawn!) and collapses if ANY enemy threatens base
@@ -2502,7 +2715,7 @@ export class BotDirector {
         }
       }
 
-      // 2f. Runners & Flankers push nearest REACHABLE enemy (flag.team !== team) or neutral center flag!
+      // 2f. Runners, Escorts (pre-pickup) & Flankers push nearest REACHABLE enemy or neutral center flag!
       const myNode = this.nav.nearestNode(bot.pmove.origin);
       const myComp = myNode >= 0 ? this.nav.componentId[myNode] : this.nav.mainComponent;
       const bzGoal = bot.pmove.origin[2];
@@ -2672,6 +2885,7 @@ export class BotDirector {
     for (let t = 1; t <= 4; t++) {
       this.friendlyCarriers[t] = null;
       this.ourFlagStolenBy[t] = null;
+      this.ourFlagDropped[t] = false;
     }
     this.anyCarriers.length = 0;
 
@@ -2688,11 +2902,14 @@ export class BotDirector {
       }
     }
 
-    // Map any carried team flag directly to the enemy holding it (for 4-team priority interception!)
-    if (this.anyCarriers.length > 0 && this.world.flags.length > 0) {
+    // Map any carried or dropped team flags (for 2-team & 4-team dynamic roles & priority interception!)
+    if (this.world.flags.length > 0) {
       for (let i = 0; i < this.world.flags.length; i++) {
         const fl = this.world.flags[i];
-        if (fl.state === 'carried' && fl.team !== 0 && fl.carrierId) {
+        if (fl.team === 0) continue;
+        if (fl.state === 'dropped') {
+          this.ourFlagDropped[fl.team] = true;
+        } else if (fl.state === 'carried' && fl.carrierId) {
           const holder = this.world.players.get(fl.carrierId);
           if (holder && holder.alive && holder.team !== fl.team) {
             this.ourFlagStolenBy[fl.team] = holder;
@@ -2708,9 +2925,9 @@ export class BotDirector {
       }
     }
 
-    // Intermission Stand-Down & Pre-Round Countdown Hold:
-    // immediately hold fire/grenades and stand cleanly without false stuck counters!
-    if (this.world.roundState === 'intermission' || (this.world.roundCountdownMs ?? 0) > 0) {
+    // Intermission, Pre-Round Countdown & Scrim Warmup Stand-Down:
+    // immediately hold fire/grenades/movement cleanly and re-arm crisp opening rollouts for GO!
+    if (isScrimOrMatchStandDown(this.world)) {
       for (let pi = 0; pi < players.length; pi++) {
         const bot = players[pi];
         if (!bot.isBot) continue;
@@ -2727,7 +2944,14 @@ export class BotDirector {
         const mem = this.memories.get(bot.id);
         if (mem) {
           mem.targetId = null;
+          mem.hadTargetLastTick = false;
           mem.lastSeenMs = -10000;
+          mem.lastShotSeq = bot.shotSeq;
+          mem.suppressBallsRemaining = 0;
+          mem.suppressUntilMs = 0;
+          mem.wasSuppressing = false;
+          mem.snapState.phase = 'open';
+          mem.rolloutKind = 'none';
           mem.stuckCount = 0;
           mem.padFlightUntilMs = 0;
           mem.doorWaitStartMs = 0;
@@ -2743,6 +2967,18 @@ export class BotDirector {
       }
       return;
     }
+
+    // Dynamic per-team 4-role assignment (`runner` / `escort` / `anchor` / `flanker`) for 2-team & 4-team!
+    assignDynamicTeamRoles(
+      players,
+      this.world.activeTeamCount,
+      this.friendlyCarriers,
+      this.ourFlagStolenBy,
+      this.ourFlagDropped,
+      this.teamBaseCenters,
+      this.nav.teamAnchors,
+      this.roleAssignCb,
+    );
 
     this.interceptAssigned[1] = 0;
     this.interceptAssigned[2] = 0;
@@ -2789,6 +3025,14 @@ export class BotDirector {
       if (!bot.alive || bot.isSpectator) {
         mem.wasAlive = false;
         mem.targetId = null;
+        mem.hadTargetLastTick = false;
+        mem.lastShotSeq = bot.shotSeq;
+        mem.suppressBallsRemaining = 0;
+        mem.suppressUntilMs = 0;
+        mem.wasSuppressing = false;
+        mem.snapState.phase = 'open';
+        mem.rolloutKind = 'none';
+        mem.priorityThreatId = null;
         mem.padFlightUntilMs = 0;
         mem.doorWaitStartMs = 0;
         mem.breakTargetActive = false;
@@ -2815,7 +3059,16 @@ export class BotDirector {
         mem.nextRepathMs = 0;
         mem.stuckCount = 0;
         mem.targetId = null;
+        mem.hadTargetLastTick = false;
         mem.lastSeenMs = -10000;
+        mem.lastShotSeq = bot.shotSeq;
+        mem.suppressBallsRemaining = 0;
+        mem.suppressUntilMs = 0;
+        mem.wasSuppressing = false;
+        mem.snapState.phase = 'open';
+        mem.snapState.peeksCompleted = 0;
+        mem.rolloutKind = 'none';
+        mem.priorityThreatId = null;
         mem.checkX = bot.pmove.origin[0];
         mem.checkY = bot.pmove.origin[1];
         mem.checkZ = bot.pmove.origin[2];
@@ -2828,6 +3081,11 @@ export class BotDirector {
         mem.wasNoAir = false;
         mem.nextStuckCheckMs = now + 350;
       }
+
+      // Exact real-shot counter via SimPlayer.shotSeq (powers 2-4 ball snap ropes & 2-3 ball suppression!)
+      const shotsFiredSinceLastTick =
+        bot.shotSeq >= mem.lastShotSeq ? bot.shotSeq - mem.lastShotSeq : 0;
+      mem.lastShotSeq = bot.shotSeq;
 
       // Trigger immediate CO2 search on transition into `noAir`!
       if (bot.noAir && !mem.wasNoAir) {
@@ -2907,8 +3165,14 @@ export class BotDirector {
 
       // Full scan every 4th tick (16Hz; 32Hz in 1v1/2v2 duel!)
       if (((tick + mem.stagger) & scanMask) === 0) {
+        const curTargetPriority =
+          target && mem.priorityThreatId === target.id
+            ? 0.38
+            : target?.carryingFlagId
+              ? 0.45
+              : 1.0;
         let bestEnemy: SimPlayer | null = target;
-        let bestScore = target ? mem.targetDistSq * (target.carryingFlagId ? 0.45 : 1.0) : maxAcquireDistSq;
+        let bestScore = target ? mem.targetDistSq * curTargetPriority : maxAcquireDistSq;
         let bestRawDistSq = target ? mem.targetDistSq : Infinity;
 
         for (let oi = 0; oi < players.length; oi++) {
@@ -2918,8 +3182,10 @@ export class BotDirector {
           const dy = other.pmove.origin[1] - by;
           const dz = other.pmove.origin[2] - bz;
           const dSq = dx * dx + dy * dy + dz * dz;
-          // Prioritize enemy flag carriers heavily!
-          const score = other.carryingFlagId ? dSq * 0.45 : dSq;
+          // Prioritize threats chasing our flag carrier (escort) & enemy flag carriers heavily!
+          const priorityMult =
+            mem.priorityThreatId === other.id ? 0.38 : other.carryingFlagId ? 0.45 : 1.0;
+          const score = dSq * priorityMult;
           if (score >= bestScore) continue;
           if (this.hasLineOfSight(SCRATCH_EYE_A, other, dSq, activeDoors)) {
             bestScore = score;
@@ -2950,7 +3216,34 @@ export class BotDirector {
         mem.lastSeenX = target.pmove.origin[0];
         mem.lastSeenY = target.pmove.origin[1];
         mem.lastSeenZ = target.pmove.origin[2] + (target.pmove.ducked ? 0 : 12);
+        mem.suppressBallsRemaining = 0;
+        mem.suppressUntilMs = 0;
+        mem.wasSuppressing = false;
+      } else if (mem.hadTargetLastTick) {
+        // Enemy just broke LOS behind a bunker! Arm CO2/ammo-gated 2-3 ball lane suppression burst.
+        const econ = evaluateSuppressionEconomy(bot, isInstagib);
+        if (econ.allowed) {
+          mem.suppressBallsRemaining = econ.burstBalls;
+          mem.suppressUntilMs = now + suppressWindowMs;
+          // Bias pre-fire slightly toward the bunker's lateral peek edge where the opponent will re-peek!
+          SCRATCH_P0[0] = mem.lastSeenX;
+          SCRATCH_P0[1] = mem.lastSeenY;
+          SCRATCH_P0[2] = mem.lastSeenZ;
+          const enemyNode = this.nav.nearestNode(SCRATCH_P0);
+          if (enemyNode >= 0 && this.nav.coverScore[enemyNode] >= 1) {
+            const pSign = (bot.slot & 1) === 0 ? 1 : -1;
+            mem.suppressAimOffsetX = this.nav.coverPeekX[enemyNode] * 26 * pSign;
+            mem.suppressAimOffsetY = this.nav.coverPeekY[enemyNode] * 26 * pSign;
+          } else {
+            mem.suppressAimOffsetX = 0;
+            mem.suppressAimOffsetY = 0;
+          }
+        } else {
+          mem.suppressBallsRemaining = 0;
+          mem.suppressUntilMs = 0;
+        }
       }
+      mem.hadTargetLastTick = target !== null;
 
       // -----------------------------------------------------------------------
       // 2. Objective selection & zero-GC binary-heap A* navigation
@@ -2985,20 +3278,23 @@ export class BotDirector {
           mem.pathIdx = 0;
           mem.nextRepathMs = now + 750;
         } else {
-          // Runners carrying flags, noAir CO2 sprints & 1v1 duelists take fastest route; else lane cohesion
-          const lanePref = bot.carryingFlagId || bot.noAir || isDuel ? 99 : mem.lane;
+          // Runners carrying flags, active escorts, noAir CO2 sprints & 1v1 duelists take fastest route; else lane cohesion
+          const activelyEscorting = mem.role === 'escort' && mem.escortCarrierId !== null;
+          const lanePref = bot.carryingFlagId || activelyEscorting || bot.noAir || isDuel ? 99 : mem.lane;
           mem.pathLen = this.nav.findPathInto(bot.pmove.origin, SCRATCH_P0, mem.pathIds, mem.pathFlags, lanePref);
           mem.pathIdx = 0;
-          // Stagger repath intervals so multiple bots never spike A* on the same tick
-          const baseRepath =
-            this.nav.nodes.length > 1000
+          // Stagger repath intervals so multiple bots never spike A* on the same tick (escorts track carrier tightly!)
+          const baseRepath = activelyEscorting
+            ? 440
+            : this.nav.nodes.length > 1000
               ? isDuel || isInstagib
                 ? 1450
                 : 1850
               : isDuel || isInstagib
                 ? 850
                 : 1100;
-          mem.nextRepathMs = now + baseRepath + ((bot.slot * 173 + tick * 7) % 600);
+          const jitterMod = activelyEscorting ? 160 : 600;
+          mem.nextRepathMs = now + baseRepath + ((bot.slot * 173 + tick * 7) % jitterMod);
         }
       }
 
@@ -3094,6 +3390,17 @@ export class BotDirector {
       }
       if (mem.detourActive && directGoalDist < 36) {
         mem.detourActive = false;
+        mem.nextRepathMs = 0;
+      }
+      // Once a bot reaches its opening rollout power marker or bunker (or rollout window ends),
+      // immediately transition into live flag/combat pathing with zero idle pause!
+      if (
+        mem.rolloutKind !== 'none' &&
+        ((mem.rolloutKind === 'power_marker' && directGoalDist < 60) ||
+          (mem.rolloutKind === 'bunker' && directGoalDist < 72 && now - mem.spawnTimeMs > 2200) ||
+          now - mem.spawnTimeMs >= OPENING_ROLLOUT_DURATION_MS)
+      ) {
+        mem.rolloutKind = 'none';
         mem.nextRepathMs = 0;
       }
 
@@ -3275,24 +3582,37 @@ export class BotDirector {
       mem.wasOnGround = bot.pmove.onGround;
 
       // -----------------------------------------------------------------------
-      // 4. Aiming, Ballistic Lead, Breakable Shattering & Smoke-Gated Pre-Fire
+      // 4. Aiming, Ballistic Lead, Breakable Shattering & CO2/Ammo-Gated Pre-Fire Suppression
       // -----------------------------------------------------------------------
       let desiredYaw = moveYaw;
       let desiredPitch = 0;
       let wantFire = false;
       let wantGrenade = false;
-      let suppressing = !target && !bot.noAir && !breakingDoorway && now - mem.lastSeenMs < suppressWindowMs;
-      if (suppressing) {
-        SCRATCH_EYE_B[0] = mem.lastSeenX;
-        SCRATCH_EYE_B[1] = mem.lastSeenY;
-        SCRATCH_EYE_B[2] = mem.lastSeenZ;
-        if (
-          this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) ||
-          this.isLineBlockedByDoor(SCRATCH_EYE_A, SCRATCH_EYE_B, activeDoors)
-        ) {
-          suppressing = false;
+      let suppressing = false;
+      if (!target && !breakingDoorway && mem.suppressBallsRemaining > 0 && now < mem.suppressUntilMs) {
+        if (shotsFiredSinceLastTick > 0) {
+          mem.suppressBallsRemaining = Math.max(0, mem.suppressBallsRemaining - shotsFiredSinceLastTick);
         }
+        const econNow = evaluateSuppressionEconomy(bot, isInstagib);
+        if (mem.suppressBallsRemaining > 0 && econNow.allowed) {
+          SCRATCH_EYE_B[0] = mem.lastSeenX + mem.suppressAimOffsetX;
+          SCRATCH_EYE_B[1] = mem.lastSeenY + mem.suppressAimOffsetY;
+          SCRATCH_EYE_B[2] = mem.lastSeenZ;
+          if (
+            !this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) &&
+            !this.isLineBlockedByDoor(SCRATCH_EYE_A, SCRATCH_EYE_B, activeDoors)
+          ) {
+            suppressing = true;
+          } else {
+            mem.suppressBallsRemaining = 0;
+          }
+        } else {
+          mem.suppressBallsRemaining = 0;
+        }
+      } else if (!target && now >= mem.suppressUntilMs) {
+        mem.suppressBallsRemaining = 0;
       }
+      mem.wasSuppressing = suppressing;
 
       if (target) {
         const ruleset = this.world.getRuleset();
@@ -3364,10 +3684,10 @@ export class BotDirector {
         desiredPitch = Math.max(-1.0, Math.min(1.0, Math.atan2(dz, horiz)));
         wantFire = true;
       } else if (suppressing) {
-        // Authentic DP2 lane-holding: rope paint across the bunker edge where enemy just ducked,
-        // and occasionally lob a bouncing paint grenade to flush them out of cover (never through smoke!)
-        const dx = mem.lastSeenX - bx;
-        const dy = mem.lastSeenY - by;
+        // Authentic DP2 lane-holding: 2–3 arcing balls across the bunker edge where enemy just ducked
+        // (strictly CO2/ammo-gated!), plus occasional bouncing grenade flush when safe!
+        const dx = mem.lastSeenX + mem.suppressAimOffsetX - bx;
+        const dy = mem.lastSeenY + mem.suppressAimOffsetY - by;
         const dz = mem.lastSeenZ - eyeZ;
         const dist = Math.hypot(dx, dy);
         if (dist > 60 && dist < 1450) {
@@ -3384,7 +3704,7 @@ export class BotDirector {
             ballGravity = ruleset.ballGravity * barrel.gravityMult;
           }
           const ft = Math.min(0.65, dist / Math.max(900, ballSpeed));
-          const sweep = Math.sin(now * 0.018 + bot.slot) * 0.045;
+          const sweep = Math.sin(now * 0.018 + bot.slot) * 0.038;
           desiredYaw = Math.atan2(dy, dx) + sweep;
           desiredPitch = Math.max(-1.0, Math.min(1.0, Math.atan2(dz + 0.5 * ballGravity * ft * ft, dist)));
           wantFire = true;
@@ -3436,10 +3756,10 @@ export class BotDirector {
       } else {
         wantFire = false;
       }
-      const fire = wantFire && mem.muzzleClear;
+      let fire = wantFire && mem.muzzleClear;
 
       // -----------------------------------------------------------------------
-      // 5. Movement: Bunker-Peeking, Strafe-Jumping, Crouch-Sliding & Pad/Plat Handling!
+      // 5. Movement: Bunker-Peeking Snap-Shooting, Opening Strafe-Jump Rollouts & Crouch-Sliding!
       // -----------------------------------------------------------------------
       const relAngle = moveYaw - lookYaw;
       let forward = Math.cos(relAngle);
@@ -3451,143 +3771,93 @@ export class BotDirector {
       const nearCover = nearNode >= 0 ? this.nav.coverScore[nearNode] : 0;
 
       if (target) {
-        // Mode-tuned bunker-peek jiggle rhythm when fighting near cover!
-        if (now >= mem.peekPhaseEndMs) {
-          mem.peekingOut = !mem.peekingOut;
-          const peekOutMs = isInstagib
-            ? 360 + (bot.slot % 3) * 60
-            : isElim
-              ? isClutch
-                ? 540 + (bot.slot % 3) * 90
-                : 480 + (bot.slot % 3) * 80
-              : isDuel
-                ? 600 + (bot.slot % 3) * 100
-                : 680 + (bot.slot % 3) * 140;
-          const peekTuckMs = isInstagib
-            ? 220 + (bot.slot % 2) * 80
-            : isElim
-              ? isClutch
-                ? 340 + (bot.slot % 2) * 100
-                : 420 + (bot.slot % 2) * 120
-              : isDuel
-                ? 240 + (bot.slot % 2) * 90
-                : 320 + (bot.slot % 2) * 120;
-          mem.peekPhaseEndMs = now + (mem.peekingOut ? peekOutMs : peekTuckMs);
+        mem.snapState.strafeSign = mem.strafeSign;
+        mem.snapState.slideUntilMs = mem.slideUntilMs;
+        mem.snapState.slideCooldownMs = mem.slideCooldownMs;
+
+        SCRATCH_SNAP_IN.now = now;
+        SCRATCH_SNAP_IN.tick = tick;
+        SCRATCH_SNAP_IN.slot = bot.slot;
+        SCRATCH_SNAP_IN.mode = mode;
+        SCRATCH_SNAP_IN.isClutch = isClutch;
+        SCRATCH_SNAP_IN.markerId = bot.marker;
+        SCRATCH_SNAP_IN.nearCover = nearCover;
+        SCRATCH_SNAP_IN.coverPeekX = nearNode >= 0 ? this.nav.coverPeekX[nearNode] : 0;
+        SCRATCH_SNAP_IN.coverPeekY = nearNode >= 0 ? this.nav.coverPeekY[nearNode] : 0;
+        SCRATCH_SNAP_IN.targetDistSq = mem.targetDistSq;
+        SCRATCH_SNAP_IN.lookYaw = lookYaw;
+        SCRATCH_SNAP_IN.baseForward = forward;
+        SCRATCH_SNAP_IN.baseRight = right;
+        SCRATCH_SNAP_IN.speed2d = speed2d;
+        SCRATCH_SNAP_IN.onGround = bot.pmove.onGround;
+        SCRATCH_SNAP_IN.carryingFlag = Boolean(bot.carryingFlagId);
+        SCRATCH_SNAP_IN.noAir = bot.noAir;
+        SCRATCH_SNAP_IN.muzzleClear = mem.muzzleClear;
+        SCRATCH_SNAP_IN.shotsFiredSinceLastTick = shotsFiredSinceLastTick;
+
+        updateBunkerPeekAndSnapInto(SCRATCH_SNAP_IN, mem.snapState, SCRATCH_SNAP_OUT);
+
+        forward = SCRATCH_SNAP_OUT.forward;
+        right = SCRATCH_SNAP_OUT.right;
+        wantCrouch = SCRATCH_SNAP_OUT.wantCrouch;
+        mem.strafeSign = mem.snapState.strafeSign;
+        if (!SCRATCH_SNAP_OUT.allowFire) {
+          fire = false;
         }
-
-        const bunkerPeekDistSq = isElim
-          ? 240 * 240
-          : isInstagib
-            ? 280 * 280
-            : isDuel
-              ? 440 * 440
-              : 340 * 340;
-
-        if (bot.carryingFlagId || bot.noAir) {
-          // Flag carrier or CO2-starved bot NEVER stops to duel: bunny-hop sprint straight to objective!
-          right = Math.max(-1, Math.min(1, right + mem.strafeSign * 0.25));
-          if (bot.pmove.onGround && !bot.pmove.jumpHeld && speed2d > 240 && distToWp > 90 && !pauseForDoor) {
-            wantJump = true;
-          }
-        } else if (nearCover >= 1 && mem.targetDistSq > bunkerPeekDistSq) {
-          // Tactical bunker peek: step laterally along bunker edge & tuck briefly between bursts
-          const peekDir = mem.peekingOut ? mem.strafeSign : -mem.strafeSign;
-          const px = this.nav.coverPeekX[nearNode] * peekDir;
-          const py = this.nav.coverPeekY[nearNode] * peekDir;
-          if (Math.abs(px) + Math.abs(py) > 0.1) {
-            const peekYaw = Math.atan2(py, px);
-            const pr = peekYaw - lookYaw;
-            forward = Math.cos(pr) * (isElim ? 0.45 : 0.55) + forward * (isElim ? 0.25 : 0.35);
-            right = -Math.sin(pr) * 0.85;
-          } else {
-            forward *= isElim ? 0.25 : 0.4;
-            right = peekDir * 0.9;
-          }
-          const tuckCrouchDistSq = isElim ? 380 * 380 : 580 * 580;
-          if (!mem.peekingOut && mem.targetDistSq > tuckCrouchDistSq) wantCrouch = true;
-        } else {
-          // Dynamic open-lane strafe duel (mode-tuned spacing & dodging!)
-          if (isDuel) {
-            right = Math.max(-1, Math.min(1, right * 0.2 + mem.strafeSign * 0.95));
-            if (mem.targetDistSq < 260 * 260) {
-              forward = -0.45;
-            } else if (mem.targetDistSq > 720 * 720) {
-              forward = Math.max(0.55, forward);
-            }
-          } else if (isInstagib) {
-            right = Math.max(-1, Math.min(1, right * 0.25 + mem.strafeSign * 0.92));
-            if (mem.targetDistSq < 240 * 240) {
-              forward = -0.4;
-            } else if (mem.targetDistSq > 850 * 850) {
-              forward = Math.max(0.55, forward);
-            }
-          } else if (isElim && !isClutch) {
-            right = Math.max(-1, Math.min(1, right * 0.3 + mem.strafeSign * 0.9));
-            if (mem.targetDistSq < 340 * 340) {
-              forward = -0.5;
-            } else if (mem.targetDistSq > 1100 * 1100) {
-              forward = Math.max(0.25, forward * 0.5);
-            } else {
-              forward *= 0.25;
-            }
-          } else {
-            right = Math.max(-1, Math.min(1, right * 0.35 + mem.strafeSign * 0.9));
-            if (mem.targetDistSq < 280 * 280) {
-              forward = -0.45;
-            } else if (mem.targetDistSq > 950 * 950) {
-              forward = Math.max(0.5, forward);
-            }
-          }
-          // Periodic crouch-dip at medium/long range tightens silhouette & dodges headshots
-          if (mem.targetDistSq > 420 * 420 && (tick + bot.slot * 17) % 110 < 24) {
-            wantCrouch = true;
-          }
+        if (SCRATCH_SNAP_OUT.triggerSlide) {
+          mem.slideUntilMs = mem.snapState.slideUntilMs;
+          mem.slideCooldownMs = mem.snapState.slideCooldownMs;
         }
-
-        // If barrel clipped bunker lip, aggressively step laterally out of cover!
-        if (wantFire && !mem.muzzleClear) {
-          right = mem.strafeSign;
-          wantCrouch = false;
+        if ((bot.carryingFlagId || bot.noAir) && bot.pmove.onGround && !bot.pmove.jumpHeld && speed2d > 240 && distToWp > 90 && !pauseForDoor) {
+          wantJump = true;
         }
       } else {
-        // Open-field sprint: DP2 jitmove strafe-jumping (only on straight segments so we don't bounce off gateposts!)
+        mem.snapState.phase = 'open';
+        // Opening Strafe-Jump Rollouts + Open-Field Q2/DP2 Bunny-Hopping!
         const distToGoal = Math.hypot(mem.goalX - bx, mem.goalY - by);
+        const isRollout =
+          !bot.carryingFlagId &&
+          !bot.noAir &&
+          now - mem.spawnTimeMs < OPENING_ROLLOUT_DURATION_MS &&
+          distToGoal > 120;
+        const maxTurnTol = isRollout ? 0.82 : 0.58;
         let straightAhead = true;
         if (mem.pathIdx + 1 < mem.pathLen) {
           const nextId = mem.pathIds[mem.pathIdx + 1];
           const segYaw = Math.atan2(this.nav.nodeY[nextId] - wpY, this.nav.nodeX[nextId] - wpX);
-          if (Math.abs(wrapAngleDelta(segYaw - moveYaw)) > 0.58) {
+          if (Math.abs(wrapAngleDelta(segYaw - moveYaw)) > maxTurnTol) {
             straightAhead = false;
           }
         }
         const onFlatOpenRun =
           straightAhead &&
           (distToWp > 32 || mem.pathIdx + 1 < mem.pathLen) &&
-          distToGoal > 140 &&
+          distToGoal > (isRollout ? 115 : 140) &&
           (wpFlags & (EDGE_CROUCH | EDGE_LADDER)) === 0 &&
           wpZ <= bz + 28;
 
         if (onFlatOpenRun && !isRidingPlat && !pauseForDoor && !breakingDoorway) {
-          const strafeCap = this.nav.cellSize >= 104 ? 450 : 405;
-          if (bot.pmove.onGround && !bot.pmove.jumpHeld && speed2d >= 265) {
-            // Take off once at sprint momentum (or chaining >300 u/s hops!)
-            wantJump = true;
-          } else if (!bot.pmove.onGround && speed2d >= 260 && speed2d < strafeCap) {
-            // Exact zero-drift Quake 2 optimal air-strafe under PM_Accelerate(1.0):
-            // Satisfies dot(vel, wish) <= 300 - 300/64, accelerating smoothly to 395-430 u/s
-            // while oscillating +/-0.07 rad right along moveYaw!
-            const velYaw = Math.atan2(bot.pmove.velocity[1], bot.pmove.velocity[0]);
-            const drift = wrapAngleDelta(velYaw - moveYaw);
-            if (Math.abs(drift) < 0.45) {
-              if (drift > 0.07) mem.airStrafeSign = -1;
-              else if (drift < -0.07) mem.airStrafeSign = 1;
-              const optAngle = Math.acos(Math.min(0.995, (300 - 300 / 64) / Math.max(300, speed2d)));
-              const wishAngle = velYaw + mem.airStrafeSign * optAngle;
-              const relWish = wishAngle - lookYaw;
-              forward = Math.cos(relWish);
-              right = -Math.sin(relWish);
-            }
-          }
+          const strafeCap = this.nav.cellSize >= 104 ? 450 : 415;
+          computeStrafeJumpRolloutInto(
+            bot.pmove.velocity[0],
+            bot.pmove.velocity[1],
+            speed2d,
+            bot.pmove.onGround,
+            bot.pmove.jumpHeld,
+            moveYaw,
+            lookYaw,
+            mem.airStrafeSign,
+            this.world.settings.physicsPreset,
+            isRollout,
+            strafeCap,
+            forward,
+            right,
+            SCRATCH_STRAFE_OUT,
+          );
+          forward = SCRATCH_STRAFE_OUT.forward;
+          right = SCRATCH_STRAFE_OUT.right;
+          wantJump = SCRATCH_STRAFE_OUT.wantJump;
+          mem.airStrafeSign = SCRATCH_STRAFE_OUT.nextAirStrafeSign;
         }
 
         // Sliding func_door pause: ease into the 56u proximity trigger when closed, pause smoothly while opening!
@@ -3605,19 +3875,19 @@ export class BotDirector {
           wantCrouch = false;
         }
 
-        // Crouch-slide into flag pickups or bunker corners at high speed!
+        // Crouch-slide cleanly into opening bunkers, power markers, or flag pickups at high speed!
         if (
           bot.pmove.onGround &&
           !isRidingPlat &&
           !pauseForDoor &&
           !breakingDoorway &&
-          speed2d > 260 &&
-          distToGoal < 165 &&
-          distToGoal > 45 &&
+          speed2d > (isRollout ? 235 : 260) &&
+          distToGoal < (isRollout ? 175 : 165) &&
+          distToGoal > 42 &&
           now >= mem.slideCooldownMs
         ) {
           mem.slideUntilMs = now + 380;
-          mem.slideCooldownMs = now + 2400;
+          mem.slideCooldownMs = now + 2200;
         }
       }
 

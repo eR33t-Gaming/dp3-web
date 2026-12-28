@@ -20,6 +20,7 @@ import {
   isGameMode,
   isSpectateMode,
   isTeamId,
+  normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
 import { ClientConnection, GameRoom, RoomManager } from './roomManager.js';
@@ -131,6 +132,58 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
     if (url.pathname === '/api/demos') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ demos: maps.listDemos(), pballMounted: Boolean(maps.pballDir) }));
+      return;
+    }
+
+    if (url.pathname === '/api/matches/recent') {
+      const rawLimit = url.searchParams.get('limit');
+      let parsedLimit: number | undefined;
+      if (rawLimit !== null && rawLimit.trim() !== '') {
+        const num = Number(rawLimit);
+        if (Number.isFinite(num)) {
+          parsedLimit = Math.max(1, Math.min(25, Math.floor(num)));
+        }
+      }
+      const matches = manager.listRecentMatches(parsedLimit);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          matches,
+          count: matches.length,
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/scrim/')) {
+      const rawSegment = url.pathname.slice('/api/scrim/'.length);
+      let decoded = rawSegment;
+      try {
+        decoded = decodeURIComponent(rawSegment);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid scrim slug' }));
+        return;
+      }
+      const slug = normalizeScrimSlug(decoded);
+      if (!slug) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid scrim slug' }));
+        return;
+      }
+      const room = manager.getScrimRoom(slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          exists: Boolean(room),
+          slug,
+          room: room ? room.getSummary() : null,
+        }),
+      );
       return;
     }
 
@@ -252,8 +305,14 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
       }, 1500);
     };
 
-    const sendWelcome = (room: GameRoom) => {
-      const summaries = manager.listSummaries();
+    const sendWelcome = (room: GameRoom, includeMeta = false) => {
+      const summaries = manager.listSummariesForRoom(room.id);
+      const scrim = room.world.scrim
+        ? {
+            ...room.world.scrim,
+            readyPlayerIds: [...room.world.scrim.readyPlayerIds],
+          }
+        : undefined;
       conn.send({
         type: 'welcome',
         playerId,
@@ -265,15 +324,46 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         settings: { ...room.world.settings },
         maps: maps.listCatalog(),
         rooms: summaries,
+        ...(scrim ? { scrim } : {}),
       });
       if (conn.binary) {
         conn.send(room.world.buildMetaMessage(summaries));
         const snap = room.world.buildSnapshot(summaries, []);
         conn.sendBinary?.(encodeBinarySnapshot(snap, room.world.playerIdToSlot, true));
       } else {
+        if (includeMeta || room.isScrim) {
+          conn.send(room.world.buildMetaMessage(summaries));
+        }
         const snap = room.world.buildSnapshot(summaries, []);
         conn.send({ type: 'snapshot', snapshot: snap });
       }
+    };
+
+    const broadcastMetaToOthers = (room: GameRoom) => {
+      if (room.clients.size <= 1) return;
+      const summaries = manager.listSummariesForRoom(room.id);
+      const metaMsg = room.world.buildMetaMessage(summaries);
+      const metaStr = JSON.stringify(metaMsg);
+      for (const other of room.clients.values()) {
+        if (other.id === playerId) continue;
+        if (other.sendRawJson) other.sendRawJson(metaStr);
+        else other.send(metaMsg);
+      }
+    };
+
+    const leaveCurrentRoom = () => {
+      if (!currentRoom) return;
+      const prevRoom = currentRoom;
+      currentRoom = null;
+      prevRoom.removeHuman(playerId);
+      if (prevRoom.isScrim) {
+        if (prevRoom.clients.size > 0) {
+          prevRoom.broadcastMeta(manager.listSummariesForRoom(prevRoom.id));
+        }
+      } else {
+        manager.ensureWarmOverflowRoom();
+      }
+      manager.bumpRoomsVersion();
     };
 
     ws.on('message', (raw, isBinary) => {
@@ -322,16 +412,88 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         return;
       }
 
+      if (msg.type === 'leave_room') {
+        clearPingTimers();
+        leaveCurrentRoom();
+        return;
+      }
+
+      if (msg.type === 'create_scrim') {
+        let validatedSlug: string | undefined;
+        if (msg.slug !== undefined) {
+          const normalized = normalizeScrimSlug(msg.slug);
+          if (!normalized) {
+            conn.send({
+              type: 'error',
+              message: 'Invalid scrim slug (use 2-32 lowercase letters, numbers, or hyphens).',
+            });
+            return;
+          }
+          validatedSlug = normalized;
+          const existing = manager.getScrimRoom(validatedSlug);
+          if (existing && existing !== currentRoom && existing.isFullForHumans) {
+            conn.send({ type: 'error', message: 'Scrim room is full.' });
+            return;
+          }
+        }
+        leaveCurrentRoom();
+        const requestedMode = isGameMode(msg.mode) ? msg.mode : undefined;
+        const { room } = manager.createOrJoinScrim(
+          validatedSlug,
+          msg.mapName,
+          requestedMode,
+          msg.botsEnabled,
+        );
+        currentRoom = room;
+        room.addHuman(conn, displayName);
+        sendWelcome(room, true);
+        broadcastMetaToOthers(room);
+        startServerPingLoop();
+        return;
+      }
+
       if (msg.type === 'join') {
-        if (currentRoom) currentRoom.removeHuman(playerId);
+        let scrimSlug: string | undefined;
+        if (msg.scrimSlug !== undefined) {
+          const normalized = normalizeScrimSlug(msg.scrimSlug);
+          if (!normalized) {
+            conn.send({
+              type: 'error',
+              message: 'Invalid scrim slug (use 2-32 lowercase letters, numbers, or hyphens).',
+            });
+            return;
+          }
+          scrimSlug = normalized;
+          const existing = manager.getScrimRoom(scrimSlug);
+          if (existing && existing !== currentRoom && existing.isFullForHumans) {
+            conn.send({ type: 'error', message: 'Scrim room is full.' });
+            return;
+          }
+        }
+        leaveCurrentRoom();
         displayName = (msg.name || displayName).trim().slice(0, 20) || 'Player';
         conn.binary = Boolean(msg.binary);
         const requestedMode = isGameMode(msg.mode) ? msg.mode : undefined;
-        const room = manager.assignRoomForJoin(msg.roomId, msg.mapName, requestedMode);
+        let room: GameRoom;
+        if (scrimSlug !== undefined) {
+          room = manager.createOrJoinScrim(scrimSlug, msg.mapName, requestedMode).room;
+        } else if (msg.createNew) {
+          room = manager.createRoom(
+            msg.mapName || maps.getDefaultMapName(),
+            requestedMode ?? 'ctf',
+          );
+        } else {
+          room = manager.assignRoomForJoin(msg.roomId, msg.mapName, requestedMode);
+        }
         currentRoom = room;
         room.addHuman(conn, displayName);
-        manager.ensureWarmOverflowRoom();
+        if (!room.isScrim) {
+          manager.ensureWarmOverflowRoom(room.id);
+        }
         sendWelcome(room);
+        if (room.isScrim) {
+          broadcastMetaToOthers(room);
+        }
         startServerPingLoop();
         return;
       }
@@ -347,7 +509,7 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
       } else if (msg.type === 'join_team') {
         if (msg.team === 0 || msg.team === 'auto' || isTeamId(msg.team)) {
           if (currentRoom.joinTeam(playerId, msg.team)) {
-            currentRoom.broadcastMeta(manager.listSummaries());
+            currentRoom.broadcastMeta(manager.listSummariesForRoom(currentRoom.id));
           }
         }
       } else if (msg.type === 'drop_item') {
@@ -367,14 +529,41 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         if (p) currentRoom.world.selectMarker(p, msg.marker);
       } else if (msg.type === 'switch_team') {
         currentRoom.switchTeam(playerId);
-        currentRoom.broadcastMeta(manager.listSummaries());
+        currentRoom.broadcastMeta(manager.listSummariesForRoom(currentRoom.id));
+      } else if (msg.type === 'scrim_ready') {
+        const res = currentRoom.setScrimReady(playerId, Boolean(msg.ready));
+        if (!res.ok) {
+          conn.send({ type: 'error', message: res.error ?? 'Unable to update scrim ready state.' });
+        } else {
+          manager.bumpRoomsVersion();
+          currentRoom.broadcastMeta(manager.listSummariesForRoom(currentRoom.id));
+        }
+      } else if (msg.type === 'scrim_config') {
+        const res = currentRoom.updateScrimConfig(playerId, {
+          botsEnabled: typeof msg.botsEnabled === 'boolean' ? msg.botsEnabled : undefined,
+          teamsLocked: typeof msg.teamsLocked === 'boolean' ? msg.teamsLocked : undefined,
+          readyRequired: typeof msg.readyRequired === 'boolean' ? msg.readyRequired : undefined,
+          halftimeAtScore: typeof msg.halftimeAtScore === 'number' ? msg.halftimeAtScore : undefined,
+          swapSides: typeof msg.swapSides === 'boolean' ? msg.swapSides : undefined,
+          startNow: typeof msg.startNow === 'boolean' ? msg.startNow : undefined,
+          resetWarmup: typeof msg.resetWarmup === 'boolean' ? msg.resetWarmup : undefined,
+        });
+        if (!res.ok) {
+          conn.send({
+            type: 'error',
+            message: res.error ?? 'Only the scrim host can change scrim settings.',
+          });
+        } else {
+          manager.bumpRoomsVersion();
+          currentRoom.broadcastMeta(manager.listSummariesForRoom(currentRoom.id));
+        }
       } else if (msg.type === 'spectate_cycle') {
         currentRoom.cycleSpectate(playerId, msg.dir === -1 ? -1 : 1);
       } else if (msg.type === 'spectate_mode') {
         currentRoom.setSpectateMode(playerId, isSpectateMode(msg.mode) ? msg.mode : undefined);
       } else if (msg.type === 'cast_vote') {
         if (currentRoom.castVote(playerId, msg)) {
-          const summaries = manager.listSummaries();
+          const summaries = manager.listSummariesForRoom(currentRoom.id);
           if (!currentRoom.flushPendingMapRotation(summaries)) {
             currentRoom.broadcastMeta(summaries);
           }
@@ -385,20 +574,20 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
           typeof msg.value === 'string' &&
           currentRoom.callVote(playerId, msg.kind, msg.value)
         ) {
-          const summaries = manager.listSummaries();
+          const summaries = manager.listSummariesForRoom(currentRoom.id);
           if (!currentRoom.flushPendingMapRotation(summaries)) {
             currentRoom.broadcastMeta(summaries);
           }
         }
       } else if (msg.type === 'update_settings') {
         currentRoom.updateSettings(msg.settings);
-        currentRoom.broadcastMeta(manager.listSummaries());
+        currentRoom.broadcastMeta(manager.listSummariesForRoom(currentRoom.id));
       } else if (msg.type === 'switch_map') {
         const nextMode = isGameMode(msg.mode) ? msg.mode : undefined;
         currentRoom.switchMap(msg.mapName, nextMode);
-        currentRoom.broadcastMapSwitch(manager.listSummaries());
+        currentRoom.broadcastMapSwitch(manager.listSummariesForRoom(currentRoom.id));
       } else if (msg.type === 'create_room') {
-        currentRoom.removeHuman(playerId);
+        leaveCurrentRoom();
         const createdMode = isGameMode(msg.mode) ? msg.mode : 'ctf';
         const created = manager.createRoom(msg.mapName, createdMode);
         currentRoom = created;
@@ -410,10 +599,7 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
 
     ws.on('close', () => {
       clearPingTimers();
-      if (currentRoom) {
-        currentRoom.removeHuman(playerId);
-        manager.ensureWarmOverflowRoom();
-      }
+      leaveCurrentRoom();
     });
   });
 
