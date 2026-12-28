@@ -1,0 +1,50 @@
+services:
+  dp3-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dp3-web:latest
+    container_name: dp3-web
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      # Loopback-only binding for host Apache 2.4 TLS/WSS reverse proxy (`play.er33t.com`)
+      - "127.0.0.1:${DP3_PORT:-27950}:27950"
+    environment:
+      NODE_ENV: production
+      DP3_HOST: 0.0.0.0
+      DP3_PORT: "27950"
+      DP3_PBALL_DIR: /data/pball
+    volumes:
+      # Read-only mount of retail Digital Paintball 2 / DP3-RTX `pball/` directory (never mutated)
+      - "${DP3_PBALL_DIR:?Set DP3_PBALL_DIR to your read-only pball directory}:/data/pball:ro"
+      # Optional read-only mounts of locally baked WebP/KTX2 character & world PBR caches
+      - "${DP3_CHAR_CACHE_DIR:-./apps/client/public/.cache}:/app/apps/client/dist/.cache:ro"
+      - "${DP3_PBR_CACHE_DIR:-./.cache/pbr}:/app/.cache/pbr:ro"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:27950/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1024M
+        reservations:
+          cpus: "0.5"
+          memory: 256M

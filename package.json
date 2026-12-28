@@ -1,0 +1,32 @@
+{
+  "name": "dp3-web",
+  "version": "0.1.0",
+  "description": "Clean-room WebGPU browser remake of Digital Paint: Paintball 2 with 64 Hz authoritative multiplayer, IBSP v38 parsing, and BSP acoustic audio.",
+  "license": "MIT",
+  "homepage": "https://play.er33t.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eR33t-Gaming/dp3-web.git"
+  },
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --workspace @dp3/server run dev",
+    "dev:client": "npm --workspace @dp3/client run dev",
+    "build": "npm run build --workspaces --if-present",
+    "test": "vitest run",
+    "typecheck": "tsc -b packages/bsp packages/sim packages/bots apps/server apps/client",
+    "soak": "npm --workspace @dp3/server run soak"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}

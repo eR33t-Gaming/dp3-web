@@ -1,0 +1,267 @@
+export type LagCompMode = 'off' | 'forward' | 'rewind';
+
+export type PhysicsPresetId = 'q2_plus_arena' | 'dp2_b48' | 'pure_q2';
+
+export type RulesetId = 'classic_dp2_golden' | 'q2_un_nerfed' | 'dp2_b48_museum';
+
+export const LAG_COMP_MODES: readonly LagCompMode[] = Object.freeze([
+  'off',
+  'forward',
+  'rewind',
+]);
+
+export const PHYSICS_PRESET_IDS: readonly PhysicsPresetId[] = Object.freeze([
+  'q2_plus_arena',
+  'dp2_b48',
+  'pure_q2',
+]);
+
+export const RULESET_IDS: readonly RulesetId[] = Object.freeze([
+  'classic_dp2_golden',
+  'q2_un_nerfed',
+  'dp2_b48_museum',
+]);
+
+export const MAX_LAG_COMP_MS = 80;
+
+export interface PmoveConfig {
+  /** 'q2' = authentic Q2/DP2 PM_Accelerate(airAccel); 'qw' = QuakeWorld airAccelerate(wishCap=30). */
+  airAccelMode: 'q2' | 'qw';
+  /** Air acceleration scalar (1.0 for Q2/DP2, 10.0 for QW). */
+  airAccel: number;
+  /** true = Q2/oldmovephysics 1 (free uphill vz>180 launch, zero ground gravity downhill slope-skip, no <150 clamp). */
+  oldSlopePhysics: boolean;
+  /** Cap on stacked jump vertical velocity (Infinity in Q2 / q2_plus_arena, 450 in DP2 b33-b48). */
+  maxJumpVelocity: number;
+  /** Crouch-slide friction (1.8 for DP2 speedball slide, 0 to disable crouch-sliding for pure Q2). */
+  crouchSlideFriction: number;
+  /** Maximum stair step height while crouch-sliding (5 in DP2, 18 in pure Q2). */
+  crouchSlideStepSize: number;
+  /** Max upward Z velocity preserved when hitting SURF_SKY while jump is held (0 = stock Q2, 200 = DP2 b48). */
+  skyglideMaxVel: number;
+  /** true = DP2 b47 r996 2-stage horizontal-deflect-then-down ledge double-jump probe. */
+  ledgeJumpProbe: boolean;
+  /** false = stock Q2 (preserves stair double-jumps); true = DP2 b33 start_o-1 anti-step-bounce cast. */
+  antiStepBounce: boolean;
+  /** true = Velocity Verlet half-gravity split for exact 45.55u jump apex at both 64Hz and 128Hz. */
+  halfGravityVerlet: boolean;
+  /** false = authentic Q2/DP2 ground-only ducking (with |vz|<=150 slope tolerance). */
+  allowAirDuck: boolean;
+  /** true = Q2/DP2 b15 water-ledge double-jump; false = DP2 b34 vz>=180 waterjump guard. */
+  waterUberDoubleJump: boolean;
+}
+
+export const PHYSICS_PRESETS: Readonly<Record<PhysicsPresetId, Readonly<PmoveConfig>>> = Object.freeze({
+  q2_plus_arena: Object.freeze({
+    airAccelMode: 'q2',
+    airAccel: 1.0,
+    oldSlopePhysics: true,
+    maxJumpVelocity: Infinity,
+    crouchSlideFriction: 1.8,
+    crouchSlideStepSize: 5,
+    skyglideMaxVel: 0,
+    ledgeJumpProbe: true,
+    antiStepBounce: false,
+    halfGravityVerlet: true,
+    allowAirDuck: false,
+    waterUberDoubleJump: true,
+  }),
+  dp2_b48: Object.freeze({
+    airAccelMode: 'q2',
+    airAccel: 1.0,
+    oldSlopePhysics: false,
+    maxJumpVelocity: 450,
+    crouchSlideFriction: 1.8,
+    crouchSlideStepSize: 5,
+    skyglideMaxVel: 200,
+    ledgeJumpProbe: true,
+    antiStepBounce: true,
+    halfGravityVerlet: true,
+    allowAirDuck: false,
+    waterUberDoubleJump: false,
+  }),
+  pure_q2: Object.freeze({
+    airAccelMode: 'q2',
+    airAccel: 1.0,
+    oldSlopePhysics: true,
+    maxJumpVelocity: Infinity,
+    crouchSlideFriction: 0,
+    crouchSlideStepSize: 18,
+    skyglideMaxVel: 0,
+    ledgeJumpProbe: true,
+    antiStepBounce: false,
+    halfGravityVerlet: true,
+    allowAirDuck: false,
+    waterUberDoubleJump: true,
+  }),
+});
+
+export interface RulesetConfig {
+  /** Multiplier on authentic 2250-2750 u/s marker projectile speeds. */
+  ballSpeedMult: number;
+  /** Base paintball gravity in u/s^2 (scaled by barrel gravityMult). */
+  ballGravity: number;
+  /** Fraction of shooter velocity inherited by launched paintballs (0.0 .. 1.0). */
+  ballAddPlayerSpeed: number;
+  /** Multiplier on orthogonal barrel curve (0.0 = laser, 0.25 = mild classic, 1.0 = full b48). */
+  barrelCurveMult: number;
+  /** Exponential paintball air drag per second (0 = none, 1.2 = b48 drag). */
+  ballDragPerSec: number;
+  /** Enable DP2 v1.80-b48 gun heat/freeze penalty. */
+  gunOverheat: boolean;
+  /** CO2 bottle swap delay in milliseconds. */
+  co2ChangeDelayMs: number;
+  /** Whether map weapon/barrel/CO2/hopper pickup progression is active. */
+  pickupProgression: boolean;
+  /** Enable cookable DP2 v1.73 directional surface-normal bank-shot paint grenades. */
+  cookableBankGrenades: boolean;
+  /** CTF respawn delay in milliseconds. */
+  ctfRespawnMs: number;
+  /** Elimination round intermission delay in milliseconds. */
+  elimIntermissionMs: number;
+}
+
+export const RULESET_PRESETS: Readonly<Record<RulesetId, Readonly<RulesetConfig>>> = Object.freeze({
+  classic_dp2_golden: Object.freeze({
+    ballSpeedMult: 1.0,
+    ballGravity: 540,
+    ballAddPlayerSpeed: 0.5,
+    barrelCurveMult: 0.25,
+    ballDragPerSec: 0,
+    gunOverheat: false,
+    co2ChangeDelayMs: 900,
+    pickupProgression: true,
+    cookableBankGrenades: true,
+    ctfRespawnMs: 2000,
+    elimIntermissionMs: 2200,
+  }),
+  q2_un_nerfed: Object.freeze({
+    ballSpeedMult: 1.0,
+    ballGravity: 540,
+    ballAddPlayerSpeed: 0.0,
+    barrelCurveMult: 0.0,
+    ballDragPerSec: 0,
+    gunOverheat: false,
+    co2ChangeDelayMs: 650,
+    pickupProgression: false,
+    cookableBankGrenades: true,
+    ctfRespawnMs: 1800,
+    elimIntermissionMs: 1800,
+  }),
+  dp2_b48_museum: Object.freeze({
+    ballSpeedMult: 0.95,
+    ballGravity: 560,
+    ballAddPlayerSpeed: 1.0,
+    barrelCurveMult: 1.0,
+    ballDragPerSec: 1.2,
+    gunOverheat: true,
+    co2ChangeDelayMs: 5000,
+    pickupProgression: true,
+    cookableBankGrenades: false,
+    ctfRespawnMs: 2800,
+    elimIntermissionMs: 3200,
+  }),
+});
+
+export interface RoomSettings {
+  lagCompMode: LagCompMode;
+  lagCompMaxMs: number;
+  physicsPreset: PhysicsPresetId;
+  ruleset: RulesetId;
+  /** Enable authentic DP2 smoke grenades (default true when omitted). */
+  smokeGrenadesEnabled?: boolean;
+  /** Match score limit (0 or omitted = auto per mode: CTF 5, Elim 5, Duel 5, Instagib 25). */
+  scoreLimit?: number;
+  /** Match time limit in seconds (omitted = 600s; 0 = unlimited). */
+  timeLimitSec?: number;
+}
+
+export const DEFAULT_SMOKE_GRENADES_ENABLED = true;
+export const DEFAULT_SCORE_LIMIT = 0;
+export const DEFAULT_TIME_LIMIT_SEC = 600;
+
+export const DEFAULT_ROOM_SETTINGS: Readonly<RoomSettings> = Object.freeze({
+  lagCompMode: 'off',
+  lagCompMaxMs: 40,
+  physicsPreset: 'q2_plus_arena',
+  ruleset: 'classic_dp2_golden',
+});
+
+export function getEffectiveSmokeGrenadesEnabled(settings?: Readonly<RoomSettings> | null): boolean {
+  return settings?.smokeGrenadesEnabled !== false;
+}
+
+export function getEffectiveScoreLimit(
+  mode: 'ctf' | 'elim' | 'duel' | 'instagib',
+  settings?: Readonly<RoomSettings> | null,
+): number {
+  if (settings && typeof settings.scoreLimit === 'number' && Number.isFinite(settings.scoreLimit) && settings.scoreLimit > 0) {
+    return Math.round(settings.scoreLimit);
+  }
+  return mode === 'instagib' ? 25 : 5;
+}
+
+export function getEffectiveTimeLimitSec(settings?: Readonly<RoomSettings> | null): number {
+  if (settings && typeof settings.timeLimitSec === 'number' && Number.isFinite(settings.timeLimitSec)) {
+    return Math.max(0, Math.round(settings.timeLimitSec));
+  }
+  return DEFAULT_TIME_LIMIT_SEC;
+}
+
+export function isLagCompMode(value: unknown): value is LagCompMode {
+  return value === 'off' || value === 'forward' || value === 'rewind';
+}
+
+export function isPhysicsPresetId(value: unknown): value is PhysicsPresetId {
+  return value === 'q2_plus_arena' || value === 'dp2_b48' || value === 'pure_q2';
+}
+
+export function isRulesetId(value: unknown): value is RulesetId {
+  return value === 'classic_dp2_golden' || value === 'q2_un_nerfed' || value === 'dp2_b48_museum';
+}
+
+export function normalizeRoomSettings(
+  partial?: Partial<RoomSettings> | null,
+  base: Readonly<RoomSettings> = DEFAULT_ROOM_SETTINGS,
+): RoomSettings {
+  const lagCompMode: LagCompMode =
+    partial && isLagCompMode(partial.lagCompMode) ? partial.lagCompMode : base.lagCompMode;
+  const rawMax =
+    partial && typeof partial.lagCompMaxMs === 'number' && Number.isFinite(partial.lagCompMaxMs)
+      ? partial.lagCompMaxMs
+      : base.lagCompMaxMs;
+  const lagCompMaxMs = Math.round(Math.max(0, Math.min(MAX_LAG_COMP_MS, rawMax)));
+  const physicsPreset: PhysicsPresetId =
+    partial && isPhysicsPresetId(partial.physicsPreset)
+      ? partial.physicsPreset
+      : base.physicsPreset;
+  const ruleset: RulesetId =
+    partial && isRulesetId(partial.ruleset) ? partial.ruleset : base.ruleset;
+
+  const out: RoomSettings = {
+    lagCompMode,
+    lagCompMaxMs,
+    physicsPreset,
+    ruleset,
+  };
+
+  if (partial && typeof partial.smokeGrenadesEnabled === 'boolean') {
+    out.smokeGrenadesEnabled = partial.smokeGrenadesEnabled;
+  } else if (typeof base.smokeGrenadesEnabled === 'boolean') {
+    out.smokeGrenadesEnabled = base.smokeGrenadesEnabled;
+  }
+
+  if (partial && typeof partial.scoreLimit === 'number' && Number.isFinite(partial.scoreLimit)) {
+    out.scoreLimit = Math.round(Math.max(0, Math.min(200, partial.scoreLimit)));
+  } else if (typeof base.scoreLimit === 'number' && Number.isFinite(base.scoreLimit)) {
+    out.scoreLimit = Math.round(Math.max(0, Math.min(200, base.scoreLimit)));
+  }
+
+  if (partial && typeof partial.timeLimitSec === 'number' && Number.isFinite(partial.timeLimitSec)) {
+    out.timeLimitSec = Math.round(Math.max(0, Math.min(3600, partial.timeLimitSec)));
+  } else if (typeof base.timeLimitSec === 'number' && Number.isFinite(base.timeLimitSec)) {
+    out.timeLimitSec = Math.round(Math.max(0, Math.min(3600, base.timeLimitSec)));
+  }
+
+  return out;
+}

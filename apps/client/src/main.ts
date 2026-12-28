@@ -1,0 +1,4443 @@
+import * as THREE from 'three/webgpu';
+import {
+  BspCollider,
+  BspMapData,
+  BspMaterialDef,
+  CONTENTS_WATER,
+  MASK_SHOT,
+  TeamColor,
+  Vec3,
+  buildBuiltinSpeedballMap,
+  createTraceResult,
+  parseBsp,
+  parseMatFile,
+} from '@dp3/bsp';
+import {
+  BARREL_PROFILES,
+  BarrelId,
+  DEFAULT_ROOM_SETTINGS,
+  DUCK_EYE_Z,
+  GameMode,
+  INSTAGIB_GRAVITY,
+  INSTAGIB_SPEED,
+  LagCompMode,
+  MARKER_PROFILES,
+  MapCatalogEntry,
+  MapVoteState,
+  MarkerId,
+  PHYSICS_PRESETS,
+  PhysicsPresetId,
+  PlatSnapshot,
+  PlayerInputPacket,
+  PlayerSnapshot,
+  PmoveState,
+  ProjectileSnapshot,
+  QUICK_SLOTS,
+  RULESET_PRESETS,
+  RoomSettings,
+  RoomSummary,
+  RulesetId,
+  SIM_DT,
+  STAND_EYE_Z,
+  WorldSnapshot,
+  isGameMode,
+  normalizeRoomSettings,
+  stepPmove,
+} from '@dp3/sim';
+import { FootstepSurface, SoundEngine } from './audio/soundEngine.js';
+import { Dp3NetClient } from './net/clientNet.js';
+import { BuiltBspScene, buildBspSceneInstant, Q2_TO_M, q2ToThreeInto } from './render/bspMesh.js';
+import { Dp3WebGpuEngine, type FlagBaseState, QualityPreset } from './render/engine.js';
+import {
+  FirstPersonMarkerRig,
+  ReactiveFlagMaterialHandle,
+  ThirdPersonPlayerRig,
+  ThirdPersonPoseExtra,
+  createFirstPersonMarkerRig,
+  createThirdPersonPlayerRig,
+  createWorldFlagMesh,
+} from './render/models.js';
+import { PaintVfxSystem, TEAM_CSS, TEAM_HEX } from './render/paintVfx.js';
+import { PballAssetLoader } from './render/textures.js';
+import {
+  attachDp2Console,
+  type Dp2ConsoleBridge,
+  type Dp2ConsoleHandle,
+} from './console/index.js';
+import {
+  createDemoStudio,
+  type DemoStudioHandle,
+  type ReplayPovMode,
+} from './replay/index.js';
+import type { LightmapAtlasLookup } from './visuals/bspDecalClipper.js';
+import {
+  CameraFeelMode,
+  CameraJuiceController,
+  CameraJuiceInput,
+  CombatFeedbackController,
+  applyCameraJuiceToCamera,
+  applyViewmodelJuice,
+} from './visuals/cameraJuice.js';
+import { CaptureStudio } from './visuals/captureStudio.js';
+import { LobbyDirector } from './visuals/lobbyDirector.js';
+import { ObjectiveHud } from './visuals/objectiveHud.js';
+import { VisorOpticsOverlay } from './visuals/visorOptics.js';
+import { WorldPickupsSystem } from './visuals/worldPickups.js';
+import './style.css';
+
+interface ReactiveFlagUserData {
+  flagMaterial?: ReactiveFlagMaterialHandle;
+}
+
+type Round7ConsoleBridge = Dp2ConsoleBridge & {
+  startDemoRecord?: (name?: string) => string | void;
+  stopDemoRecord?: () => string | void;
+  playDemo?: (name?: string) => string | void;
+  captureHighlight?: (seconds?: number) => string | void;
+  stopDemoPlayback?: () => string | void;
+};
+
+interface InterpSample {
+  timeMs: number;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+}
+
+interface RemotePoseScratch {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+}
+
+interface PlatInterpTrack {
+  prevZ: number;
+  nextZ: number;
+  snap: PlatSnapshot;
+}
+
+const REMOTE_RING_CAP = 10;
+const LOCAL_PRED_CAP = 24;
+const RENDER_BALLS_CAP = 256;
+const GRENADE_GRAVITY_Q2 = 800;
+const GRENADE_MAX_COOK_MS = 1450;
+const GRENADE_FUSE_TOTAL_MS = 1500;
+
+interface LocalPredictedBall {
+  active: boolean;
+  spawnPerfMs: number;
+  ox: number;
+  oy: number;
+  oz: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+  gravity: number;
+  color: TeamColor;
+  maxAgeSec: number;
+}
+
+function inferSurfaceForMap(mapName: string): FootstepSurface {
+  const k = mapName.toLowerCase();
+  if (k.includes('pbcup') || k.includes('snow') || k.includes('arctic') || k.includes('ice')) return 'snow';
+  if (k.includes('castle') || k.includes('propaint') || k.includes('wood') || k.includes('fort') || k.includes('shazam')) {
+    return 'wood';
+  }
+  if (k.includes('blitz') || k.includes('midnight') || k.includes('grass') || k.includes('airtime') || k.includes('field')) {
+    return 'grass';
+  }
+  if (k.includes('sand') || k.includes('desert') || k.includes('egypt')) return 'sand';
+  if (k.includes('metal') || k.includes('ware') || k.includes('factory')) return 'metal';
+  if (k.includes('urban') || k.includes('street') || k.includes('asphalt')) return 'asphalt';
+  return 'default';
+}
+
+interface RemoteInterp {
+  rig: ThirdPersonPlayerRig;
+  samples: InterpSample[];
+  sampleHead: number;
+  sampleCount: number;
+  ducked: boolean;
+  onGround: boolean;
+  crouchSliding: boolean;
+  alive: boolean;
+  stride: number;
+  stepAccum: number;
+  team: 1 | 2;
+  marker: MarkerId;
+  carryingFlagColor: TeamColor | null;
+  lastX: number;
+  lastY: number;
+  velX: number;
+  velY: number;
+  velZ: number;
+  poseVel: [number, number, number];
+  poseExtra: ThirdPersonPoseExtra;
+}
+
+interface UserSettings {
+  callsign: string;
+  sensitivity: number;
+  fov: number;
+  volume: number;
+  preset: QualityPreset;
+  showGraph: boolean;
+  dynamicCrosshair: boolean;
+  cameraFeel: CameraFeelMode;
+  speedFov: boolean;
+}
+
+const SETTINGS_KEY = 'dp3_web_settings_v1';
+const BASE_MOUSE_SENS = 0.0021;
+const INPUT_POOL_CAP = 128;
+
+function clampNum(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function loadSettings(): UserSettings {
+  const defaults: UserSettings = {
+    callsign: 'Blitz',
+    sensitivity: 1.0,
+    fov: 98,
+    volume: 0.85,
+    preset: 'esports',
+    showGraph: true,
+    dynamicCrosshair: false,
+    cameraFeel: 'esports_full',
+    speedFov: true,
+  };
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<UserSettings>;
+    const preset: QualityPreset =
+      parsed.preset === 'ultra' || parsed.preset === 'raw' || parsed.preset === 'esports'
+        ? parsed.preset
+        : 'esports';
+    const cameraFeel: CameraFeelMode =
+      parsed.cameraFeel === 'pure_q2' || parsed.cameraFeel === 'subtle' || parsed.cameraFeel === 'esports_full'
+        ? parsed.cameraFeel
+        : 'esports_full';
+    return {
+      callsign: typeof parsed.callsign === 'string' && parsed.callsign.trim() ? parsed.callsign.trim().slice(0, 18) : defaults.callsign,
+      sensitivity: typeof parsed.sensitivity === 'number' && Number.isFinite(parsed.sensitivity) ? clampNum(parsed.sensitivity, 0.25, 3.0) : defaults.sensitivity,
+      fov: typeof parsed.fov === 'number' && Number.isFinite(parsed.fov) ? clampNum(Math.round(parsed.fov), 80, 115) : defaults.fov,
+      volume: typeof parsed.volume === 'number' && Number.isFinite(parsed.volume) ? clampNum(parsed.volume, 0, 1) : defaults.volume,
+      preset,
+      showGraph: typeof parsed.showGraph === 'boolean' ? parsed.showGraph : defaults.showGraph,
+      dynamicCrosshair: typeof parsed.dynamicCrosshair === 'boolean' ? parsed.dynamicCrosshair : defaults.dynamicCrosshair,
+      cameraFeel,
+      speedFov: typeof parsed.speedFov === 'boolean' ? parsed.speedFov : defaults.speedFov,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveSettings(settings: UserSettings): void {
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore restricted/private storage
+  }
+}
+
+/**
+ * Zero-allocation 180Hz-360Hz frame-time sparkline renderer.
+ * Static gridlines & axis labels are baked ONCE onto an offscreen canvas so live updates
+ * do a single drawImage blit + 1 polyline stroke with ZERO text rasterization or heap churn.
+ */
+class FrameTimeSparkline {
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly bgCanvas: HTMLCanvasElement;
+  private readonly fillGrad: CanvasGradient;
+  private readonly w = 248;
+  private readonly h = 56;
+  private readonly topPad = 10;
+  private readonly botPad = 3;
+  private readonly plotH = 43; // h - topPad - botPad
+  private readonly maxMs = 18;
+  private readonly invMaxMs = 1 / 18;
+  private readonly plotSamples = 160;
+
+  constructor(private readonly canvas: HTMLCanvasElement) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(this.w * dpr);
+    canvas.height = Math.round(this.h * dpr);
+    this.ctx = canvas.getContext('2d')!;
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Pre-bake static dark grid + non-linear sqrt-scaled 360Hz / 180Hz / 60Hz guide lines once!
+    this.bgCanvas = document.createElement('canvas');
+    this.bgCanvas.width = canvas.width;
+    this.bgCanvas.height = canvas.height;
+    const bctx = this.bgCanvas.getContext('2d')!;
+    bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const bgGrad = bctx.createLinearGradient(0, 0, 0, this.h);
+    bgGrad.addColorStop(0, 'rgba(13, 19, 28, 0.96)');
+    bgGrad.addColorStop(1, 'rgba(7, 11, 16, 0.96)');
+    bctx.fillStyle = bgGrad;
+    bctx.fillRect(0, 0, this.w, this.h);
+
+    const drawGuide = (
+      ms: number,
+      stroke: string,
+      label: string,
+      labelColor: string,
+      place: 'above' | 'below',
+    ) => {
+      const y = Math.round(this.msToY(ms)) + 0.5;
+      bctx.strokeStyle = stroke;
+      bctx.lineWidth = 1;
+      bctx.beginPath();
+      bctx.moveTo(0, y);
+      bctx.lineTo(this.w, y);
+      bctx.stroke();
+
+      bctx.fillStyle = labelColor;
+      bctx.font = '700 8px "JetBrains Mono", ui-monospace, monospace';
+      bctx.textAlign = 'right';
+      if (place === 'above') {
+        bctx.textBaseline = 'bottom';
+        bctx.fillText(label, this.w - 3, y - 1.5);
+      } else {
+        bctx.textBaseline = 'top';
+        bctx.fillText(label, this.w - 3, y + 2);
+      }
+    };
+
+    drawGuide(16.67, 'rgba(255, 79, 94, 0.30)', '60Hz', 'rgba(255, 130, 140, 0.78)', 'above');
+    drawGuide(5.56, 'rgba(57, 211, 83, 0.44)', '180Hz', 'rgba(110, 240, 134, 0.90)', 'above');
+    drawGuide(2.78, 'rgba(56, 189, 248, 0.34)', '360Hz', 'rgba(125, 211, 252, 0.85)', 'below');
+
+    this.fillGrad = this.ctx.createLinearGradient(0, this.topPad, 0, this.h);
+    this.fillGrad.addColorStop(0, 'rgba(57, 211, 83, 0.34)');
+    this.fillGrad.addColorStop(1, 'rgba(57, 211, 83, 0.03)');
+  }
+
+  private msToY(ms: number): number {
+    const clamped = ms > this.maxMs ? this.maxMs : ms < 0 ? 0 : ms;
+    return this.h - this.botPad - Math.sqrt(clamped * this.invMaxMs) * this.plotH;
+  }
+
+  draw(ring: Float32Array, ringIdx: number, filled: number, p99Ms: number): void {
+    const ctx = this.ctx;
+    ctx.drawImage(this.bgCanvas, 0, 0, this.w, this.h);
+    if (filled < 2) return;
+
+    const count = filled < this.plotSamples ? filled : this.plotSamples;
+    const startOffset = (ringIdx - count + 256) & 255;
+    const xStep = this.w / (this.plotSamples - 1);
+    const xOrigin = this.w - (count - 1) * xStep;
+
+    // Area fill under frame-time curve
+    ctx.beginPath();
+    ctx.moveTo(xOrigin, this.h - this.botPad);
+    for (let i = 0; i < count; i++) {
+      const ms = ring[(startOffset + i) & 255];
+      const x = xOrigin + i * xStep;
+      const y = this.msToY(ms);
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(this.w, this.h - this.botPad);
+    ctx.closePath();
+    ctx.fillStyle = this.fillGrad;
+    ctx.fill();
+
+    // Main razor-sharp signal stroke
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const ms = ring[(startOffset + i) & 255];
+      const x = xOrigin + i * xStep;
+      const y = this.msToY(ms);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = '#39d353';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // Highlight any frame-time spikes > 8.33ms (<120Hz) so pacing stutters stand out instantly
+    for (let i = 0; i < count; i++) {
+      const ms = ring[(startOffset + i) & 255];
+      if (ms <= 8.33) continue;
+      const x = xOrigin + i * xStep;
+      const y = this.msToY(ms);
+      ctx.fillStyle = ms > 14 ? 'rgba(255, 79, 94, 0.9)' : 'rgba(251, 191, 36, 0.85)';
+      ctx.fillRect(x - 0.75, y, 1.5, this.h - this.botPad - y);
+    }
+
+    // Translucent p99 ceiling hairline (stops clear of right-hand Hz labels)
+    if (p99Ms > 0.2) {
+      const p99Y = Math.round(this.msToY(p99Ms)) + 0.5;
+      ctx.strokeStyle = p99Ms <= 6.2 ? 'rgba(57, 211, 83, 0.52)' : p99Ms <= 12 ? 'rgba(251, 191, 36, 0.65)' : 'rgba(255, 79, 94, 0.75)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, p99Y);
+      ctx.lineTo(this.w - 34, p99Y);
+      ctx.stroke();
+    }
+  }
+}
+
+// Preallocated hot-loop scratch objects (ZERO per-frame heap allocations at 180-360Hz!)
+const TMP_EYE = new THREE.Vector3();
+const TMP_LOOK = new THREE.Vector3();
+const TMP_FWD = new THREE.Vector3(0, 0, -1);
+const TMP_UP = new THREE.Vector3(0, 1, 0);
+const TMP_CAM = new THREE.Vector3();
+const TMP_POS = new THREE.Vector3();
+const TMP_SPLAT_POS = new THREE.Vector3();
+const TMP_Q2: Vec3 = [0, 0, 0];
+const TMP_EYE_Q2: Vec3 = [0, 0, 0];
+const TMP_AIM_END_Q2: Vec3 = [0, 0, 0];
+const TMP_PRED_END_Q2: Vec3 = [0, 0, 0];
+const TMP_MUZZLE_Q2: Vec3 = [0, 0, 0];
+const TMP_MUZZLE_DIR_Q2: Vec3 = [1, 0, 0];
+const TMP_REMOTE_DIR_Q2: Vec3 = [1, 0, 0];
+const TMP_SPEC_TARGET_Q2: Vec3 = [0, 0, 0];
+const TMP_SPEC_DESIRED_Q2: Vec3 = [0, 0, 0];
+const TMP_SPEC_CAM_Q2: Vec3 = [0, 0, 0];
+const TMP_SPEC_LOOK_Q2: Vec3 = [0, 0, 0];
+const TMP_REMOTE_POSE: RemotePoseScratch = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+const TMP_TRACE = createTraceResult();
+const SHADOW_POS_BUF = new Float32Array(24 * 3);
+
+class Dp3WebApp {
+  private readonly canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
+  private readonly visor = new VisorOpticsOverlay(document.getElementById('visor-canvas') as HTMLCanvasElement);
+  private readonly sparkline = new FrameTimeSparkline(document.getElementById('frametime-graph') as HTMLCanvasElement);
+  private readonly engine = new Dp3WebGpuEngine(this.canvas);
+  private readonly assetLoader = new PballAssetLoader();
+  private readonly vfx = new PaintVfxSystem();
+  private readonly pickups = new WorldPickupsSystem();
+  private readonly sound = new SoundEngine();
+  private readonly fpRig: FirstPersonMarkerRig;
+  private readonly net: Dp3NetClient;
+
+  // Settings & URL Invite state
+  private settings: UserSettings = loadSettings();
+  private readonly cameraJuice = new CameraJuiceController({
+    feelMode: this.settings.cameraFeel,
+    speedFovEnabled: this.settings.speedFov,
+    baseFovDeg: this.settings.fov,
+  });
+  private readonly combatFeedback = new CombatFeedbackController();
+  private readonly lobbyDirector = new LobbyDirector();
+  private readonly objectiveHud = new ObjectiveHud();
+  private readonly captureStudio = new CaptureStudio();
+  private readonly dp2Console: Dp2ConsoleHandle;
+  private readonly demoStudio: DemoStudioHandle;
+  private lastDemoBytes: Uint8Array | null = null;
+  private studioToastEl: HTMLElement | null = null;
+  private studioToastTimer: number | null = null;
+  private localRapidHeat = 0;
+  private lastMeasuredFps = 0;
+  private readonly flagBaseStatesPool: FlagBaseState[] = Array.from({ length: 8 }, () => ({}));
+  private readonly flagBaseStatesOut: FlagBaseState[] = [];
+  private mouseSensRad = BASE_MOUSE_SENS * this.settings.sensitivity;
+  private inviteRoomId: string | null = null;
+  private inviteMapName: string | null = null;
+  private inviteMode: GameMode | null = null;
+
+  // DOM refs
+  private readonly lobbyEl = document.getElementById('lobby-overlay')!;
+  private readonly hudEl = document.getElementById('hud')!;
+  private readonly scoreboardEl = document.getElementById('scoreboard')!;
+  private readonly playBtn = document.getElementById('play-btn') as HTMLButtonElement;
+  private readonly switchMapBtn = document.getElementById('switch-map-btn') as HTMLButtonElement;
+  private readonly spectateBtn = document.getElementById('spectate-btn') as HTMLButtonElement | null;
+  private readonly newRoomBtn = document.getElementById('new-room-btn') as HTMLButtonElement;
+  private readonly copyLinkBtn = document.getElementById('copy-link-btn') as HTMLButtonElement;
+  private readonly inviteBanner = document.getElementById('invite-banner')!;
+  private readonly inviteText = document.getElementById('invite-text')!;
+  private readonly clearInviteBtn = document.getElementById('clear-invite-btn') as HTMLButtonElement;
+  private readonly nameInput = document.getElementById('player-name') as HTMLInputElement;
+  private readonly mapSelect = document.getElementById('map-select') as HTMLSelectElement;
+  private readonly modeSelect = document.getElementById('mode-select') as HTMLSelectElement;
+  private readonly modeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('#mode-group .mode-btn'));
+  private readonly lagCompSelect = document.getElementById('lagcomp-select') as HTMLSelectElement;
+  private readonly physicsSelect = document.getElementById('physics-select') as HTMLSelectElement;
+  private readonly rulesetSelect = document.getElementById('ruleset-select') as HTMLSelectElement;
+  private readonly cameraFeelSelect = document.getElementById('camera-feel-select') as HTMLSelectElement | null;
+  private readonly speedFovToggle = document.getElementById('speed-fov-toggle') as HTMLInputElement | null;
+  private readonly dynamicChToggle = document.getElementById('dynamic-ch-toggle') as HTMLInputElement;
+  private readonly lobbyCamLabelEl = document.getElementById('lobby-cam-label');
+  private readonly roomsList = document.getElementById('rooms-list')!;
+  private readonly statusLine = document.getElementById('status-line')!;
+  private readonly gpuPill = document.getElementById('gpu-pill')!;
+
+  private readonly presetBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('#preset-group .preset-btn'));
+  private readonly sensSlider = document.getElementById('sens-slider') as HTMLInputElement;
+  private readonly sensValEl = document.getElementById('sens-val')!;
+  private readonly fovSlider = document.getElementById('fov-slider') as HTMLInputElement;
+  private readonly fovValEl = document.getElementById('fov-val')!;
+  private readonly volSlider = document.getElementById('vol-slider') as HTMLInputElement;
+  private readonly volValEl = document.getElementById('vol-val')!;
+
+  private readonly perfChip = document.getElementById('perf-chip')!;
+  private readonly frametimeWrap = document.getElementById('frametime-wrap')!;
+  private readonly frametimeModeEl = document.getElementById('frametime-mode')!;
+  private readonly mapChip = document.getElementById('map-chip')!;
+  private readonly speedChip = document.getElementById('speed-chip')!;
+  private readonly speedValEl = document.getElementById('speed-val')!;
+  private readonly speedTagEl = document.getElementById('speed-tag')!;
+  private readonly roomChip = document.getElementById('room-chip')!;
+  private readonly t1Label = document.getElementById('t1-label')!;
+  private readonly t2Label = document.getElementById('t2-label')!;
+  private readonly t1Score = document.getElementById('t1-score')!;
+  private readonly t2Score = document.getElementById('t2-score')!;
+  private readonly modeBadge = document.getElementById('mode-badge')!;
+  private readonly flagBanner = document.getElementById('flag-banner')!;
+  private readonly announceBanner = document.getElementById('announce-banner')!;
+  private readonly callvoteBannerEl = document.getElementById('callvote-banner')!;
+  private readonly callvoteTextEl = document.getElementById('callvote-text')!;
+  private readonly callvoteYesBtn = document.getElementById('callvote-yes-btn') as HTMLButtonElement;
+  private readonly callvoteNoBtn = document.getElementById('callvote-no-btn') as HTMLButtonElement;
+  private readonly killfeedEl = document.getElementById('killfeed')!;
+  private readonly elimOverlay = document.getElementById('elim-overlay')!;
+  private readonly elimTimer = document.getElementById('elim-timer')!;
+  private readonly spectateBannerEl = document.getElementById('spectate-banner')!;
+  private readonly spectateModePillEl = document.getElementById('spectate-mode-pill')!;
+  private readonly spectateTextEl = document.getElementById('spectate-text')!;
+  private readonly markerNameEl = document.getElementById('marker-name')!;
+  private readonly barrelNameEl = document.getElementById('barrel-name')!;
+  private readonly ammoValEl = document.getElementById('ammo-val')!;
+  private readonly co2ValEl = document.getElementById('co2-val')!;
+  private readonly grenadeValEl = document.getElementById('grenade-val')!;
+  private readonly smokeStatEl = document.getElementById('smoke-stat');
+  private readonly smokeValEl = document.getElementById('smoke-val')!;
+  private readonly slotButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#slot-bar .slot'));
+
+  private readonly intermissionVoteOverlayEl = document.getElementById('intermission-vote-overlay')!;
+  private readonly voteWinnerTitleEl = document.getElementById('vote-winner-title')!;
+  private readonly voteFinalScoreEl = document.getElementById('vote-final-score')!;
+  private readonly voteCountdownEl = document.getElementById('vote-countdown')!;
+  private readonly voteCandidatesEl = document.getElementById('vote-candidates')!;
+  private readonly voteTallyMetaEl = document.getElementById('vote-tally-meta')!;
+
+  private readonly chTopEl = document.getElementById('ch-top')!;
+  private readonly chBottomEl = document.getElementById('ch-bottom')!;
+  private readonly chLeftEl = document.getElementById('ch-left')!;
+  private readonly chRightEl = document.getElementById('ch-right')!;
+  private readonly hitmarkerEl = document.getElementById('hitmarker')!;
+  private readonly grenadeCookHud = document.getElementById('grenade-cook-hud')!;
+  private readonly grenadeCookTimeEl = document.getElementById('grenade-cook-time')!;
+  private readonly grenadeCookBarEl = document.getElementById('grenade-cook-bar')!;
+
+  private readonly sbTitleEl = document.getElementById('sb-title')!;
+  private readonly sbMetaEl = document.getElementById('sb-meta')!;
+  private readonly sbTeamHeadEls: Record<1 | 2, HTMLElement> = {
+    1: document.getElementById('sb-t1-head')!,
+    2: document.getElementById('sb-t2-head')!,
+  };
+  private readonly sbTeamRowEls: Record<1 | 2, HTMLElement> = {
+    1: document.getElementById('sb-t1-rows')!,
+    2: document.getElementById('sb-t2-rows')!,
+  };
+
+  // World & prediction state
+  private currentMap: BspMapData | null = null;
+  private currentCollider: BspCollider | null = null;
+  private worldScene: BuiltBspScene | null = null;
+  private mapGroup: THREE.Group | null = null;
+  private loadedMapName = '';
+  private selectedMode: GameMode = 'ctf';
+  private catalog: MapCatalogEntry[] = [];
+  private rooms: RoomSummary[] = [];
+
+  // Zero-GC func_plat 180Hz-360Hz interpolation scratch state
+  private readonly platTracks: PlatInterpTrack[] = [];
+  private readonly interpPlats: PlatSnapshot[] = [];
+  private prevPlatSnapAtPerfMs = 0;
+  private currPlatSnapAtPerfMs = 0;
+
+  private playerId: string | null = null;
+  private joinedRoomId: string | null = null;
+  private latestSnap: WorldSnapshot | null = null;
+  private lastSnapAtPerfMs = 0;
+  private roomSettings: RoomSettings = { ...DEFAULT_ROOM_SETTINGS };
+  private pendingNewRoomSettings: Partial<RoomSettings> | null = null;
+
+  // Local 64Hz client-side prediction + sub-tick interpolation + 85ms IIR stair damping!
+  private localPmove: PmoveState = {
+    origin: [0, 0, 64],
+    velocity: [0, 0, 0],
+    onGround: false,
+    jumpHeld: false,
+    ducked: false,
+    rampSliding: false,
+    crouchSliding: false,
+    eyeHeight: STAND_EYE_Z,
+    stepDeltaZ: 0,
+    waterLevel: 0,
+    waterJumpTime: 0,
+  };
+  private readonly scratchReconcile: PmoveState = {
+    origin: [0, 0, 64],
+    velocity: [0, 0, 0],
+    onGround: false,
+    jumpHeld: false,
+    ducked: false,
+    rampSliding: false,
+    crouchSliding: false,
+    eyeHeight: STAND_EYE_Z,
+    stepDeltaZ: 0,
+    waterLevel: 0,
+    waterJumpTime: 0,
+  };
+  private prevLocalOrigin: Vec3 = [0, 0, 64];
+  private prevLocalEye = STAND_EYE_Z;
+  private predictedStep = 0;
+  private yaw = 0;
+  private pitch = 0;
+
+  // Preallocated 128-slot circular input ring (ZERO per-tick input allocations!)
+  private readonly inputPool: PlayerInputPacket[];
+  private inputRingHead = 0;
+  private inputRingCount = 0;
+  private inputSeq = 0;
+  private simAccumulator = 0;
+  private activeMarker: MarkerId = 'autococker';
+  private activeBarrel: BarrelId = 'chrome';
+  private fpTeamColor: TeamColor | null = null;
+  private localNextShotFeedbackMs = 0;
+  private pendingGrenadeThrow = false;
+  private pendingGrenadeCookMs = 0;
+  private grenadeCooking = false;
+  private grenadeCookStartMs = 0;
+  private lastCookHudTenths = -1;
+  private lastCookHudTier = -1;
+  private localGrenadeEstimate = 2;
+  private smokeLatch = false;
+  private localSmokeEstimate = 1;
+  private chasePov: 'third' | 'first' = 'third';
+  private lastChaseTargetId: string | null = null;
+  private chaseCamInitialized = false;
+  private readonly chaseCamQ2: Vec3 = [0, 0, 64];
+  private freeCamActive = false;
+  private readonly freeCamOriginQ2: Vec3 = [0, 0, 128];
+  private readonly lastCameraQ2: Vec3 = [0, 0, 64];
+  private lastSpectateBannerDigest = '';
+  private voteStateSyncPerfMs = 0;
+  private wasIntermissionVoteActive = false;
+  private suppressLobbyOnPointerUnlock = false;
+  private localVoteChoice: string | null = null;
+  private localCallvoteChoice: boolean | null = null;
+  private activeCallvoteKey = '';
+  private lastIntermissionDigest = '';
+  private lastCallvoteDigest = '';
+  private lastAliveState = false;
+  private needsSpawnYawSync = true;
+  private lastRoundNumber = 0;
+  private lastSeenAnnouncementId = 0;
+  private lastMyKills = -1;
+  private lastHitConfirmPerfMs = 0;
+  private announceHideTimer: number | null = null;
+  private copyResetTimer: number | null = null;
+
+  // Spatial foley & footstep trackers
+  private mapSurface: FootstepSurface = 'default';
+  private localStrideDist = 0;
+  private localSlideAudioAtMs = 0;
+  private prevLocalAirVz = 0;
+
+  // Dynamic crosshair, camera juice & live hopper hot-loop scratch state (ZERO allocs!)
+  private crosshairBloom = 0;
+  private lastCrosshairGapPx = -1;
+  private lastLobbyCamLabel = '';
+  private readonly prevLocalVelQ2: [number, number, number] = [0, 0, 0];
+  private readonly juiceInput: CameraJuiceInput = {
+    dt: 0,
+    yawRad: 0,
+    velX: 0,
+    velY: 0,
+    velZ: 0,
+    onGround: true,
+    crouchSliding: false,
+    ducked: false,
+  };
+
+  // Zero-thrash DOM dirty trackers & cached viewport dims (0 per-frame innerWidth/innerHeight reads!)
+  private lastRoomsDigest = '';
+  private lastKillfeedDigest = '';
+  private lastHudDigest = '';
+  private lastScoreboardDigest = '';
+  private lastSpeedInt = -1;
+  private lastSpeedTier = -1;
+  private cachedViewportW = window.innerWidth || 1280;
+  private cachedViewportH = window.innerHeight || 720;
+
+  // Input state (with Q2 jump edge-latch + Mouse2 / MWheelDown support!)
+  private readonly keys = new Set<string>();
+  private mouseDown = false;
+  private mouse2Down = false;
+  private jumpQueued = false;
+  private jumpReleasedSinceTick = false;
+  private lastSentJump = false;
+  private pointerLocked = false;
+  private usingRawPointer = false;
+  private lastWheelSwitchMs = 0;
+
+  // Entity & zero-GC local predicted projectile pools
+  private readonly remotes = new Map<string, RemoteInterp>();
+  private readonly flagMeshes = new Map<string, THREE.Group>();
+  private readonly seenRemoteIds = new Set<string>();
+  private prevProjIds = new Set<number>();
+  private currProjIds = new Set<number>();
+  private readonly localPredBalls: LocalPredictedBall[];
+  private readonly renderBallPool: ProjectileSnapshot[];
+  private readonly renderBalls: ProjectileSnapshot[] = [];
+
+  // 256-frame rolling high-Hz telemetry ring (FPS, 1% Low FPS, p99 frame ms)
+  private readonly frameTimesMs = new Float32Array(256);
+  private readonly frameSortScratch = new Float32Array(256);
+  private frameRingIdx = 0;
+  private frameRingFilled = 0;
+  private lastHudPerfUpdateMs = 0;
+  private lastSparklineDrawMs = 0;
+  private lastP99Ms = 0;
+  private lastFramePerfMs = performance.now();
+
+  constructor() {
+    this.inputPool = new Array<PlayerInputPacket>(INPUT_POOL_CAP);
+    for (let i = 0; i < INPUT_POOL_CAP; i++) {
+      this.inputPool[i] = {
+        seq: 0,
+        dtMs: Math.round(SIM_DT * 1000),
+        forward: 0,
+        right: 0,
+        yaw: 0,
+        pitch: 0,
+        jump: false,
+        crouch: false,
+        fire: false,
+        marker: 'autococker',
+        throwGrenade: false,
+        throwSmoke: false,
+        grenadeCookMs: 0,
+      };
+    }
+
+    this.localPredBalls = new Array<LocalPredictedBall>(LOCAL_PRED_CAP);
+    for (let i = 0; i < LOCAL_PRED_CAP; i++) {
+      this.localPredBalls[i] = {
+        active: false,
+        spawnPerfMs: 0,
+        ox: 0,
+        oy: 0,
+        oz: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        dirX: 1,
+        dirY: 0,
+        dirZ: 0,
+        gravity: 540,
+        color: 'blue',
+        maxAgeSec: 0.14,
+      };
+    }
+
+    this.renderBallPool = new Array<ProjectileSnapshot>(RENDER_BALLS_CAP);
+    for (let i = 0; i < RENDER_BALLS_CAP; i++) {
+      this.renderBallPool[i] = {
+        id: 0,
+        ownerId: '',
+        team: 1,
+        color: 'blue',
+        origin: [0, 0, 0],
+        velocity: [0, 0, 0],
+        kind: 'ball',
+        fuseMs: 0,
+      };
+    }
+
+    this.parseInviteParams();
+    this.applySavedSettingsToUi();
+    this.syncRoomSettingsUi();
+
+    this.engine.scene.add(this.vfx.group);
+    this.engine.scene.add(this.pickups.group);
+    this.fpRig = createFirstPersonMarkerRig();
+    this.engine.camera.add(this.fpRig.root);
+    this.fpRig.setMarker('autococker', 'chrome');
+    this.combatFeedback.mount(this.hudEl, this.hitmarkerEl);
+    this.objectiveHud.mount(this.hudEl);
+    this.captureStudio.mount(document.body);
+
+    // Lane L: DP2 Demo Recorder (always-on <1MB rolling 20s highlight ring) & Scrubbable Replay Studio
+    this.demoStudio = createDemoStudio({
+      onReplayStart: (header) => {
+        this.mouseDown = false;
+        this.mouse2Down = false;
+        this.jumpQueued = false;
+        this.smokeLatch = false;
+        this.cancelGrenadeCook();
+        this.keys.clear();
+        this.lobbyEl.classList.add('hidden');
+        this.hudEl.classList.remove('hidden');
+        this.elimOverlay.classList.add('hidden');
+        this.intermissionVoteOverlayEl.classList.add('hidden');
+        if (this.pointerLocked) {
+          this.suppressLobbyOnPointerUnlock = true;
+          document.exitPointerLock?.();
+        }
+        if (header.mapName && header.mapName !== this.loadedMapName) {
+          const cat = this.catalog.find((m) => m.name === header.mapName);
+          void this.ensureMapLoaded(header.mapName, cat?.source ?? 'builtin');
+        }
+      },
+      onReplayStop: () => {
+        this.clearRemoteRigs();
+        this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
+        this.dp2Console.crosshair.setVisible(true);
+        if (!this.joinedRoomId) {
+          this.lobbyEl.classList.remove('hidden');
+          this.hudEl.classList.add('hidden');
+        }
+        this.showStudioToast('EXITED REPLAY STUDIO', 1400);
+      },
+      onToast: (msg) => {
+        this.showStudioToast(msg, 2200);
+      },
+    });
+
+    // Lane J: Quake 2 / DP2 ~ Drop-Down Console, Live Cvars, Keybinds & Canvas2D Crosshair Customizer
+    const consoleBridge: Round7ConsoleBridge = {
+      switchMap: (mapName, mode) => {
+        const chosenMode = mode && isGameMode(mode) ? mode : this.selectedMode;
+        this.setSelectedMode(chosenMode);
+        if (this.joinedRoomId) {
+          this.net.send({ type: 'switch_map', mapName, mode: chosenMode });
+        } else {
+          const cat = this.catalog.find((m) => m.name.toLowerCase() === mapName.toLowerCase());
+          void this.ensureMapLoaded(mapName, cat?.source ?? 'bsp');
+        }
+      },
+      setMode: (mode) => {
+        if (!isGameMode(mode)) return;
+        this.setSelectedMode(mode);
+        if (this.joinedRoomId) {
+          this.net.send({ type: 'switch_map', mapName: this.loadedMapName || this.mapSelect.value || 'pbcup', mode });
+        }
+      },
+      callvote: (kind, value) => {
+        if (this.joinedRoomId) this.net.callVote(kind, value);
+      },
+      vote: (yes) => {
+        if (this.joinedRoomId) this.net.voteYesNo(yes);
+      },
+      spectate: (mode) => {
+        if (this.joinedRoomId) this.net.setSpectateMode(mode ?? 'chase');
+      },
+      switchTeam: () => {
+        if (this.joinedRoomId) this.net.send({ type: 'switch_team' });
+      },
+      disconnect: () => {
+        if (this.demoStudio.isReplaying()) this.demoStudio.exitReplay();
+        this.joinedRoomId = null;
+        this.playerId = null;
+        this.latestSnap = null;
+        this.clearRemoteRigs();
+        if (this.pointerLocked) document.exitPointerLock?.();
+        this.lobbyEl.classList.remove('hidden');
+        this.hudEl.classList.add('hidden');
+        this.playBtn.textContent = 'DROP IN NOW';
+      },
+      toggleMenu: () => {
+        if (!this.joinedRoomId) return;
+        if (this.lobbyEl.classList.contains('hidden')) {
+          this.cancelGrenadeCook();
+          document.exitPointerLock?.();
+          this.lobbyEl.classList.remove('hidden');
+          this.renderRoomsListIfDirty();
+        } else {
+          this.lobbyEl.classList.add('hidden');
+          if (!this.isIntermissionVoteActive()) this.requestRawPointerLock();
+        }
+      },
+      wipeVisor: () => {
+        if (this.lastAliveState) {
+          this.visor.triggerWipe();
+          this.fpRig.triggerVisorWipe?.();
+        }
+      },
+      screenshot: () => {
+        this.captureStudio.armSnapshot(this.loadedMapName || 'pbcup');
+      },
+      toggleClipRecord: () => {
+        this.captureStudio.toggleRecording(this.canvas, this.loadedMapName || 'pbcup');
+      },
+      toggleCleanHud: () => {
+        this.captureStudio.toggleCleanHudMode();
+      },
+      getMapNames: () => this.catalog.map((m) => m.name),
+      getStatus: () => {
+        const snap = this.latestSnap;
+        let humans = 0;
+        let bots = 0;
+        if (snap) {
+          for (let i = 0; i < snap.players.length; i++) {
+            if (snap.players[i].isBot) bots++;
+            else humans++;
+          }
+        }
+        return {
+          connected: Boolean(this.joinedRoomId),
+          roomId: this.joinedRoomId,
+          mapName: snap?.mapName ?? (this.loadedMapName || 'pbcup'),
+          mapTitle: snap?.mapTitle ?? this.currentMap?.title,
+          mode: snap?.mode ?? this.selectedMode,
+          players: humans + bots,
+          humans,
+          bots,
+          fps: this.lastMeasuredFps,
+          pingMs: this.net.rttMs,
+          backend: this.engine.backendLabel,
+          preset: this.engine.preset,
+          scores: snap?.scores,
+        };
+      },
+      onCvarChange: (name, value) => {
+        this.applyConsoleCvarChange(name, value);
+      },
+      onOpenChange: (open) => {
+        if (open) {
+          this.keys.clear();
+          this.mouseDown = false;
+          this.mouse2Down = false;
+          this.jumpQueued = false;
+          this.smokeLatch = false;
+          this.cancelGrenadeCook();
+          if (this.pointerLocked) {
+            this.suppressLobbyOnPointerUnlock = true;
+            document.exitPointerLock?.();
+          }
+        } else {
+          this.suppressLobbyOnPointerUnlock = false;
+        }
+      },
+      startDemoRecord: (name) => {
+        const mapName = this.latestSnap?.mapName ?? (this.loadedMapName || 'pbcup');
+        this.demoStudio.startRecording({
+          roomId: this.joinedRoomId ?? 'room-1',
+          mapName,
+          mapTitle: this.currentMap?.title ?? mapName,
+          mode: this.latestSnap?.mode ?? this.selectedMode,
+          settings: this.roomSettings,
+          localPlayerId: this.playerId,
+        });
+        return `Recording demo${name ? ` "${name}"` : ''} on ${mapName}...`;
+      },
+      stopDemoRecord: () => {
+        if (this.demoStudio.isRecording()) {
+          const bytes = this.demoStudio.stopRecording();
+          if (bytes) {
+            this.lastDemoBytes = bytes;
+            this.demoStudio.downloadDemo(bytes);
+            return `Saved demo (${(bytes.byteLength / 1024).toFixed(1)} KB). Type "playdemo" to watch.`;
+          }
+          return 'Demo recording stopped (0 frames captured).';
+        }
+        return 'Not currently recording a demo.';
+      },
+      stopDemoPlayback: () => {
+        if (this.demoStudio.isReplaying()) {
+          this.demoStudio.exitReplay();
+          return 'Stopped replay playback.';
+        }
+        return undefined;
+      },
+      captureHighlight: (seconds = 15) => {
+        const sec = clampNum(Math.round(seconds), 1, 20);
+        const bytes = this.demoStudio.captureHighlight(sec);
+        if (!bytes) return 'Highlight buffer is empty — play a few seconds first.';
+        this.lastDemoBytes = bytes;
+        this.demoStudio.downloadDemo(bytes);
+        this.showStudioToast(`${sec}s HIGHLIGHT SAVED (.dp3demo)!`, 2400);
+        return `Saved ${sec}s highlight (${(bytes.byteLength / 1024).toFixed(1)} KB). Type "playdemo" to watch.`;
+      },
+      playDemo: () => {
+        let target = this.lastDemoBytes ?? this.demoStudio.getLoadedDemoBytes();
+        if (!target && this.demoStudio.recorder.getStats().highlightFrames > 0) {
+          target = this.demoStudio.captureHighlight(15);
+          if (target) this.lastDemoBytes = target;
+        }
+        if (!target) {
+          return 'No demo captured yet. Use "record" / "stop" or press [F7] for a 15s highlight.';
+        }
+        this.dp2Console.close();
+        const header = this.demoStudio.loadDemo(target, { autoPlay: true, showUi: true });
+        return `Playing demo: ${header.mapName} (${(header.durationMs / 1000).toFixed(1)}s)`;
+      },
+    };
+
+    this.dp2Console = attachDp2Console(consoleBridge, {
+      parent: document.body,
+      crosshairParent: this.hudEl,
+    });
+    this.hideLegacyCrosshairLines();
+    this.syncSettingsToCvars();
+
+    window.addEventListener(
+      'resize',
+      () => {
+        this.cachedViewportW = window.innerWidth || 1280;
+        this.cachedViewportH = window.innerHeight || 720;
+      },
+      { passive: true },
+    );
+
+    this.net = new Dp3NetClient({
+      onOpen: () => {
+        this.statusLine.textContent = this.inviteRoomId
+          ? `Connected — invite ready for ${this.inviteRoomId.toUpperCase()}!`
+          : 'Connected to 64Hz binary server — click DROP IN NOW!';
+        void this.refreshLobbyMeta();
+      },
+      onClose: () => {
+        this.statusLine.textContent = 'Disconnected from server — reconnecting...';
+        window.setTimeout(() => this.net.connect(), 1500);
+      },
+      onMessage: (msg) => {
+        if (msg.type === 'welcome') {
+          this.playerId = msg.playerId;
+          this.joinedRoomId = msg.roomId;
+          this.demoStudio.recorder.setLocalPlayerId(msg.playerId);
+          this.demoStudio.recorder.setMeta({
+            roomId: msg.roomId,
+            mapName: msg.mapName,
+            settings: msg.settings,
+            localPlayerId: msg.playerId,
+          });
+          this.latestSnap = null;
+          this.lastMyKills = -1;
+          this.lastAliveState = false;
+          this.needsSpawnYawSync = true;
+          this.lastRoundNumber = 0;
+          this.fpTeamColor = null;
+          this.predictedStep = 0;
+          this.localStrideDist = 0;
+          this.prevLocalAirVz = 0;
+          this.smokeLatch = false;
+          this.localSmokeEstimate = msg.settings?.smokeGrenadesEnabled === false ? 0 : 1;
+          this.lastChaseTargetId = null;
+          this.chaseCamInitialized = false;
+          this.freeCamActive = false;
+          this.wasIntermissionVoteActive = false;
+          this.suppressLobbyOnPointerUnlock = false;
+          this.localVoteChoice = null;
+          this.localCallvoteChoice = null;
+          this.activeCallvoteKey = '';
+          this.lastIntermissionDigest = '';
+          this.lastCallvoteDigest = '';
+          this.lastSpectateBannerDigest = '';
+          this.platTracks.length = 0;
+          this.interpPlats.length = 0;
+          this.prevPlatSnapAtPerfMs = 0;
+          this.currPlatSnapAtPerfMs = 0;
+          this.spectateBannerEl.classList.add('hidden');
+          this.intermissionVoteOverlayEl.classList.add('hidden');
+          this.callvoteBannerEl.classList.add('hidden');
+          this.engine.setUnderwaterState(false);
+          this.cancelGrenadeCook();
+          this.visor.clear();
+          this.combatFeedback.clearAll();
+          this.cameraJuice.resetSprings();
+          this.lobbyDirector.reset();
+          this.clearLocalPredictedBalls();
+          this.lastHudDigest = '';
+          this.lastScoreboardDigest = '';
+          this.inputRingCount = 0;
+          this.prevProjIds.clear();
+          this.currProjIds.clear();
+          this.catalog = msg.maps;
+          this.rooms = msg.rooms;
+          const joinedRoomSummary = msg.rooms.find((r) => r.id === msg.roomId);
+          if (joinedRoomSummary && isGameMode(joinedRoomSummary.mode)) {
+            this.setSelectedMode(joinedRoomSummary.mode);
+          }
+          this.applyAuthoritativeRoomSettings(msg.settings);
+          if (this.pendingNewRoomSettings) {
+            const desired = this.pendingNewRoomSettings;
+            this.pendingNewRoomSettings = null;
+            this.applyAuthoritativeRoomSettings(desired);
+            this.net.send({ type: 'update_settings', settings: desired });
+          }
+          this.renderMapOptions(msg.mapName);
+          this.renderRoomsListIfDirty();
+          this.switchMapBtn.classList.remove('hidden');
+          this.spectateBtn?.classList.remove('hidden');
+          this.playBtn.textContent = 'RESUME MATCH';
+          this.syncBrowserUrl(msg.roomId, msg.mapName, this.selectedMode);
+          void this.ensureMapLoaded(msg.mapName, msg.mapSource);
+        } else if (msg.type === 'meta') {
+          this.rooms = msg.rooms;
+          if (isGameMode(msg.mode)) {
+            this.setSelectedMode(msg.mode);
+          }
+          this.applyAuthoritativeRoomSettings(msg.settings);
+          this.voteStateSyncPerfMs = performance.now();
+          this.renderRoomsListIfDirty();
+          this.updateVoteUi(this.voteStateSyncPerfMs);
+        } else if (msg.type === 'snapshot') {
+          this.voteStateSyncPerfMs = performance.now();
+        }
+      },
+      onSnapshot: (snap) => {
+        this.onSnapshot(snap);
+      },
+    });
+  }
+
+  private parseInviteParams(): void {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const room = params.get('room')?.trim() || null;
+      const map = params.get('map')?.trim() || null;
+      const modeRaw = params.get('mode')?.trim().toLowerCase();
+      this.inviteRoomId = room && /^[A-Za-z0-9_-]{1,32}$/.test(room) ? room : null;
+      this.inviteMapName = map && /^[A-Za-z0-9_-]{1,32}$/.test(map) ? map : null;
+      this.inviteMode = modeRaw && isGameMode(modeRaw) ? modeRaw : null;
+    } catch {
+      this.inviteRoomId = null;
+      this.inviteMapName = null;
+      this.inviteMode = null;
+    }
+  }
+
+  private applySavedSettingsToUi(): void {
+    this.nameInput.value = this.settings.callsign;
+    this.mouseSensRad = BASE_MOUSE_SENS * this.settings.sensitivity;
+    this.sensSlider.value = this.settings.sensitivity.toFixed(2);
+    this.sensValEl.textContent = `${this.settings.sensitivity.toFixed(2)}×`;
+
+    this.fovSlider.value = String(this.settings.fov);
+    this.fovValEl.textContent = `${this.settings.fov}°`;
+    this.engine.setFov(this.settings.fov);
+    this.cameraJuice.setBaseFovDeg(this.settings.fov);
+    this.cameraJuice.setFeelMode(this.settings.cameraFeel);
+    this.cameraJuice.setSpeedFovEnabled(this.settings.speedFov);
+    if (this.cameraFeelSelect) this.cameraFeelSelect.value = this.settings.cameraFeel;
+    if (this.speedFovToggle) this.speedFovToggle.checked = this.settings.speedFov;
+
+    const volPct = Math.round(this.settings.volume * 100);
+    this.volSlider.value = String(volPct);
+    this.volValEl.textContent = `${volPct}%`;
+    this.sound.setMasterVolume(this.settings.volume);
+
+    this.engine.preset = this.settings.preset;
+    this.syncVisualQualityPresets(this.settings.preset);
+    this.syncPresetButtons(this.settings.preset);
+    this.syncPresetHeaderLabel();
+    this.frametimeWrap.classList.toggle('hidden', !this.settings.showGraph);
+    this.dynamicChToggle.checked = this.settings.dynamicCrosshair;
+
+    if (this.inviteMode) {
+      this.setSelectedMode(this.inviteMode);
+    } else {
+      this.setSelectedMode(this.selectedMode);
+    }
+    this.syncInviteBanner();
+  }
+
+  private setSelectedMode(mode: GameMode): void {
+    this.selectedMode = mode;
+    if (this.modeSelect.value !== mode) {
+      this.modeSelect.value = mode;
+    }
+    for (let i = 0; i < this.modeBtns.length; i++) {
+      const btn = this.modeBtns[i];
+      btn.classList.toggle('active', btn.dataset.mode === mode);
+    }
+  }
+
+  private syncRoomSettingsUi(): void {
+    if (this.lagCompSelect.value !== this.roomSettings.lagCompMode) {
+      this.lagCompSelect.value = this.roomSettings.lagCompMode;
+    }
+    if (this.physicsSelect.value !== this.roomSettings.physicsPreset) {
+      this.physicsSelect.value = this.roomSettings.physicsPreset;
+    }
+    if (this.rulesetSelect.value !== this.roomSettings.ruleset) {
+      this.rulesetSelect.value = this.roomSettings.ruleset;
+    }
+  }
+
+  private applyAuthoritativeRoomSettings(settings?: Partial<RoomSettings>): void {
+    if (!settings) return;
+    this.roomSettings = normalizeRoomSettings(settings, this.roomSettings);
+    this.syncRoomSettingsUi();
+  }
+
+  private onRoomPresetSelectChange(): void {
+    const lagCompMode = this.lagCompSelect.value as LagCompMode;
+    const physicsPreset = this.physicsSelect.value as PhysicsPresetId;
+    const ruleset = this.rulesetSelect.value as RulesetId;
+    const next = normalizeRoomSettings(
+      {
+        lagCompMode,
+        lagCompMaxMs: 40,
+        physicsPreset,
+        ruleset,
+      },
+      this.roomSettings,
+    );
+    this.roomSettings = next;
+    this.syncRoomSettingsUi();
+    if (this.joinedRoomId) {
+      this.net.send({ type: 'update_settings', settings: { ...next } });
+    } else {
+      this.pendingNewRoomSettings = { ...next };
+    }
+  }
+
+  private syncInviteBanner(): void {
+    if (this.inviteRoomId && !this.joinedRoomId) {
+      const mapSuffix = this.inviteMapName ? ` (${this.inviteMapName})` : '';
+      this.inviteText.textContent = `INVITE LINK · Ready to join ${this.inviteRoomId.toUpperCase()}${mapSuffix}`;
+      this.inviteBanner.classList.remove('hidden');
+      this.playBtn.textContent = `JOIN ${this.inviteRoomId.toUpperCase()}`;
+    } else {
+      this.inviteBanner.classList.add('hidden');
+      if (!this.joinedRoomId) {
+        this.playBtn.textContent = 'DROP IN NOW';
+      }
+    }
+  }
+
+  private syncPresetButtons(preset: QualityPreset): void {
+    for (let i = 0; i < this.presetBtns.length; i++) {
+      const btn = this.presetBtns[i];
+      btn.classList.toggle('active', btn.dataset.preset === preset);
+    }
+  }
+
+  private getModeTag(): string {
+    return this.engine.preset === 'raw'
+      ? '360Hz RAW'
+      : this.engine.preset === 'esports'
+        ? '180Hz ESPORTS'
+        : this.engine.gtaoEnabled
+          ? 'ULTRA+GTAO'
+          : 'ULTRA 4K';
+  }
+
+  private syncPresetHeaderLabel(): void {
+    this.frametimeModeEl.textContent = this.getModeTag();
+  }
+
+  private syncVisualQualityPresets(preset: QualityPreset): void {
+    (
+      this.pickups as WorldPickupsSystem & { setQualityPreset?: (p: QualityPreset) => void }
+    ).setQualityPreset?.(preset);
+    (
+      this.vfx as PaintVfxSystem & { setQualityPreset?: (p: QualityPreset) => void }
+    ).setQualityPreset?.(preset);
+    this.vfx.setSmokePreset(preset);
+  }
+
+  private hideLegacyCrosshairLines(): void {
+    // Keep #crosshair + #hitmarker intact while letting dp2Console.crosshair render the sole crosshair!
+    this.chTopEl.style.display = 'none';
+    this.chBottomEl.style.display = 'none';
+    this.chLeftEl.style.display = 'none';
+    this.chRightEl.style.display = 'none';
+    const dot = document.querySelector<HTMLElement>('#crosshair .ch-dot');
+    if (dot) dot.style.display = 'none';
+  }
+
+  private syncSettingsToCvars(): void {
+    const cv = this.dp2Console.cvars;
+    cv.set('fov', this.settings.fov, { silent: true });
+    cv.set('sensitivity', this.settings.sensitivity, { silent: true });
+    cv.set('name', this.settings.callsign, { silent: true });
+    cv.set('cl_showfps', this.settings.showGraph, { silent: true });
+    cv.set('cl_camera_feel', this.settings.cameraFeel, { silent: true });
+    cv.set('cl_speed_fov', this.settings.speedFov, { silent: true });
+    cv.set('r_preset', this.engine.preset, { silent: true });
+    cv.set('r_gtao', this.engine.gtaoEnabled, { silent: true });
+    cv.set('s_volume', this.settings.volume, { silent: true });
+    cv.set('sv_lagcomp_mode', this.roomSettings.lagCompMode, { silent: true });
+    cv.set('sv_physics_preset', this.roomSettings.physicsPreset, { silent: true });
+    cv.set('sv_ruleset', this.roomSettings.ruleset, { silent: true });
+  }
+
+  private applyConsoleCvarChange(name: string, value: number | boolean | string): void {
+    switch (name) {
+      case 'fov': {
+        const fov = clampNum(Math.round(Number(value)), 75, 125);
+        this.settings.fov = clampNum(fov, 80, 115);
+        this.fovSlider.value = String(this.settings.fov);
+        this.fovValEl.textContent = `${fov}°`;
+        this.cameraJuice.setBaseFovDeg(fov);
+        this.engine.setFov(fov);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'sensitivity': {
+        const val = clampNum(Number(value), 0.1, 10.0);
+        this.settings.sensitivity = clampNum(val, 0.25, 3.0);
+        this.mouseSensRad = BASE_MOUSE_SENS * val;
+        this.sensSlider.value = this.settings.sensitivity.toFixed(2);
+        this.sensValEl.textContent = `${val.toFixed(2)}×`;
+        saveSettings(this.settings);
+        break;
+      }
+      case 'name': {
+        const cleaned = String(value).trim().slice(0, 18) || 'Blitz';
+        this.settings.callsign = cleaned;
+        this.nameInput.value = cleaned;
+        saveSettings(this.settings);
+        break;
+      }
+      case 'cl_showfps': {
+        const show = Boolean(value);
+        this.settings.showGraph = show;
+        this.frametimeWrap.classList.toggle('hidden', !show);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'cl_camera_feel': {
+        const mode: CameraFeelMode =
+          value === 'pure_q2' || value === 'subtle' || value === 'esports_full' ? value : 'esports_full';
+        this.settings.cameraFeel = mode;
+        this.cameraJuice.setFeelMode(mode);
+        if (this.cameraFeelSelect) this.cameraFeelSelect.value = mode;
+        this.engine.setFov(this.cameraJuice.output.effectiveFovDeg);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'cl_speed_fov': {
+        const enabled = Boolean(value);
+        this.settings.speedFov = enabled;
+        this.cameraJuice.setSpeedFovEnabled(enabled);
+        if (this.speedFovToggle) this.speedFovToggle.checked = enabled;
+        this.engine.setFov(this.cameraJuice.output.effectiveFovDeg);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'r_preset': {
+        if (value === 'raw' || value === 'esports' || value === 'ultra') {
+          this.applyQualityPreset(value);
+        }
+        break;
+      }
+      case 'r_gtao': {
+        const wantGtao = Boolean(value);
+        if (wantGtao !== this.engine.gtaoEnabled) {
+          this.engine.toggleGtao();
+          this.settings.preset = this.engine.preset;
+          this.syncVisualQualityPresets(this.engine.preset);
+          this.syncPresetButtons(this.engine.preset);
+          this.syncPresetHeaderLabel();
+          saveSettings(this.settings);
+        }
+        break;
+      }
+      case 's_volume': {
+        const vol = clampNum(Number(value), 0, 1.5);
+        this.settings.volume = clampNum(vol, 0, 1);
+        const pct = Math.round(this.settings.volume * 100);
+        this.volSlider.value = String(pct);
+        this.volValEl.textContent = `${pct}%`;
+        this.sound.setMasterVolume(vol);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'sv_lagcomp_mode':
+      case 'sv_physics_preset':
+      case 'sv_ruleset': {
+        const patch: Partial<RoomSettings> = {};
+        if (name === 'sv_lagcomp_mode') patch.lagCompMode = value as LagCompMode;
+        else if (name === 'sv_physics_preset') patch.physicsPreset = value as PhysicsPresetId;
+        else if (name === 'sv_ruleset') patch.ruleset = value as RulesetId;
+        const next = normalizeRoomSettings(patch, this.roomSettings);
+        this.roomSettings = next;
+        this.syncRoomSettingsUi();
+        if (this.joinedRoomId) {
+          this.net.send({ type: 'update_settings', settings: { ...next } });
+        } else {
+          this.pendingNewRoomSettings = { ...next };
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private showStudioToast(message: string, durationMs = 2000): void {
+    if (!this.studioToastEl) {
+      const el = document.createElement('div');
+      el.setAttribute('role', 'status');
+      el.setAttribute('aria-live', 'polite');
+      el.style.cssText =
+        'position:fixed;bottom:50px;left:50%;transform:translate3d(-50%,8px,0);z-index:84;pointer-events:none;' +
+        'padding:7px 14px;border-radius:999px;background:rgba(9,13,20,0.92);border:1px solid rgba(57,211,83,0.68);' +
+        'box-shadow:0 6px 24px rgba(0,0,0,0.52);font-family:var(--font-mono,"JetBrains Mono",monospace);' +
+        'font-size:11px;font-weight:700;letter-spacing:0.08em;color:#e6ffec;opacity:0;transition:opacity 150ms ease,transform 150ms ease;';
+      document.body.appendChild(el);
+      this.studioToastEl = el;
+    }
+    this.studioToastEl.textContent = message;
+    this.studioToastEl.style.opacity = '1';
+    this.studioToastEl.style.transform = 'translate3d(-50%,0,0)';
+    if (this.studioToastTimer !== null) window.clearTimeout(this.studioToastTimer);
+    this.studioToastTimer = window.setTimeout(() => {
+      if (this.studioToastEl) {
+        this.studioToastEl.style.opacity = '0';
+        this.studioToastEl.style.transform = 'translate3d(-50%,8px,0)';
+      }
+      this.studioToastTimer = null;
+    }, durationMs);
+  }
+
+  private clearRemoteRigs(): void {
+    for (const rem of this.remotes.values()) {
+      this.engine.scene.remove(rem.rig.root);
+    }
+    this.remotes.clear();
+  }
+
+  private syncFlagBaseStatesFromSnap(snap: WorldSnapshot, mySnap?: PlayerSnapshot): void {
+    const flags = snap.flags;
+    const count = Math.min(flags.length, this.flagBaseStatesPool.length);
+    this.flagBaseStatesOut.length = count;
+    for (let i = 0; i < count; i++) {
+      const fl = flags[i];
+      const slot = this.flagBaseStatesPool[i];
+      slot.id = fl.id;
+      slot.team = fl.team;
+      slot.flagState = fl.state;
+      slot.isScoreTarget = Boolean(mySnap?.carryingFlagId && fl.team === mySnap.team && fl.state === 'home');
+      slot.color = fl.team === 0 ? 'neutral' : snap.teamColors[fl.team];
+      this.flagBaseStatesOut[i] = slot;
+    }
+    this.engine.syncFlagBaseStates(this.flagBaseStatesOut);
+  }
+
+  private applyQualityPreset(preset: QualityPreset): void {
+    this.settings.preset = this.engine.setPreset(preset);
+    this.syncVisualQualityPresets(this.settings.preset);
+    this.syncPresetButtons(this.settings.preset);
+    this.syncPresetHeaderLabel();
+    this.dp2Console?.cvars.set('r_preset', this.settings.preset, { silent: true });
+    this.dp2Console?.cvars.set('r_gtao', this.engine.gtaoEnabled, { silent: true });
+    saveSettings(this.settings);
+  }
+
+  private buildShareUrl(): string {
+    const roomId = this.joinedRoomId ?? this.inviteRoomId ?? this.rooms[0]?.id ?? 'room-1';
+    const activeRoom = this.rooms.find((r) => r.id === roomId);
+    const mapName =
+      (this.joinedRoomId ? this.loadedMapName : activeRoom?.mapName || this.mapSelect.value || this.inviteMapName) ||
+      this.loadedMapName ||
+      'pbcup';
+    const mode = this.latestSnap?.mode ?? activeRoom?.mode ?? this.selectedMode;
+    const url = new URL(window.location.href);
+    url.search = '';
+    url.searchParams.set('room', roomId);
+    url.searchParams.set('map', mapName);
+    if (mode !== 'ctf') url.searchParams.set('mode', mode);
+    return url.toString();
+  }
+
+  private syncBrowserUrl(roomId: string, mapName: string, mode: GameMode): void {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', roomId);
+      url.searchParams.set('map', mapName);
+      if (mode !== 'ctf') url.searchParams.set('mode', mode);
+      else url.searchParams.delete('mode');
+      window.history.replaceState(null, '', url.pathname + url.search);
+    } catch {
+      // Ignore history restrictions in embedded frames
+    }
+  }
+
+  private async copyJoinLink(): Promise<void> {
+    const shareUrl = this.buildShareUrl();
+    let ok = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(shareUrl);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = shareUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (this.copyResetTimer !== null) window.clearTimeout(this.copyResetTimer);
+    this.copyLinkBtn.classList.add('copied');
+    this.copyLinkBtn.textContent = ok ? '✓ LINK COPIED!' : 'LINK IN ADDRESS BAR';
+    this.statusLine.textContent = ok
+      ? `Invite copied: ${shareUrl}`
+      : `Share URL: ${shareUrl}`;
+    this.copyResetTimer = window.setTimeout(() => {
+      this.copyLinkBtn.classList.remove('copied');
+      this.copyLinkBtn.textContent = 'COPY JOIN LINK';
+      this.copyResetTimer = null;
+    }, 2200);
+  }
+
+  async start(): Promise<void> {
+    const backend = await this.engine.init();
+    this.syncVisualQualityPresets(this.engine.preset);
+    this.gpuPill.textContent = `${backend} · 64Hz BIN`;
+    this.bindUiEvents();
+    this.bindInputEvents();
+    this.net.connect();
+    await this.refreshLobbyMeta();
+
+    const invitedEntry = this.inviteMapName
+      ? this.catalog.find((m) => m.name.toLowerCase() === this.inviteMapName!.toLowerCase())
+      : undefined;
+    const defaultMap = invitedEntry ?? this.catalog[0];
+    if (defaultMap) {
+      await this.ensureMapLoaded(defaultMap.name, defaultMap.source);
+    }
+    this.lastFramePerfMs = performance.now();
+    requestAnimationFrame((t) => this.frameLoop(t));
+  }
+
+  private async refreshLobbyMeta(): Promise<void> {
+    try {
+      const [mRes, rRes] = await Promise.all([fetch('/api/maps'), fetch('/api/rooms')]);
+      if (mRes.ok) {
+        const data = (await mRes.json()) as { maps: MapCatalogEntry[] };
+        this.catalog = data.maps;
+        const preferredMap = this.loadedMapName || this.inviteMapName || this.catalog[0]?.name;
+        this.renderMapOptions(preferredMap);
+      }
+      if (rRes.ok) {
+        const data = (await rRes.json()) as { rooms: RoomSummary[] };
+        this.rooms = data.rooms;
+        this.renderRoomsListIfDirty();
+      }
+    } catch {
+      // Server may still be starting
+    }
+  }
+
+  private renderMapOptions(selected?: string): void {
+    const cur = selected ?? this.mapSelect.value;
+    this.mapSelect.innerHTML = '';
+    for (const m of this.catalog) {
+      const opt = document.createElement('option');
+      opt.value = m.name;
+      const shortTitle = m.title.split(/\s+[—–-]\s+/)[0].trim().slice(0, 18);
+      const badge = m.hasRemasteredMat ? '[PBR]' : m.source === 'bsp' ? '[BSP]' : '[WEB]';
+      opt.textContent = `${m.name} · ${shortTitle} ${badge}`;
+      opt.title = `${m.name} — ${m.title}`;
+      if (m.name === cur) opt.selected = true;
+      this.mapSelect.appendChild(opt);
+    }
+  }
+
+  private renderRoomsListIfDirty(): void {
+    // Only touch DOM when lobby is visible AND room summary actually changed!
+    if (this.lobbyEl.classList.contains('hidden')) return;
+    let digest = `${this.joinedRoomId ?? ''}|${this.inviteRoomId ?? ''}|`;
+    for (let i = 0; i < this.rooms.length; i++) {
+      const r = this.rooms[i];
+      digest += `${r.id}:${r.mapName}:${r.mode}:${r.humanCount}:${r.botCount}:${r.scores[1]}-${r.scores[2]}|`;
+    }
+    if (digest === this.lastRoomsDigest) return;
+    this.lastRoomsDigest = digest;
+
+    if (this.rooms.length === 0) {
+      this.roomsList.innerHTML = '<div class="room-empty">No rooms yet — click DROP IN NOW to wake Room #1.</div>';
+      return;
+    }
+    this.roomsList.innerHTML = '';
+    for (const r of this.rooms) {
+      const row = document.createElement('div');
+      const isCurrent = this.joinedRoomId === r.id;
+      const isInvited = !this.joinedRoomId && this.inviteRoomId === r.id;
+      row.className = `room-row${isCurrent ? ' active-room' : isInvited ? ' invited-room' : ''}`;
+      const tag = isCurrent ? ' · CURRENT' : isInvited ? ' · INVITED' : '';
+      const modeBadgeText =
+        r.mode === 'duel'
+          ? 'DUEL'
+          : r.mode === 'instagib'
+            ? 'INSTAGIB'
+            : r.mode === 'elim'
+              ? 'ELIM'
+              : 'CTF';
+      row.innerHTML = `
+        <div>
+          <div class="room-name">${r.name} · ${r.mapName}${tag}</div>
+          <div class="room-sub"><span class="room-mode-pill mode-${r.mode}">${modeBadgeText}</span> ${r.teamColors[1].toUpperCase()} ${r.scores[1]} – ${r.scores[2]} ${r.teamColors[2].toUpperCase()}</div>
+        </div>
+        <div class="room-pop">${r.humanCount}H / ${r.botCount}B</div>
+      `;
+      row.addEventListener('click', () => {
+        this.pendingNewRoomSettings = null;
+        this.joinMatch(r.id, r.mapName, r.mode);
+      });
+      this.roomsList.appendChild(row);
+    }
+  }
+
+  private bindUiEvents(): void {
+    this.nameInput.addEventListener('change', () => {
+      const cleaned = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
+      this.nameInput.value = cleaned;
+      this.settings.callsign = cleaned;
+      this.dp2Console.cvars.set('name', cleaned, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    for (const btn of this.presetBtns) {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.preset as QualityPreset | undefined;
+        if (preset === 'esports' || preset === 'ultra' || preset === 'raw') {
+          this.applyQualityPreset(preset);
+        }
+      });
+    }
+
+    for (const btn of this.modeBtns) {
+      btn.addEventListener('click', () => {
+        const raw = btn.dataset.mode;
+        if (raw && isGameMode(raw)) {
+          this.setSelectedMode(raw);
+        }
+      });
+    }
+
+    this.modeSelect.addEventListener('change', () => {
+      if (isGameMode(this.modeSelect.value)) {
+        this.setSelectedMode(this.modeSelect.value);
+      }
+    });
+
+    this.callvoteYesBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.castCallvote(true);
+    });
+
+    this.callvoteNoBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.castCallvote(false);
+    });
+
+    this.sensSlider.addEventListener('input', () => {
+      const val = clampNum(parseFloat(this.sensSlider.value) || 1.0, 0.25, 3.0);
+      this.settings.sensitivity = val;
+      this.mouseSensRad = BASE_MOUSE_SENS * val;
+      this.sensValEl.textContent = `${val.toFixed(2)}×`;
+      this.dp2Console.cvars.set('sensitivity', val, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    this.fovSlider.addEventListener('input', () => {
+      const fov = clampNum(Math.round(parseFloat(this.fovSlider.value) || 98), 80, 115);
+      this.settings.fov = fov;
+      this.fovValEl.textContent = `${fov}°`;
+      this.cameraJuice.setBaseFovDeg(fov);
+      this.engine.setFov(fov);
+      this.dp2Console.cvars.set('fov', fov, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    this.cameraFeelSelect?.addEventListener('change', () => {
+      const raw = this.cameraFeelSelect!.value;
+      const mode: CameraFeelMode =
+        raw === 'pure_q2' || raw === 'subtle' || raw === 'esports_full' ? raw : 'esports_full';
+      this.settings.cameraFeel = mode;
+      this.cameraJuice.setFeelMode(mode);
+      this.engine.setFov(this.cameraJuice.output.effectiveFovDeg);
+      this.dp2Console.cvars.set('cl_camera_feel', mode, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    this.speedFovToggle?.addEventListener('change', () => {
+      this.settings.speedFov = this.speedFovToggle!.checked;
+      this.cameraJuice.setSpeedFovEnabled(this.settings.speedFov);
+      this.engine.setFov(this.cameraJuice.output.effectiveFovDeg);
+      this.dp2Console.cvars.set('cl_speed_fov', this.settings.speedFov, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    this.volSlider.addEventListener('input', () => {
+      const pct = clampNum(Math.round(parseFloat(this.volSlider.value) || 0), 0, 100);
+      this.settings.volume = pct / 100;
+      this.volValEl.textContent = `${pct}%`;
+      this.sound.setMasterVolume(this.settings.volume);
+      this.dp2Console.cvars.set('s_volume', this.settings.volume, { silent: true });
+      saveSettings(this.settings);
+    });
+
+    this.dynamicChToggle.addEventListener('change', () => {
+      this.settings.dynamicCrosshair = this.dynamicChToggle.checked;
+      this.crosshairBloom = 0;
+      this.lastCrosshairGapPx = -1;
+      saveSettings(this.settings);
+    });
+
+    this.lagCompSelect.addEventListener('change', () => this.onRoomPresetSelectChange());
+    this.physicsSelect.addEventListener('change', () => this.onRoomPresetSelectChange());
+    this.rulesetSelect.addEventListener('change', () => this.onRoomPresetSelectChange());
+
+    this.clearInviteBtn.addEventListener('click', () => {
+      this.inviteRoomId = null;
+      this.inviteMapName = null;
+      this.syncInviteBanner();
+      this.lastRoomsDigest = '';
+      this.renderRoomsListIfDirty();
+    });
+
+    this.copyLinkBtn.addEventListener('click', () => {
+      void this.copyJoinLink();
+    });
+
+    for (const slotBtn of this.slotButtons) {
+      slotBtn.addEventListener('click', () => {
+        const m = slotBtn.getAttribute('data-marker') as MarkerId | null;
+        if (m) this.selectMarker(m);
+      });
+    }
+
+    this.playBtn.addEventListener('click', () => {
+      this.sound.unlock();
+      if (!this.joinedRoomId) {
+        this.joinMatch(
+          this.inviteRoomId ?? undefined,
+          this.inviteMapName ?? this.mapSelect.value,
+          this.selectedMode,
+        );
+      } else {
+        this.lobbyEl.classList.add('hidden');
+        this.hudEl.classList.remove('hidden');
+        if (!this.isIntermissionVoteActive()) {
+          this.requestRawPointerLock();
+        }
+      }
+    });
+
+    this.switchMapBtn.addEventListener('click', () => {
+      this.sound.unlock();
+      this.net.send({
+        type: 'switch_map',
+        mapName: this.mapSelect.value,
+        mode: this.selectedMode,
+      });
+      this.lobbyEl.classList.add('hidden');
+      this.hudEl.classList.remove('hidden');
+      this.requestRawPointerLock();
+    });
+
+    this.spectateBtn?.addEventListener('click', () => {
+      if (!this.joinedRoomId) return;
+      this.sound.unlock();
+      const me = this.getLocalPlayerSnap();
+      const currentlySpec = me?.spectateMode === 'chase' || me?.spectateMode === 'free';
+      this.net.setSpectateMode(currentlySpec ? 'none' : 'chase');
+      this.lobbyEl.classList.add('hidden');
+      this.hudEl.classList.remove('hidden');
+      if (!this.isIntermissionVoteActive()) {
+        this.requestRawPointerLock();
+      }
+    });
+
+    this.newRoomBtn.addEventListener('click', () => {
+      this.sound.unlock();
+      const mapName = this.mapSelect.value || 'pbcup';
+      const mode = this.selectedMode;
+      this.pendingNewRoomSettings = { ...this.roomSettings };
+      if (!this.joinedRoomId) {
+        this.joinMatch(undefined, mapName, mode);
+      } else {
+        this.net.send({ type: 'create_room', mapName, mode });
+      }
+      this.lobbyEl.classList.add('hidden');
+      this.hudEl.classList.remove('hidden');
+      this.requestRawPointerLock();
+    });
+  }
+
+  private joinMatch(roomId?: string, mapName?: string, mode?: GameMode): void {
+    this.sound.unlock();
+    const callsign = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
+    if (callsign !== this.settings.callsign) {
+      this.settings.callsign = callsign;
+      saveSettings(this.settings);
+    }
+    const chosenMap = mapName ?? this.mapSelect.value;
+    const chosenMode = mode ?? this.selectedMode;
+    this.setSelectedMode(chosenMode);
+    this.net.send({
+      type: 'join',
+      name: callsign,
+      roomId,
+      mapName: chosenMap,
+      mode: chosenMode,
+      binary: true, // Opt into zero-GC full 64Hz binary fast path!
+    });
+    this.inviteRoomId = null;
+    this.syncInviteBanner();
+    this.lobbyEl.classList.add('hidden');
+    this.hudEl.classList.remove('hidden');
+    this.requestRawPointerLock();
+  }
+
+  private requestRawPointerLock(): void {
+    if (!document.hasFocus() || !this.canvas.isConnected || typeof this.canvas.requestPointerLock !== 'function') {
+      return;
+    }
+    try {
+      const req = this.canvas.requestPointerLock as (opts?: { unadjustedMovement?: boolean }) => Promise<void> | void;
+      const res = req.call(this.canvas, { unadjustedMovement: true });
+      if (res && typeof res.catch === 'function') {
+        res.catch((err: unknown) => {
+          const name = err instanceof DOMException ? err.name : '';
+          // Only retry standard pointer lock when raw unadjustedMovement is unsupported;
+          // swallow WrongDocumentError / SecurityError cleanly so headless & unfocused tabs log 0 errors!
+          if (name === 'NotSupportedError' || name === 'TypeError') {
+            try {
+              const fb = this.canvas.requestPointerLock() as Promise<void> | void;
+              if (fb && typeof fb.catch === 'function') fb.catch(() => undefined);
+            } catch {
+              // Ignore
+            }
+          }
+        });
+      }
+    } catch {
+      try {
+        const fb = this.canvas.requestPointerLock() as Promise<void> | void;
+        if (fb && typeof fb.catch === 'function') fb.catch(() => undefined);
+      } catch {
+        // Ignore in headless/non-gesture browsers
+      }
+    }
+  }
+
+  private applyMouseDelta(dx: number, dy: number): void {
+    this.yaw -= dx * this.mouseSensRad;
+    const nextPitch = this.pitch - dy * this.mouseSensRad;
+    this.pitch = nextPitch < -1.46 ? -1.46 : nextPitch > 1.46 ? 1.46 : nextPitch;
+    this.cameraJuice.pushMouseDelta(dx, dy);
+  }
+
+  private hideGrenadeCookHud(): void {
+    this.grenadeCookHud.classList.add('hidden');
+    this.grenadeCookHud.classList.remove('cook-warn', 'cook-hot');
+    this.lastCookHudTenths = -1;
+    this.lastCookHudTier = -1;
+  }
+
+  private cancelGrenadeCook(): void {
+    this.grenadeCooking = false;
+    this.hideGrenadeCookHud();
+  }
+
+  private updateGrenadeCookHud(nowPerfMs: number): void {
+    if (!this.grenadeCooking) return;
+    if (!this.pointerLocked || !this.lastAliveState || this.localGrenadeEstimate <= 0) {
+      this.cancelGrenadeCook();
+      return;
+    }
+
+    const cookedMs = Math.max(0, nowPerfMs - this.grenadeCookStartMs);
+    if (cookedMs >= GRENADE_MAX_COOK_MS) {
+      this.grenadeCooking = false;
+      this.hideGrenadeCookHud();
+      this.pendingGrenadeThrow = true;
+      this.pendingGrenadeCookMs = GRENADE_MAX_COOK_MS;
+      return;
+    }
+
+    const remainingMs = Math.max(50, GRENADE_FUSE_TOTAL_MS - cookedMs);
+    const frac = clampNum(remainingMs / GRENADE_FUSE_TOTAL_MS, 0, 1);
+    const tenths = Math.ceil(remainingMs / 100);
+    const tier = remainingMs <= 380 ? 2 : remainingMs <= 780 ? 1 : 0;
+
+    if (this.grenadeCookHud.classList.contains('hidden')) {
+      this.grenadeCookHud.classList.remove('hidden');
+    }
+    this.grenadeCookBarEl.style.transform = `scaleX(${frac.toFixed(3)})`;
+    if (tenths !== this.lastCookHudTenths) {
+      this.lastCookHudTenths = tenths;
+      this.grenadeCookTimeEl.textContent = `${(tenths / 10).toFixed(1)}s`;
+    }
+    if (tier !== this.lastCookHudTier) {
+      this.lastCookHudTier = tier;
+      this.grenadeCookHud.classList.toggle('cook-warn', tier === 1);
+      this.grenadeCookHud.classList.toggle('cook-hot', tier === 2);
+    }
+  }
+
+  private clearLocalPredictedBalls(): void {
+    for (let i = 0; i < LOCAL_PRED_CAP; i++) {
+      this.localPredBalls[i].active = false;
+    }
+  }
+
+  private spawnLocalPredictedBall(me: PlayerSnapshot, nowPerfMs: number): void {
+    const prof = MARKER_PROFILES[this.activeMarker];
+    if (me.ammo <= 0 || me.co2Percent <= 0) {
+      this.localNextShotFeedbackMs = nowPerfMs + prof.fireIntervalMs;
+      this.sound.playEmptyClick(this.activeMarker);
+      return;
+    }
+
+    const barrel = BARREL_PROFILES[me.barrel];
+    const ruleset = RULESET_PRESETS[this.roomSettings.ruleset];
+
+    this.localNextShotFeedbackMs = nowPerfMs + prof.fireIntervalMs;
+    this.fpRig.triggerRecoil(prof.recoilKick);
+    if (this.settings.dynamicCrosshair) {
+      this.crosshairBloom = Math.min(10, this.crosshairBloom + 3.5 + prof.recoilKick * 22);
+    }
+    this.sound.playMarkerShot(this.activeMarker);
+
+    if (!this.currentCollider) return;
+
+    // 1-trace eye-ray crosshair convergence matching server tryFireMarker
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const fx = cp * cy;
+    const fy = cp * sy;
+    const fz = sp;
+    const rx = sy;
+    const ry = -cy;
+
+    TMP_EYE_Q2[0] = this.localPmove.origin[0];
+    TMP_EYE_Q2[1] = this.localPmove.origin[1];
+    TMP_EYE_Q2[2] = this.localPmove.origin[2] + this.localPmove.eyeHeight;
+
+    TMP_AIM_END_Q2[0] = TMP_EYE_Q2[0] + fx * 8192;
+    TMP_AIM_END_Q2[1] = TMP_EYE_Q2[1] + fy * 8192;
+    TMP_AIM_END_Q2[2] = TMP_EYE_Q2[2] + fz * 8192;
+    const aimTr = this.currentCollider.traceRayInto(TMP_EYE_Q2, TMP_AIM_END_Q2, MASK_SHOT, TMP_TRACE);
+    const hitX = aimTr.hit ? aimTr.endpos[0] : TMP_AIM_END_Q2[0];
+    const hitY = aimTr.hit ? aimTr.endpos[1] : TMP_AIM_END_Q2[1];
+    const hitZ = aimTr.hit ? aimTr.endpos[2] : TMP_AIM_END_Q2[2];
+    const eyeDist = Math.hypot(hitX - TMP_EYE_Q2[0], hitY - TMP_EYE_Q2[1], hitZ - TMP_EYE_Q2[2]);
+
+    let dirX = fx;
+    let dirY = fy;
+    let dirZ = fz;
+    if (eyeDist > 24) {
+      TMP_MUZZLE_Q2[0] = TMP_EYE_Q2[0] + fx * 18 + rx * 4;
+      TMP_MUZZLE_Q2[1] = TMP_EYE_Q2[1] + fy * 18 + ry * 4;
+      TMP_MUZZLE_Q2[2] = TMP_EYE_Q2[2] + fz * 18 - 2;
+
+      // Mirror server right-hand bunker corner muzzle guard so peeking never clips cover!
+      const muzTr = this.currentCollider.traceRayInto(TMP_EYE_Q2, TMP_MUZZLE_Q2, MASK_SHOT, TMP_TRACE);
+      if (muzTr.hit) {
+        TMP_MUZZLE_Q2[0] = TMP_EYE_Q2[0] + fx * 6;
+        TMP_MUZZLE_Q2[1] = TMP_EYE_Q2[1] + fy * 6;
+        TMP_MUZZLE_Q2[2] = TMP_EYE_Q2[2] + fz * 6;
+      }
+
+      const mdx = hitX - TMP_MUZZLE_Q2[0];
+      const mdy = hitY - TMP_MUZZLE_Q2[1];
+      const mdz = hitZ - TMP_MUZZLE_Q2[2];
+      const mLen = Math.hypot(mdx, mdy, mdz);
+      if (mLen > 1e-3) {
+        dirX = mdx / mLen;
+        dirY = mdy / mLen;
+        dirZ = mdz / mLen;
+      }
+    } else {
+      const safeDist = Math.min(4, eyeDist * 0.5);
+      TMP_MUZZLE_Q2[0] = TMP_EYE_Q2[0] + fx * safeDist;
+      TMP_MUZZLE_Q2[1] = TMP_EYE_Q2[1] + fy * safeDist;
+      TMP_MUZZLE_Q2[2] = TMP_EYE_Q2[2] + fz * safeDist;
+    }
+
+    // Emit crisp cold pneumatic CO2 barrel puff on local marker fire (zero-alloc Q2 burst!)
+    TMP_MUZZLE_DIR_Q2[0] = dirX;
+    TMP_MUZZLE_DIR_Q2[1] = dirY;
+    TMP_MUZZLE_DIR_Q2[2] = dirZ;
+    this.localRapidHeat = Math.min(1, this.localRapidHeat + 0.24);
+    this.vfx.spawnMuzzleCo2(TMP_MUZZLE_Q2, TMP_MUZZLE_DIR_Q2, {
+      isLocal: true,
+      rapidHeat: this.localRapidHeat,
+      co2Percent: me.co2Percent,
+    });
+
+    const isInstagib = this.latestSnap?.mode === 'instagib';
+    const speed = isInstagib ? INSTAGIB_SPEED : prof.baseSpeed * barrel.speedMult * ruleset.ballSpeedMult;
+    const addSpeed = isInstagib ? 0 : ruleset.ballAddPlayerSpeed;
+    const gravity = isInstagib ? INSTAGIB_GRAVITY : ruleset.ballGravity * barrel.gravityMult;
+    const pVz = this.localPmove.onGround && this.localPmove.velocity[2] < 0 ? 0 : this.localPmove.velocity[2];
+    const vx = dirX * speed + this.localPmove.velocity[0] * addSpeed;
+    const vy = dirY * speed + this.localPmove.velocity[1] * addSpeed;
+    const vz = dirZ * speed + pVz * addSpeed;
+
+    // Clamp predicted ball lifetime strictly before BSP wall/bunker impact (zero ghosting!)
+    const leadSec = clampNum((this.net.rttMs + 42) / 1000, 0.055, 0.24);
+    TMP_PRED_END_Q2[0] = TMP_MUZZLE_Q2[0] + vx * leadSec;
+    TMP_PRED_END_Q2[1] = TMP_MUZZLE_Q2[1] + vy * leadSec;
+    TMP_PRED_END_Q2[2] = TMP_MUZZLE_Q2[2] + vz * leadSec - 0.5 * gravity * leadSec * leadSec;
+    const wallTr = this.currentCollider.traceRayInto(TMP_MUZZLE_Q2, TMP_PRED_END_Q2, MASK_SHOT, TMP_TRACE);
+    if (wallTr.startsolid || (wallTr.hit && wallTr.fraction <= 0.02)) {
+      return;
+    }
+    const maxAgeSec = wallTr.hit ? Math.max(0.008, leadSec * wallTr.fraction) : leadSec;
+
+    // Acquire an inactive slot (or recycle oldest active slot) with ZERO allocations
+    let slot = this.localPredBalls[0];
+    let oldestTime = Infinity;
+    for (let i = 0; i < LOCAL_PRED_CAP; i++) {
+      const cand = this.localPredBalls[i];
+      if (!cand.active) {
+        slot = cand;
+        break;
+      }
+      if (cand.spawnPerfMs < oldestTime) {
+        oldestTime = cand.spawnPerfMs;
+        slot = cand;
+      }
+    }
+
+    slot.active = true;
+    slot.spawnPerfMs = nowPerfMs;
+    slot.ox = TMP_MUZZLE_Q2[0];
+    slot.oy = TMP_MUZZLE_Q2[1];
+    slot.oz = TMP_MUZZLE_Q2[2];
+    slot.vx = vx;
+    slot.vy = vy;
+    slot.vz = vz;
+    slot.dirX = dirX;
+    slot.dirY = dirY;
+    slot.dirZ = dirZ;
+    slot.gravity = gravity;
+    slot.color = this.latestSnap?.teamColors[me.team] ?? 'blue';
+    slot.maxAgeSec = maxAgeSec;
+  }
+
+  private retireMatchingPredictedBall(serverOrigin: Vec3, serverVel: Vec3, nowPerfMs: number): void {
+    const vLen = Math.hypot(serverVel[0], serverVel[1], serverVel[2]) || 1;
+    const nvx = serverVel[0] / vLen;
+    const nvy = serverVel[1] / vLen;
+    const nvz = serverVel[2] / vLen;
+
+    let bestSlot: LocalPredictedBall | null = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < LOCAL_PRED_CAP; i++) {
+      const pb = this.localPredBalls[i];
+      if (!pb.active) continue;
+      const ageSec = (nowPerfMs - pb.spawnPerfMs) / 1000;
+      if (ageSec < -0.02 || ageSec > 0.35) continue;
+
+      const dot = pb.dirX * nvx + pb.dirY * nvy + pb.dirZ * nvz;
+      if (dot < 0.72) continue;
+
+      const px = pb.ox + pb.vx * ageSec;
+      const py = pb.oy + pb.vy * ageSec;
+      const pz = pb.oz + pb.vz * ageSec - 0.5 * pb.gravity * ageSec * ageSec;
+      const dist = Math.hypot(px - serverOrigin[0], py - serverOrigin[1], pz - serverOrigin[2]);
+      // Favor close extrapolated match + oldest matching shot in FIFO order
+      const score = dist + pb.spawnPerfMs * 0.02;
+      if (score < bestScore) {
+        bestScore = score;
+        bestSlot = pb;
+      }
+    }
+    if (bestSlot) {
+      bestSlot.active = false;
+    }
+  }
+
+  private retirePredictedBallNearSplat(splatOrigin: Vec3, nowPerfMs: number): void {
+    for (let i = 0; i < LOCAL_PRED_CAP; i++) {
+      const pb = this.localPredBalls[i];
+      if (!pb.active) continue;
+      const ageSec = (nowPerfMs - pb.spawnPerfMs) / 1000;
+      if (ageSec < 0 || ageSec > 0.28) continue;
+      const dx = splatOrigin[0] - pb.ox;
+      const dy = splatOrigin[1] - pb.oy;
+      const dz = splatOrigin[2] - pb.oz;
+      const along = dx * pb.dirX + dy * pb.dirY + dz * pb.dirZ;
+      if (along < -16) continue;
+      const perpX = dx - pb.dirX * along;
+      const perpY = dy - pb.dirY * along;
+      const perpZ = dz - pb.dirZ * along;
+      if (perpX * perpX + perpY * perpY + perpZ * perpZ <= 52 * 52) {
+        pb.active = false;
+        return;
+      }
+    }
+  }
+
+  private getLocalPlayerSnap(snap: WorldSnapshot | null = this.latestSnap): PlayerSnapshot | undefined {
+    if (!snap || !this.playerId) return undefined;
+    const players = snap.players;
+    for (let i = 0; i < players.length; i++) {
+      if (players[i].id === this.playerId) return players[i];
+    }
+    return undefined;
+  }
+
+  private isLocalSpectating(snap: WorldSnapshot | null, me: PlayerSnapshot | undefined): boolean {
+    if (!snap || !me) return false;
+    if (me.spectateMode === 'chase' || me.spectateMode === 'free') return true;
+    return !me.alive && me.respawnMs === 0 && (snap.mode === 'elim' || snap.mode === 'duel');
+  }
+
+  private isCurrentlySpectating(): boolean {
+    if (!this.joinedRoomId || !this.latestSnap) return false;
+    if (this.isIntermissionVoteActive()) return false;
+    return this.isLocalSpectating(this.latestSnap, this.getLocalPlayerSnap(this.latestSnap));
+  }
+
+  private getActiveVoteState(): MapVoteState | null {
+    return this.latestSnap?.voteState ?? this.net.getVoteState();
+  }
+
+  private isIntermissionVoteActive(): boolean {
+    const snap = this.latestSnap;
+    const vote = this.getActiveVoteState();
+    return Boolean(snap?.matchOver && vote?.kind === 'intermission');
+  }
+
+  private isCallvoteActive(): boolean {
+    const vote = this.getActiveVoteState();
+    return Boolean(vote?.kind === 'callvote' && !vote.winnerMap);
+  }
+
+  private castIntermissionVote(mapName: string): void {
+    if (!this.isIntermissionVoteActive()) return;
+    this.localVoteChoice = mapName;
+    this.net.castVote(mapName);
+    this.lastIntermissionDigest = '';
+    this.updateVoteUi(performance.now());
+  }
+
+  private castCallvote(accept: boolean): void {
+    if (!this.isCallvoteActive()) return;
+    this.localCallvoteChoice = accept;
+    this.net.voteYesNo(accept);
+    this.lastCallvoteDigest = '';
+    this.updateVoteUi(performance.now());
+  }
+
+  private getRemainingVoteMs(vote: MapVoteState, nowPerfMs: number): number {
+    if (vote.winnerMap) return 0;
+    const snap = this.latestSnap;
+    if (vote.kind === 'intermission' && snap?.roundState === 'intermission' && snap.roundTimerMs > 0) {
+      return snap.roundTimerMs;
+    }
+    const elapsed = this.voteStateSyncPerfMs > 0 ? Math.max(0, nowPerfMs - this.voteStateSyncPerfMs) : 0;
+    return Math.max(0, vote.remainingMs - elapsed);
+  }
+
+  private updateVoteUi(nowPerfMs: number): void {
+    const lobbyOpen = !this.lobbyEl.classList.contains('hidden');
+    const snap = this.latestSnap;
+    const vote = this.getActiveVoteState();
+
+    const intermissionActive = Boolean(this.joinedRoomId && snap?.matchOver && vote?.kind === 'intermission');
+    if (intermissionActive && !this.wasIntermissionVoteActive) {
+      this.wasIntermissionVoteActive = true;
+      this.localVoteChoice = null;
+      this.mouseDown = false;
+      this.mouse2Down = false;
+      this.jumpQueued = false;
+      this.smokeLatch = false;
+      this.cancelGrenadeCook();
+      if (this.pointerLocked) {
+        this.suppressLobbyOnPointerUnlock = true;
+        document.exitPointerLock?.();
+      }
+    } else if (!intermissionActive && this.wasIntermissionVoteActive) {
+      this.wasIntermissionVoteActive = false;
+      this.suppressLobbyOnPointerUnlock = false;
+      this.localVoteChoice = null;
+    }
+
+    if (intermissionActive && !lobbyOpen && snap && vote) {
+      this.intermissionVoteOverlayEl.classList.remove('hidden');
+      const remMs = this.getRemainingVoteMs(vote, nowPerfMs);
+      const remSec = Math.max(0, Math.ceil(remMs / 1000));
+      let digest = `${vote.reason}|${snap.scores[1]}-${snap.scores[2]}|${remSec}|${vote.winnerMap ?? ''}|${this.localVoteChoice ?? ''}|${vote.voterCount}/${vote.humanCount}|`;
+      for (let i = 0; i < vote.candidates.length; i++) {
+        const c = vote.candidates[i];
+        digest += `${c.mapName}:${c.votes},`;
+      }
+      if (digest !== this.lastIntermissionDigest) {
+        this.lastIntermissionDigest = digest;
+        this.voteWinnerTitleEl.textContent = vote.reason || 'MATCH COMPLETE';
+        const t1Name = snap.teamColors[1].toUpperCase();
+        const t2Name = snap.teamColors[2].toUpperCase();
+        this.voteFinalScoreEl.textContent = `${t1Name} ${snap.scores[1]}  –  ${snap.scores[2]} ${t2Name}  ·  ${snap.mode.toUpperCase()}`;
+        this.voteCountdownEl.textContent = vote.winnerMap
+          ? `LOADING ${vote.winnerMap.toUpperCase()}...`
+          : `NEXT MAP IN ${remSec}s`;
+
+        let totalVotes = 0;
+        for (let i = 0; i < vote.candidates.length; i++) totalVotes += vote.candidates[i].votes;
+        const denom = Math.max(1, totalVotes, vote.humanCount);
+        this.voteTallyMetaEl.textContent =
+          totalVotes === 1 ? '1 vote cast' : `${totalVotes} votes cast`;
+
+        this.voteCandidatesEl.innerHTML = '';
+        const count = Math.min(4, vote.candidates.length);
+        for (let i = 0; i < count; i++) {
+          const cand = vote.candidates[i];
+          const card = document.createElement('button');
+          card.type = 'button';
+          const isChosen = this.localVoteChoice === cand.mapName;
+          const isWinner = vote.winnerMap === cand.mapName;
+          card.className = `vote-map-card${isChosen ? ' voted' : ''}${isWinner ? ' winner' : ''}`;
+
+          const top = document.createElement('div');
+          top.className = 'vote-map-top';
+          const keyBadge = document.createElement('span');
+          keyBadge.className = 'vote-key-badge';
+          keyBadge.textContent = `[${i + 1}]`;
+          const countPill = document.createElement('span');
+          countPill.className = 'vote-count-pill';
+          countPill.textContent = cand.votes === 1 ? '1 vote' : `${cand.votes} votes`;
+          top.appendChild(keyBadge);
+          top.appendChild(countPill);
+
+          const titleEl = document.createElement('div');
+          titleEl.className = 'vote-map-title';
+          titleEl.textContent = cand.title || cand.mapName;
+
+          const slugEl = document.createElement('div');
+          slugEl.className = 'vote-map-slug';
+          slugEl.textContent = cand.mode ? `${cand.mapName} · ${cand.mode.toUpperCase()}` : cand.mapName;
+
+          const track = document.createElement('div');
+          track.className = 'vote-bar-track';
+          const fill = document.createElement('div');
+          fill.className = 'vote-bar-fill';
+          const pct = totalVotes > 0 ? Math.min(100, Math.round((cand.votes / denom) * 100)) : 0;
+          fill.style.width = `${pct}%`;
+          track.appendChild(fill);
+
+          card.appendChild(top);
+          card.appendChild(titleEl);
+          card.appendChild(slugEl);
+          card.appendChild(track);
+          card.addEventListener('click', () => this.castIntermissionVote(cand.mapName));
+          this.voteCandidatesEl.appendChild(card);
+        }
+      }
+    } else if (!this.intermissionVoteOverlayEl.classList.contains('hidden')) {
+      this.intermissionVoteOverlayEl.classList.add('hidden');
+      this.lastIntermissionDigest = '';
+    }
+
+    const callvoteActive = Boolean(this.joinedRoomId && vote?.kind === 'callvote' && !vote.winnerMap && !lobbyOpen);
+    if (callvoteActive && vote) {
+      const key = `${vote.reason}|${vote.callvoteKind ?? ''}|${vote.callvoteValue ?? ''}`;
+      if (key !== this.activeCallvoteKey) {
+        this.activeCallvoteKey = key;
+        this.localCallvoteChoice = null;
+      }
+      const yesVotes = vote.candidates[0]?.votes ?? 0;
+      const noVotes = vote.candidates[1]?.votes ?? 0;
+      const secs = Math.max(0, Math.ceil(this.getRemainingVoteMs(vote, nowPerfMs) / 1000));
+      const cvDigest = `${key}|${yesVotes}|${noVotes}|${secs}|${String(this.localCallvoteChoice)}`;
+      if (cvDigest !== this.lastCallvoteDigest) {
+        this.lastCallvoteDigest = cvDigest;
+        this.callvoteTextEl.textContent = `VOTE: ${vote.reason} · YES ${yesVotes} / NO ${noVotes} · ${secs}s · [F5] YES · [F6] NO`;
+        this.callvoteYesBtn.classList.toggle('chosen', this.localCallvoteChoice === true);
+        this.callvoteNoBtn.classList.toggle('chosen', this.localCallvoteChoice === false);
+      }
+      this.callvoteBannerEl.classList.remove('hidden');
+    } else {
+      if (this.activeCallvoteKey) {
+        this.activeCallvoteKey = '';
+        this.localCallvoteChoice = null;
+      }
+      if (!this.callvoteBannerEl.classList.contains('hidden')) {
+        this.callvoteBannerEl.classList.add('hidden');
+        this.lastCallvoteDigest = '';
+      }
+    }
+  }
+
+  private resolveChaseTarget(snap: WorldSnapshot, me: PlayerSnapshot): PlayerSnapshot | null {
+    const players = snap.players;
+    if (me.spectateTargetId) {
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (p.id === me.spectateTargetId && p.alive && p.id !== me.id) return p;
+      }
+    }
+    if (this.lastChaseTargetId) {
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (p.id === this.lastChaseTargetId && p.alive && p.id !== me.id) return p;
+      }
+    }
+    let fallback: PlayerSnapshot | null = null;
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (!p.alive || p.id === me.id) continue;
+      if (p.team === me.team) return p;
+      if (!fallback) fallback = p;
+    }
+    return fallback;
+  }
+
+  private sampleRemoteAtTime(rem: RemoteInterp, renderTimeMs: number, out: RemotePoseScratch): void {
+    const sArr = rem.samples;
+    const head = rem.sampleHead;
+    const count = rem.sampleCount;
+    let a = sArr[head];
+    let b = sArr[(head + count - 1) % REMOTE_RING_CAP];
+    if (renderTimeMs <= a.timeMs) {
+      b = a;
+    } else if (renderTimeMs >= b.timeMs) {
+      a = b;
+    } else {
+      for (let i = count - 1; i >= 1; i--) {
+        const prev = sArr[(head + i - 1) % REMOTE_RING_CAP];
+        if (prev.timeMs <= renderTimeMs) {
+          a = prev;
+          b = sArr[(head + i) % REMOTE_RING_CAP];
+          break;
+        }
+      }
+    }
+    const span = b.timeMs - a.timeMs;
+    const f = span > 0.1 ? Math.max(0, Math.min(1, (renderTimeMs - a.timeMs) / span)) : 1;
+    out.x = a.x + (b.x - a.x) * f;
+    out.y = a.y + (b.y - a.y) * f;
+    out.z = a.z + (b.z - a.z) * f;
+    let dyaw = b.yaw - a.yaw;
+    while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+    while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+    out.yaw = a.yaw + dyaw * f;
+    out.pitch = a.pitch + (b.pitch - a.pitch) * f;
+  }
+
+  private updateSpectateBanner(
+    visible: boolean,
+    mode: 'chase' | 'free',
+    pillText: string,
+    bodyText: string,
+    accentColor: string,
+  ): void {
+    if (!visible) {
+      if (this.lastSpectateBannerDigest !== 'hidden') {
+        this.lastSpectateBannerDigest = 'hidden';
+        this.spectateBannerEl.classList.add('hidden');
+      }
+      return;
+    }
+    const digest = `${mode}|${pillText}|${bodyText}|${accentColor}`;
+    if (digest === this.lastSpectateBannerDigest) return;
+    this.lastSpectateBannerDigest = digest;
+    this.spectateBannerEl.classList.remove('hidden');
+    this.spectateBannerEl.classList.toggle('free-mode', mode === 'free');
+    this.spectateBannerEl.style.borderLeftColor = accentColor;
+    this.spectateModePillEl.textContent = pillText;
+    this.spectateTextEl.textContent = bodyText;
+  }
+
+  private syncPlatTargets(plats: readonly PlatSnapshot[] | undefined, nowPerfMs: number): void {
+    const count = plats ? plats.length : 0;
+    if (count === 0) {
+      this.interpPlats.length = 0;
+      return;
+    }
+    this.prevPlatSnapAtPerfMs = this.currPlatSnapAtPerfMs > 0 ? this.currPlatSnapAtPerfMs : nowPerfMs - 15.625;
+    this.currPlatSnapAtPerfMs = nowPerfMs;
+
+    while (this.platTracks.length < count) {
+      this.platTracks.push({
+        prevZ: 0,
+        nextZ: 0,
+        snap: {
+          id: '',
+          modelIndex: 0,
+          origin: [0, 0, 0],
+          mins: [0, 0, 0],
+          maxs: [0, 0, 0],
+          zOffset: 0,
+          state: 'bottom',
+        },
+      });
+    }
+
+    this.interpPlats.length = count;
+    for (let i = 0; i < count; i++) {
+      const src = plats![i];
+      const tr = this.platTracks[i];
+      const dst = tr.snap;
+      const samePlat = dst.modelIndex === src.modelIndex && dst.id === src.id;
+      tr.prevZ = samePlat ? tr.nextZ : src.zOffset;
+      tr.nextZ = src.zOffset;
+      dst.id = src.id;
+      dst.modelIndex = src.modelIndex;
+      dst.state = src.state;
+      dst.zOffset = src.zOffset;
+      dst.origin[0] = src.origin[0];
+      dst.origin[1] = src.origin[1];
+      dst.origin[2] = src.origin[2];
+      dst.mins[0] = src.mins[0];
+      dst.mins[1] = src.mins[1];
+      dst.mins[2] = src.mins[2];
+      dst.maxs[0] = src.maxs[0];
+      dst.maxs[1] = src.maxs[1];
+      dst.maxs[2] = src.maxs[2];
+      this.interpPlats[i] = dst;
+    }
+  }
+
+  private updateInterpolatedPlats(nowPerfMs: number): void {
+    const scene = this.worldScene;
+    if (!scene) return;
+    const count = this.interpPlats.length;
+    if (count === 0) {
+      scene.updatePlats(this.latestSnap?.plats);
+      return;
+    }
+    const spanMs = clampNum(this.currPlatSnapAtPerfMs - this.prevPlatSnapAtPerfMs, 10, 64);
+    const interpAlpha = clampNum((nowPerfMs - this.currPlatSnapAtPerfMs) / spanMs, 0, 1);
+    for (let i = 0; i < count; i++) {
+      const tr = this.platTracks[i];
+      tr.snap.zOffset = tr.prevZ + (tr.nextZ - tr.prevZ) * interpAlpha;
+    }
+    scene.updatePlats(this.interpPlats);
+  }
+
+  private bindInputEvents(): void {
+    document.addEventListener('pointerlockchange', () => {
+      this.pointerLocked = document.pointerLockElement === this.canvas;
+      if (!this.pointerLocked && this.joinedRoomId) {
+        this.mouseDown = false;
+        this.mouse2Down = false;
+        this.jumpQueued = false;
+        this.smokeLatch = false;
+        this.cancelGrenadeCook();
+        if (
+          this.suppressLobbyOnPointerUnlock ||
+          this.isIntermissionVoteActive() ||
+          this.dp2Console.isOpen() ||
+          this.demoStudio.isReplaying()
+        ) {
+          this.suppressLobbyOnPointerUnlock = false;
+        } else {
+          this.lobbyEl.classList.remove('hidden');
+          this.renderRoomsListIfDirty();
+        }
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      this.mouseDown = false;
+      this.mouse2Down = false;
+      this.jumpQueued = false;
+      this.smokeLatch = false;
+      this.keys.clear();
+      this.cancelGrenadeCook();
+    });
+
+    // Classic Q2 Mouse2 (+jump) / Spectator Prev: suppress browser right-click context menu on canvas
+    this.canvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+    });
+
+    this.canvas.addEventListener('mousedown', (e) => {
+      if (this.dp2Console.isOpen() || this.demoStudio.isReplaying()) return;
+      const inMatchCanvas = Boolean(
+        this.joinedRoomId && this.lobbyEl.classList.contains('hidden') && !this.isIntermissionVoteActive(),
+      );
+      if (inMatchCanvas && this.isCurrentlySpectating()) {
+        if (e.button === 0) {
+          this.sound.unlock();
+          this.net.cycleSpectate(1);
+        } else if (e.button === 2) {
+          e.preventDefault();
+          this.sound.unlock();
+          this.net.cycleSpectate(-1);
+        }
+        return;
+      }
+
+      if (e.button === 0) {
+        if (!this.pointerLocked && inMatchCanvas) {
+          this.requestRawPointerLock();
+        }
+        this.sound.unlock();
+        this.mouseDown = true;
+      } else if (e.button === 2) {
+        e.preventDefault();
+        if (inMatchCanvas) {
+          this.sound.unlock();
+          this.mouse2Down = true;
+          this.jumpQueued = true;
+        }
+      }
+    });
+
+    window.addEventListener('mouseup', (e) => {
+      if (e.button === 0) {
+        this.mouseDown = false;
+      } else if (e.button === 2) {
+        this.mouse2Down = false;
+        if (!this.keys.has('Space')) {
+          this.jumpReleasedSinceTick = true;
+        }
+      }
+    });
+
+    // High-polling 1000Hz-8000Hz gaming mouse support via pointerrawupdate + getCoalescedEvents!
+    if ('onpointerrawupdate' in window) {
+      window.addEventListener('pointerrawupdate', (ev) => {
+        if (!this.pointerLocked || this.dp2Console.isOpen()) return;
+        this.usingRawPointer = true;
+        const pe = ev as PointerEvent;
+        const coalesced = pe.getCoalescedEvents?.();
+        if (coalesced && coalesced.length > 0) {
+          let dx = 0;
+          let dy = 0;
+          for (let i = 0; i < coalesced.length; i++) {
+            dx += coalesced[i].movementX;
+            dy += coalesced[i].movementY;
+          }
+          this.applyMouseDelta(dx, dy);
+        } else {
+          this.applyMouseDelta(pe.movementX, pe.movementY);
+        }
+      });
+    }
+
+    window.addEventListener('mousemove', (e) => {
+      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen()) return;
+      this.applyMouseDelta(e.movementX, e.movementY);
+    });
+
+    // Classic Q2 MWheelDown = crisp +jump (zero debounce!), MWheelUp = debounced marker cycle
+    window.addEventListener(
+      'wheel',
+      (e) => {
+        if (!this.pointerLocked || !this.joinedRoomId || this.dp2Console.isOpen() || this.demoStudio.isReplaying()) return;
+        e.preventDefault();
+        if (e.deltaY > 0) {
+          this.jumpQueued = true;
+          return;
+        }
+        if (e.deltaY < 0) {
+          const now = performance.now();
+          if (now - this.lastWheelSwitchMs < 130) return;
+          this.lastWheelSwitchMs = now;
+          const curIdx = QUICK_SLOTS.indexOf(this.activeMarker);
+          const nextIdx = (curIdx < 0 ? 0 : curIdx + 1) % QUICK_SLOTS.length;
+          this.selectMarker(QUICK_SLOTS[nextIdx]);
+        }
+      },
+      { passive: false },
+    );
+
+    window.addEventListener('keydown', (e) => {
+      if (this.dp2Console.isOpen()) return;
+      if (document.activeElement === this.nameInput) return;
+      if (e.code === 'F7') {
+        e.preventDefault();
+        if (!e.repeat) {
+          const bytes = this.demoStudio.captureHighlight(15);
+          if (bytes) {
+            this.lastDemoBytes = bytes;
+            this.demoStudio.downloadDemo(bytes);
+            this.showStudioToast('15s HIGHLIGHT SAVED (.dp3demo)!', 2400);
+          } else {
+            this.showStudioToast('HIGHLIGHT BUFFER EMPTY — PLAY A FEW SECONDS FIRST', 1800);
+          }
+        }
+        return;
+      }
+      if (this.captureStudio.handleKeyDown(e, this.canvas, this.loadedMapName || 'pbcup')) {
+        return;
+      }
+      if (this.demoStudio.isReplaying()) return;
+      this.keys.add(e.code);
+
+      if (e.code === 'Space') {
+        if (this.joinedRoomId && this.lobbyEl.classList.contains('hidden')) {
+          e.preventDefault();
+          if (this.isCurrentlySpectating()) {
+            if (!e.repeat) {
+              const curMode = this.getLocalPlayerSnap()?.spectateMode;
+              this.net.setSpectateMode(curMode === 'free' ? 'chase' : 'free');
+            }
+            return;
+          }
+        }
+        if (!e.repeat) {
+          this.jumpQueued = true;
+        }
+      } else if (
+        e.code === 'KeyV' &&
+        !e.repeat &&
+        this.joinedRoomId &&
+        this.lobbyEl.classList.contains('hidden') &&
+        this.isCurrentlySpectating()
+      ) {
+        this.chasePov = this.chasePov === 'third' ? 'first' : 'third';
+        this.lastSpectateBannerDigest = '';
+      } else if (
+        e.code === 'KeyK' &&
+        !e.repeat &&
+        this.joinedRoomId &&
+        this.lobbyEl.classList.contains('hidden') &&
+        !this.isIntermissionVoteActive()
+      ) {
+        const me = this.getLocalPlayerSnap();
+        if (me) {
+          const isManualOrSpec = me.spectateMode === 'chase' || me.spectateMode === 'free';
+          this.net.setSpectateMode(isManualOrSpec ? 'none' : 'chase');
+        }
+      } else if (e.code === 'F5' && this.isCallvoteActive()) {
+        e.preventDefault();
+        this.castCallvote(true);
+      } else if (e.code === 'F6' && this.isCallvoteActive()) {
+        e.preventDefault();
+        this.castCallvote(false);
+      } else if (e.code === 'Tab') {
+        e.preventDefault();
+        if (this.joinedRoomId) this.scoreboardEl.classList.remove('hidden');
+      } else if (e.code === 'KeyM' && this.joinedRoomId) {
+        if (this.lobbyEl.classList.contains('hidden')) {
+          this.cancelGrenadeCook();
+          document.exitPointerLock?.();
+          this.lobbyEl.classList.remove('hidden');
+          this.renderRoomsListIfDirty();
+        } else {
+          this.lobbyEl.classList.add('hidden');
+          if (!this.isIntermissionVoteActive()) {
+            this.requestRawPointerLock();
+          }
+        }
+      } else if (e.code === 'KeyR' && !e.repeat && this.joinedRoomId && this.lobbyEl.classList.contains('hidden')) {
+        if (this.lastAliveState) {
+          this.visor.triggerWipe();
+          this.fpRig.triggerVisorWipe?.();
+        }
+      } else if (
+        e.code === 'KeyG' &&
+        !e.repeat &&
+        this.joinedRoomId &&
+        this.lobbyEl.classList.contains('hidden') &&
+        !this.isIntermissionVoteActive()
+      ) {
+        if (this.lastAliveState && this.localGrenadeEstimate > 0) {
+          if (RULESET_PRESETS[this.roomSettings.ruleset].cookableBankGrenades) {
+            this.grenadeCooking = true;
+            this.grenadeCookStartMs = performance.now();
+          } else {
+            this.pendingGrenadeThrow = true;
+            this.pendingGrenadeCookMs = 0;
+          }
+        }
+      } else if (
+        e.code === 'KeyH' &&
+        !e.repeat &&
+        this.joinedRoomId &&
+        this.lobbyEl.classList.contains('hidden') &&
+        !this.isIntermissionVoteActive()
+      ) {
+        const smokeEnabled = this.roomSettings.smokeGrenadesEnabled !== false;
+        if (this.lastAliveState && smokeEnabled && this.localSmokeEstimate > 0) {
+          this.smokeLatch = true;
+        }
+      } else if (e.code === 'F2') {
+        e.preventDefault();
+        const next = this.engine.togglePreset();
+        this.settings.preset = next;
+        this.syncVisualQualityPresets(next);
+        this.syncPresetButtons(next);
+        this.syncPresetHeaderLabel();
+        this.dp2Console.cvars.set('r_preset', next, { silent: true });
+        this.dp2Console.cvars.set('r_gtao', this.engine.gtaoEnabled, { silent: true });
+        saveSettings(this.settings);
+      } else if (e.code === 'F3') {
+        e.preventDefault();
+        this.engine.toggleGtao();
+        this.settings.preset = this.engine.preset;
+        this.syncVisualQualityPresets(this.engine.preset);
+        this.syncPresetButtons(this.engine.preset);
+        this.syncPresetHeaderLabel();
+        this.dp2Console.cvars.set('r_preset', this.engine.preset, { silent: true });
+        this.dp2Console.cvars.set('r_gtao', this.engine.gtaoEnabled, { silent: true });
+        saveSettings(this.settings);
+      } else if (e.code === 'F4') {
+        e.preventDefault();
+        this.settings.showGraph = !this.settings.showGraph;
+        this.frametimeWrap.classList.toggle('hidden', !this.settings.showGraph);
+        this.dp2Console.cvars.set('cl_showfps', this.settings.showGraph, { silent: true });
+        saveSettings(this.settings);
+      } else if (
+        e.code === 'Digit1' ||
+        e.code === 'Digit2' ||
+        e.code === 'Digit3' ||
+        e.code === 'Digit4'
+      ) {
+        const idx = e.code.charCodeAt(5) - 49;
+        if (this.isIntermissionVoteActive() && this.lobbyEl.classList.contains('hidden')) {
+          const cand = this.getActiveVoteState()?.candidates[idx];
+          if (cand) {
+            e.preventDefault();
+            this.castIntermissionVote(cand.mapName);
+          }
+          return;
+        }
+        this.selectMarker(QUICK_SLOTS[idx]);
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (this.dp2Console.isOpen()) return;
+      this.keys.delete(e.code);
+      if (e.code === 'Space' && !this.mouse2Down) {
+        this.jumpReleasedSinceTick = true;
+      } else if (e.code === 'KeyG' && this.grenadeCooking) {
+        const heldMs = performance.now() - this.grenadeCookStartMs;
+        this.grenadeCooking = false;
+        this.hideGrenadeCookHud();
+        this.pendingGrenadeThrow = true;
+        this.pendingGrenadeCookMs = heldMs < 90 ? 0 : clampNum(Math.round(heldMs), 0, GRENADE_MAX_COOK_MS);
+      } else if (e.code === 'Tab') {
+        this.scoreboardEl.classList.add('hidden');
+      }
+    });
+  }
+
+  private selectMarker(marker: MarkerId): void {
+    if (this.latestSnap?.mode === 'instagib' && marker !== 'pgp') {
+      return;
+    }
+    const changed = marker !== this.activeMarker;
+    this.activeMarker = marker;
+    this.fpRig.setMarker(marker, this.activeBarrel);
+    if (changed) {
+      this.sound.playMarkerEquip(marker);
+    }
+    this.net.send({ type: 'switch_marker', marker });
+    for (let i = 0; i < this.slotButtons.length; i++) {
+      const btn = this.slotButtons[i];
+      btn.classList.toggle('active', btn.getAttribute('data-marker') === marker);
+    }
+  }
+
+  private triggerHitMarker(nowPerfMs = performance.now(), isElimination = true): void {
+    this.lastHitConfirmPerfMs = nowPerfMs;
+    const teamColor = this.fpTeamColor ?? 'blue';
+    this.combatFeedback.recordTag(teamColor, isElimination, nowPerfMs);
+    this.sound.playHitConfirm(true);
+  }
+
+  private async ensureMapLoaded(mapName: string, source: 'bsp' | 'builtin'): Promise<void> {
+    if (this.loadedMapName === mapName && this.currentMap) return;
+    this.loadedMapName = mapName;
+    const tStart = performance.now();
+    this.statusLine.textContent = `Streaming ${mapName} into WebGPU PBR pipeline...`;
+
+    let mapData: BspMapData;
+    let matLookup: Record<string, BspMaterialDef> = {};
+    const entry = this.catalog.find(c => c.name === mapName);
+    const assets = entry?.assets;
+    let entText: string | undefined;
+
+    if (source === 'bsp') {
+      try {
+        const [bspResp, globalMatResp, mapMatResp, entResp] = await Promise.all([
+          fetch(`/assets/pball/maps/${mapName}.bsp`),
+          assets?.globalMaterials !== false ? fetch('/assets/pball/materials/pball.mat') : null,
+          entry?.hasRemasteredMat ? fetch(`/assets/pball/maps/${mapName}.mat`) : null,
+          assets?.entityOverlay ? fetch(`/assets/pball/maps/ent/${mapName}.ent`) : null,
+        ]);
+        if (!bspResp.ok) throw new Error('BSP HTTP ' + bspResp.status);
+        const bspBytes = new Uint8Array(await bspResp.arrayBuffer());
+        entText = entResp?.ok ? await entResp.text() : undefined;
+        mapData = parseBsp(bspBytes, mapName, entText);
+
+        if (globalMatResp?.ok) {
+          matLookup = { ...matLookup, ...parseMatFile(await globalMatResp.text()) };
+        }
+        if (mapMatResp?.ok) {
+          matLookup = { ...matLookup, ...parseMatFile(await mapMatResp.text()) };
+        }
+      } catch {
+        mapData = buildBuiltinSpeedballMap();
+      }
+    } else {
+      mapData = buildBuiltinSpeedballMap();
+    }
+
+    if (this.loadedMapName !== mapName) return;
+    this.currentMap = mapData;
+    this.currentCollider = new BspCollider(mapData);
+    this.mapSurface = inferSurfaceForMap(mapData.name);
+    this.predictedStep = 0;
+    this.clearLocalPredictedBalls();
+    this.visor.clear();
+    this.engine.setUnderwaterState(false);
+    this.cancelGrenadeCook();
+
+    if (this.mapGroup) {
+      this.engine.scene.remove(this.mapGroup);
+      this.mapGroup = null;
+    }
+    this.worldScene = null;
+    this.platTracks.length = 0;
+    this.interpPlats.length = 0;
+    this.vfx.clearSplats();
+    for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
+    this.flagMeshes.clear();
+
+    // Instant non-blocking BSP mesh attach + immediate static shadow bake!
+    this.assetLoader.setRetailTextures(assets?.retailTextures);
+    const built = buildBspSceneInstant(mapData, this.assetLoader, matLookup);
+    this.worldScene = built;
+    const builtAtlas = (built as { lightmapAtlas?: LightmapAtlasLookup | null }).lightmapAtlas ?? null;
+    this.vfx.setMap(mapData, builtAtlas);
+    this.vfx.setSmokeActorIrradiance(built.actorIrradiance ?? null);
+    this.pickups.setMap(mapData, this.currentCollider);
+    this.syncVisualQualityPresets(this.engine.preset);
+    this.lobbyDirector.reset();
+    this.mapGroup = built.group;
+    this.engine.scene.add(built.group);
+    this.engine.configureLightingForMap(mapData, null);
+    this.engine.bakeStaticShadows();
+    this.sound.setMapAmbience(mapData.name, entText);
+
+    const firstFrameMs = Math.round(performance.now() - tStart);
+    this.statusLine.textContent = `${mapData.title} live in ${firstFrameMs}ms (${built.drawCalls} draw calls) — streaming HD PBR...`;
+
+    // Stream 6-face DP3 skybox & HD Worker PBR textures concurrently in background (0ms frame stall!)
+    const skyCandidate = entry?.recommendedSky ?? mapData.sky;
+    const skyPromise =
+      mapData.source === 'bsp'
+        ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
+            if (this.loadedMapName === mapName && skyCube) {
+              this.engine.configureLightingForMap(mapData, skyCube);
+            }
+          })
+        : Promise.resolve();
+
+    void Promise.all([built.streamingDone, skyPromise]).then(() => {
+      if (this.loadedMapName !== mapName) return;
+      const totalMs = Math.round(performance.now() - tStart);
+      this.engine.bakeStaticShadows();
+      this.statusLine.textContent = `${mapData.title} HD PBR ready (${totalMs}ms, ${built.drawCalls} world calls, ${mapData.brushes.length} brushes)`;
+    });
+  }
+
+  private pushRemoteSample(
+    rem: RemoteInterp,
+    timeMs: number,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    pitch: number,
+  ): void {
+    const idx = (rem.sampleHead + rem.sampleCount) % REMOTE_RING_CAP;
+    if (rem.sampleCount < REMOTE_RING_CAP) {
+      rem.sampleCount++;
+    } else {
+      rem.sampleHead = (rem.sampleHead + 1) % REMOTE_RING_CAP;
+    }
+    const slot = rem.samples[idx];
+    slot.timeMs = timeMs;
+    slot.x = x;
+    slot.y = y;
+    slot.z = z;
+    slot.yaw = yaw;
+    slot.pitch = pitch;
+  }
+
+  private onSnapshot(snap: WorldSnapshot): void {
+    const now = performance.now();
+    this.demoStudio.pushLiveSnapshot(snap, now);
+    this.latestSnap = snap;
+    this.lastSnapAtPerfMs = now;
+    if (this.demoStudio.isReplaying()) {
+      return;
+    }
+    if (snap.rooms.length > 0) {
+      this.rooms = snap.rooms;
+      this.renderRoomsListIfDirty();
+    }
+    if (snap.settings) {
+      this.applyAuthoritativeRoomSettings(snap.settings);
+    }
+    this.syncPlatTargets(snap.plats, now);
+
+    if (snap.mapName !== this.loadedMapName) {
+      const cat = this.catalog.find((m) => m.name === snap.mapName);
+      void this.ensureMapLoaded(snap.mapName, cat?.source ?? 'builtin');
+    }
+
+    let mySnap: PlayerSnapshot | undefined;
+    for (let i = 0; i < snap.players.length; i++) {
+      if (snap.players[i].id === this.playerId) {
+        mySnap = snap.players[i];
+        break;
+      }
+    }
+
+    // Authoritative grenade events: detonate pop, bounce clink, and DP2 smoke deploy burst!
+    let detonatedThisSnap = false;
+    if (snap.grenadeEvents && snap.grenadeEvents.length > 0) {
+      for (let i = 0; i < snap.grenadeEvents.length; i++) {
+        const ev = snap.grenadeEvents[i];
+        q2ToThreeInto(ev.origin, TMP_SPLAT_POS);
+        if (ev.kind === 'detonate') {
+          detonatedThisSnap = true;
+          this.vfx.spawnGrenadeBurst(ev.origin, ev.color);
+          this.sound.playGrenadePop(TMP_SPLAT_POS);
+        } else if (ev.kind === 'bounce') {
+          this.sound.playGrenadeBounce(TMP_SPLAT_POS);
+        } else if (ev.kind === 'smoke_deploy') {
+          this.vfx.spawnSmokeDeployBurst(ev.origin, ev.color);
+          this.sound.playGrenadeBounce?.(TMP_SPLAT_POS);
+        }
+      }
+    }
+
+    (this.sound as SoundEngine & {
+      playBallistics?: (snap: WorldSnapshot, localPlayerId: string | null, alive: boolean) => void;
+    }).playBallistics?.(snap, this.playerId, !!mySnap?.alive);
+
+    // Apply paint splats + grenade burst fallback + instant 0ms hit-confirm + jersey paint hits + 3D HRTF audio
+    for (let i = 0; i < snap.splats.length; i++) {
+      const sp = snap.splats[i];
+      this.vfx.addSplat(sp);
+      q2ToThreeInto(sp.origin, TMP_SPLAT_POS);
+
+      if (sp.grenadeBurst && !detonatedThisSnap) {
+        this.vfx.spawnGrenadeBurst(sp.origin, sp.color);
+        this.sound.playGrenadePop(TMP_SPLAT_POS);
+      }
+      if (sp.hitPlayerId) {
+        if (sp.hitPlayerId === this.playerId) {
+          this.visor.addSplash(sp.color);
+        } else {
+          const hitRem = this.remotes.get(sp.hitPlayerId);
+          if (hitRem) {
+            q2ToThreeInto(sp.origin, TMP_POS);
+            hitRem.rig.root.updateMatrixWorld(false);
+            hitRem.rig.root.worldToLocal(TMP_POS);
+            hitRem.rig.addPaintHit?.(TMP_POS, sp.color);
+          }
+        }
+      }
+      if (sp.hitPlayerId && sp.shooterId === this.playerId && sp.hitPlayerId !== this.playerId) {
+        this.triggerHitMarker(now);
+      }
+      if (sp.shooterId === this.playerId && !sp.grenadeBurst) {
+        this.retirePredictedBallNearSplat(sp.origin, now);
+      }
+
+      const distM = mySnap
+        ? Math.hypot(
+            sp.origin[0] - mySnap.origin[0],
+            sp.origin[1] - mySnap.origin[1],
+            sp.origin[2] - mySnap.origin[2],
+          ) / 32
+        : 8;
+      this.sound.playSplat(Boolean(sp.hitPlayerId), distM, TMP_SPLAT_POS, sp.surface);
+    }
+
+    // Emit remote cold CO2 barrel vapor puffs from authoritative shotEvents (capped at 4/snap)
+    let remoteCo2Puffs = 0;
+    if (snap.shotEvents && snap.shotEvents.length > 0) {
+      for (let i = 0; i < snap.shotEvents.length && remoteCo2Puffs < 4; i++) {
+        const se = snap.shotEvents[i];
+        if (se.shooterId === this.playerId) continue;
+        this.vfx.spawnMuzzleCo2(se.origin, se.dir, { isLocal: false });
+        remoteCo2Puffs++;
+      }
+    }
+
+    // Detect newly spawned remote shots (legacy 3D HRTF audio + 3P recoil + CO2 fallback) & retire matching local predicted balls!
+    this.currProjIds.clear();
+    let remoteShotsPlayed = 0;
+    for (let i = 0; i < snap.projectiles.length; i++) {
+      const pr = snap.projectiles[i];
+      this.currProjIds.add(pr.id);
+      if (pr.kind === 'grenade' || pr.kind === 'smoke' || this.prevProjIds.has(pr.id)) continue;
+
+      if (pr.ownerId === this.playerId) {
+        this.retireMatchingPredictedBall(pr.origin, pr.velocity, now);
+      } else {
+        const rem = this.remotes.get(pr.ownerId);
+        if (rem) {
+          rem.rig.triggerRecoil?.(MARKER_PROFILES[rem.marker].recoilKick);
+        }
+        if (snap.shotEvents === undefined && remoteCo2Puffs < 3) {
+          const vLen = Math.hypot(pr.velocity[0], pr.velocity[1], pr.velocity[2]) || 1;
+          TMP_REMOTE_DIR_Q2[0] = pr.velocity[0] / vLen;
+          TMP_REMOTE_DIR_Q2[1] = pr.velocity[1] / vLen;
+          TMP_REMOTE_DIR_Q2[2] = pr.velocity[2] / vLen;
+          this.vfx.spawnMuzzleCo2(pr.origin, TMP_REMOTE_DIR_Q2, { isLocal: false });
+          remoteCo2Puffs++;
+        }
+        if (snap.shotEvents === undefined && remoteShotsPlayed < 3) {
+          q2ToThreeInto(pr.origin, TMP_SPLAT_POS);
+          this.sound.playMarkerShot(rem?.marker ?? 'autococker', 0.26, TMP_SPLAT_POS);
+          remoteShotsPlayed++;
+        }
+      }
+    }
+    const swapSet = this.prevProjIds;
+    this.prevProjIds = this.currProjIds;
+    this.currProjIds = swapSet;
+
+    // Reconcile local player prediction cleanly against authoritative 64Hz server (ZERO alloc!)
+    if (mySnap && this.currentCollider) {
+      const myTeamColor = snap.teamColors[mySnap.team];
+      if (myTeamColor !== this.fpTeamColor) {
+        this.fpTeamColor = myTeamColor;
+        this.fpRig.setTeamColor?.(myTeamColor);
+      }
+
+      if (this.lastRoundNumber > 0 && snap.roundNumber !== this.lastRoundNumber) {
+        this.needsSpawnYawSync = true;
+        this.visor.clear();
+        this.combatFeedback.resetStreak();
+        this.cameraJuice.resetSprings();
+        this.cancelGrenadeCook();
+        this.smokeLatch = false;
+        this.predictedStep = 0;
+        this.clearLocalPredictedBalls();
+      }
+      this.lastRoundNumber = snap.roundNumber;
+
+      // Backup hit-marker trigger if kill counter increments without a matching shooterId splat
+      if (this.lastMyKills >= 0 && mySnap.kills > this.lastMyKills && now - this.lastHitConfirmPerfMs > 180) {
+        this.triggerHitMarker(now, true);
+      }
+      this.lastMyKills = mySnap.kills;
+
+      const justRespawned = mySnap.alive && !this.lastAliveState;
+      const justEliminated = !mySnap.alive && this.lastAliveState;
+      if (justEliminated) {
+        this.combatFeedback.resetStreak();
+        this.cameraJuice.resetSprings();
+      }
+      if (justRespawned) {
+        this.needsSpawnYawSync = true;
+        this.visor.clear();
+        this.combatFeedback.resetStreak();
+        this.cameraJuice.resetSprings();
+        this.cancelGrenadeCook();
+        this.smokeLatch = false;
+        this.lastChaseTargetId = null;
+        this.chaseCamInitialized = false;
+        this.freeCamActive = false;
+        this.predictedStep = 0;
+        this.localStrideDist = 0;
+        this.prevLocalAirVz = 0;
+        this.prevLocalVelQ2[0] = mySnap.velocity[0];
+        this.prevLocalVelQ2[1] = mySnap.velocity[1];
+        this.prevLocalVelQ2[2] = mySnap.velocity[2];
+        this.clearLocalPredictedBalls();
+        this.localGrenadeEstimate = typeof mySnap.grenades === 'number' ? mySnap.grenades : 2;
+        this.localSmokeEstimate =
+          typeof mySnap.smokeGrenades === 'number'
+            ? mySnap.smokeGrenades
+            : this.roomSettings.smokeGrenadesEnabled === false
+              ? 0
+              : 1;
+      }
+      this.lastAliveState = mySnap.alive;
+      if (typeof mySnap.grenades === 'number') {
+        this.localGrenadeEstimate = mySnap.grenades;
+      }
+      if (typeof mySnap.smokeGrenades === 'number') {
+        this.localSmokeEstimate = mySnap.smokeGrenades;
+      }
+
+      if (!mySnap.alive) {
+        this.cancelGrenadeCook();
+        this.smokeLatch = false;
+        this.predictedStep = 0;
+        this.localPmove.origin[0] = mySnap.origin[0];
+        this.localPmove.origin[1] = mySnap.origin[1];
+        this.localPmove.origin[2] = mySnap.origin[2];
+        this.localPmove.velocity[0] = 0;
+        this.localPmove.velocity[1] = 0;
+        this.localPmove.velocity[2] = 0;
+        this.localPmove.onGround = mySnap.onGround ?? false;
+        this.localPmove.jumpHeld = false;
+        this.localPmove.rampSliding = false;
+        this.localPmove.crouchSliding = false;
+        this.localPmove.stepDeltaZ = 0;
+        this.inputRingCount = 0;
+      } else if (this.needsSpawnYawSync) {
+        // Sync initial spawn / respawn / map-change view straight downfield (never clobbers live mouse look!)
+        this.yaw = mySnap.yaw;
+        this.pitch = 0;
+        this.needsSpawnYawSync = false;
+        this.inputRingCount = 0;
+        this.predictedStep = 0;
+        this.localPmove.origin[0] = mySnap.origin[0];
+        this.localPmove.origin[1] = mySnap.origin[1];
+        this.localPmove.origin[2] = mySnap.origin[2];
+        this.localPmove.velocity[0] = mySnap.velocity[0];
+        this.localPmove.velocity[1] = mySnap.velocity[1];
+        this.localPmove.velocity[2] = mySnap.velocity[2];
+        this.localPmove.onGround = mySnap.onGround ?? false;
+        this.localPmove.jumpHeld = mySnap.jumpHeld ?? false;
+        this.localPmove.ducked = mySnap.ducked;
+        this.localPmove.rampSliding = mySnap.rampSliding ?? false;
+        this.localPmove.crouchSliding = mySnap.crouchSliding ?? false;
+        this.localPmove.eyeHeight = mySnap.ducked ? DUCK_EYE_Z : STAND_EYE_Z;
+        this.localPmove.stepDeltaZ = 0;
+        this.localPmove.waterLevel = 0;
+        this.localPmove.waterJumpTime = 0;
+        this.prevLocalOrigin[0] = mySnap.origin[0];
+        this.prevLocalOrigin[1] = mySnap.origin[1];
+        this.prevLocalOrigin[2] = mySnap.origin[2];
+        this.prevLocalEye = this.localPmove.eyeHeight;
+      } else {
+        // Trim acknowledged inputs from head of circular ring in O(k), ZERO shifts/allocs!
+        while (this.inputRingCount > 0) {
+          const oldest = this.inputPool[this.inputRingHead];
+          if (oldest.seq <= mySnap.lastAckSeq) {
+            this.inputRingHead = (this.inputRingHead + 1) & (INPUT_POOL_CAP - 1);
+            this.inputRingCount--;
+          } else {
+            break;
+          }
+        }
+
+        // Seed reconciled PmoveState strictly from authoritative mySnap (fixes rapid double-jump rubber-banding!)
+        const rec = this.scratchReconcile;
+        rec.origin[0] = mySnap.origin[0];
+        rec.origin[1] = mySnap.origin[1];
+        rec.origin[2] = mySnap.origin[2];
+        rec.velocity[0] = mySnap.velocity[0];
+        rec.velocity[1] = mySnap.velocity[1];
+        rec.velocity[2] = mySnap.velocity[2];
+        rec.onGround = mySnap.onGround ?? this.localPmove.onGround;
+        rec.jumpHeld = mySnap.jumpHeld ?? false;
+        rec.ducked = mySnap.ducked;
+        rec.rampSliding = mySnap.rampSliding ?? false;
+        rec.crouchSliding = mySnap.crouchSliding ?? false;
+        rec.eyeHeight = mySnap.ducked ? DUCK_EYE_Z : STAND_EYE_Z;
+        rec.stepDeltaZ = 0;
+        rec.waterLevel = 0;
+        rec.waterJumpTime = 0;
+
+        const physicsCfg = PHYSICS_PRESETS[this.roomSettings.physicsPreset];
+        for (let i = 0; i < this.inputRingCount; i++) {
+          const pkt = this.inputPool[(this.inputRingHead + i) & (INPUT_POOL_CAP - 1)];
+          stepPmove(this.currentCollider, rec, pkt, SIM_DT, physicsCfg);
+        }
+
+        const err = Math.hypot(
+          rec.origin[0] - this.localPmove.origin[0],
+          rec.origin[1] - this.localPmove.origin[1],
+          rec.origin[2] - this.localPmove.origin[2],
+        );
+        if (err > 48) {
+          this.localPmove.origin[0] = rec.origin[0];
+          this.localPmove.origin[1] = rec.origin[1];
+          this.localPmove.origin[2] = rec.origin[2];
+          this.localPmove.velocity[0] = rec.velocity[0];
+          this.localPmove.velocity[1] = rec.velocity[1];
+          this.localPmove.velocity[2] = rec.velocity[2];
+          this.localPmove.onGround = rec.onGround;
+          this.localPmove.jumpHeld = rec.jumpHeld;
+          this.localPmove.ducked = rec.ducked;
+          this.localPmove.rampSliding = rec.rampSliding;
+          this.localPmove.crouchSliding = rec.crouchSliding;
+          this.localPmove.eyeHeight = rec.eyeHeight;
+          this.localPmove.stepDeltaZ = 0;
+          this.prevLocalOrigin[0] = rec.origin[0];
+          this.prevLocalOrigin[1] = rec.origin[1];
+          this.prevLocalOrigin[2] = rec.origin[2];
+          this.predictedStep = 0;
+        } else if (err > 1.5) {
+          this.localPmove.origin[0] += (rec.origin[0] - this.localPmove.origin[0]) * 0.35;
+          this.localPmove.origin[1] += (rec.origin[1] - this.localPmove.origin[1]) * 0.35;
+          this.localPmove.origin[2] += (rec.origin[2] - this.localPmove.origin[2]) * 0.35;
+          this.localPmove.velocity[0] = rec.velocity[0];
+          this.localPmove.velocity[1] = rec.velocity[1];
+          this.localPmove.velocity[2] = rec.velocity[2];
+          this.localPmove.onGround = rec.onGround;
+          this.localPmove.jumpHeld = rec.jumpHeld;
+          this.localPmove.ducked = rec.ducked;
+          this.localPmove.rampSliding = rec.rampSliding;
+          this.localPmove.crouchSliding = rec.crouchSliding;
+          this.localPmove.eyeHeight = rec.eyeHeight;
+        }
+      }
+
+      if (mySnap.marker !== this.activeMarker || mySnap.barrel !== this.activeBarrel) {
+        const markerChanged = mySnap.marker !== this.activeMarker;
+        this.activeMarker = mySnap.marker;
+        this.activeBarrel = mySnap.barrel;
+        this.fpRig.setMarker(mySnap.marker, mySnap.barrel);
+        if (markerChanged && mySnap.alive && !justRespawned) {
+          this.sound.playMarkerEquip(mySnap.marker);
+        }
+        for (let i = 0; i < this.slotButtons.length; i++) {
+          const btn = this.slotButtons[i];
+          btn.classList.toggle('active', btn.getAttribute('data-marker') === mySnap.marker);
+        }
+      }
+      this.updateHud(snap, mySnap);
+    }
+
+    // Push timestamped samples into each remote player's preallocated interpolation ring
+    this.seenRemoteIds.clear();
+    for (let i = 0; i < snap.players.length; i++) {
+      const p = snap.players[i];
+      if (p.id === this.playerId) continue;
+      this.seenRemoteIds.add(p.id);
+      const teamColor = snap.teamColors[p.team];
+      let rem = this.remotes.get(p.id);
+      if (!rem) {
+        const rig = createThirdPersonPlayerRig(teamColor);
+        rig.setActiveMarker?.(p.marker);
+        rig.setAlive?.(p.alive);
+        this.engine.scene.add(rig.root);
+        const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
+        for (let k = 0; k < REMOTE_RING_CAP; k++) {
+          ring[k] = { timeMs: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+        }
+        const poseVel: [number, number, number] = [p.velocity[0], p.velocity[1], p.velocity[2]];
+        rem = {
+          rig,
+          samples: ring,
+          sampleHead: 0,
+          sampleCount: 0,
+          ducked: p.ducked,
+          onGround: p.onGround ?? true,
+          crouchSliding: p.crouchSliding ?? false,
+          alive: p.alive,
+          stride: 0,
+          stepAccum: 0,
+          team: p.team,
+          marker: p.marker,
+          carryingFlagColor: null,
+          lastX: p.origin[0],
+          lastY: p.origin[1],
+          velX: p.velocity[0],
+          velY: p.velocity[1],
+          velZ: p.velocity[2],
+          poseVel,
+          poseExtra: {
+            velocity: poseVel,
+            onGround: p.onGround ?? true,
+            marker: p.marker,
+            alive: p.alive,
+            dt: SIM_DT,
+          },
+        };
+        this.pushRemoteSample(rem, now, p.origin[0], p.origin[1], p.origin[2], p.yaw, p.pitch);
+        this.remotes.set(p.id, rem);
+      } else {
+        this.pushRemoteSample(rem, now, p.origin[0], p.origin[1], p.origin[2], p.yaw, p.pitch);
+        if (p.alive && !rem.alive) {
+          rem.rig.clearPaintHits?.();
+          rem.stepAccum = 0;
+        }
+        if (p.alive !== rem.alive) {
+          rem.rig.setAlive?.(p.alive);
+        }
+        rem.ducked = p.ducked;
+        rem.onGround = p.onGround ?? true;
+        rem.crouchSliding = p.crouchSliding ?? false;
+        rem.alive = p.alive;
+        rem.velX = p.velocity[0];
+        rem.velY = p.velocity[1];
+        rem.velZ = p.velocity[2];
+        if (rem.marker !== p.marker) {
+          rem.marker = p.marker;
+          rem.rig.setActiveMarker?.(p.marker);
+        }
+        if (rem.team !== p.team) {
+          rem.team = p.team;
+          rem.rig.setTeamColor(teamColor);
+        }
+      }
+
+      if (p.carryingFlagId) {
+        let carriedColor: TeamColor = 'yellow';
+        for (let fi = 0; fi < snap.flags.length; fi++) {
+          const fl = snap.flags[fi];
+          if (fl.id === p.carryingFlagId || fl.carrierId === p.id) {
+            carriedColor = fl.team !== 0 ? snap.teamColors[fl.team] : 'yellow';
+            break;
+          }
+        }
+        rem.carryingFlagColor = carriedColor;
+      } else {
+        rem.carryingFlagColor = null;
+      }
+    }
+
+    for (const [id, rem] of this.remotes.entries()) {
+      if (!this.seenRemoteIds.has(id)) {
+        this.engine.scene.remove(rem.rig.root);
+        this.remotes.delete(id);
+      }
+    }
+
+    for (let i = 0; i < snap.flags.length; i++) {
+      const fl = snap.flags[i];
+      let mesh = this.flagMeshes.get(fl.id);
+      if (!mesh) {
+        const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[snap.teamColors[fl.team]];
+        mesh = createWorldFlagMesh(hex);
+        this.engine.scene.add(mesh);
+        this.flagMeshes.set(fl.id, mesh);
+      }
+      mesh.visible = fl.state !== 'carried';
+      q2ToThreeInto(fl.origin, mesh.position);
+    }
+    this.syncFlagBaseStatesFromSnap(snap, mySnap);
+  }
+
+  private updateHud(snap: WorldSnapshot, me: PlayerSnapshot): void {
+    let humans = 0;
+    for (let i = 0; i < snap.players.length; i++) {
+      if (!snap.players[i].isBot) humans++;
+    }
+    const bots = snap.players.length - humans;
+    const grenCount = typeof me.grenades === 'number' ? me.grenades : this.localGrenadeEstimate;
+    const smokeEnabled = (snap.settings?.smokeGrenadesEnabled ?? this.roomSettings.smokeGrenadesEnabled) !== false;
+    const smokeCount = typeof me.smokeGrenades === 'number' ? me.smokeGrenades : this.localSmokeEstimate;
+    const spectating = this.isLocalSpectating(snap, me);
+    const hasChaseTarget = spectating && (me.spectateMode === 'free' || this.resolveChaseTarget(snap, me) !== null);
+    const matchOver = Boolean(snap.matchOver);
+
+    // Dirty-guard core HUD text nodes so 64Hz ticks don't force layout thrash!
+    const hudDigest = `${snap.scores[1]}:${snap.scores[2]}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}:${this.net.rttMs}`;
+    if (hudDigest !== this.lastHudDigest) {
+      this.lastHudDigest = hudDigest;
+      this.t1Label.textContent = snap.teamColors[1].toUpperCase();
+      this.t1Label.style.color = TEAM_CSS[snap.teamColors[1]];
+      this.t2Label.textContent = snap.teamColors[2].toUpperCase();
+      this.t2Label.style.color = TEAM_CSS[snap.teamColors[2]];
+      this.t1Score.textContent = String(snap.scores[1]);
+      this.t2Score.textContent = String(snap.scores[2]);
+      this.modeBadge.textContent =
+        snap.mode === 'ctf'
+          ? 'CTF'
+          : snap.mode === 'instagib'
+            ? 'INSTAGIB'
+            : snap.mode === 'duel'
+              ? `DUEL R${snap.roundNumber}`
+              : `ELIM R${snap.roundNumber}`;
+
+      this.roomChip.textContent = `${snap.roomId.toUpperCase()} • ${humans}H / ${bots}B`;
+
+      const prof = MARKER_PROFILES[me.marker];
+      this.markerNameEl.textContent = prof.name.toUpperCase();
+      this.barrelNameEl.textContent = me.barrel.toUpperCase();
+      this.ammoValEl.textContent = `${me.ammo}/${me.hopperMax}`;
+      this.co2ValEl.textContent = `${me.co2Percent}%`;
+      this.grenadeValEl.textContent = String(grenCount);
+      this.grenadeValEl.classList.toggle('empty', grenCount <= 0);
+      if (this.smokeStatEl) {
+        this.smokeStatEl.classList.toggle('hidden', !smokeEnabled);
+      }
+      this.smokeValEl.textContent = String(smokeCount);
+      this.smokeValEl.classList.toggle('empty', smokeCount <= 0);
+
+      if (this.spectateBtn) {
+        const manualSpec = me.spectateMode === 'chase' || me.spectateMode === 'free';
+        this.spectateBtn.textContent = manualSpec ? 'LEAVE SPECTATE' : 'SPECTATE';
+      }
+
+      if (me.carryingFlagId) {
+        this.flagBanner.textContent = 'YOU HAVE THE FLAG — BRING IT HOME!';
+        this.flagBanner.classList.remove('hidden');
+      } else {
+        this.flagBanner.classList.add('hidden');
+      }
+
+      if (!me.alive && !matchOver && !(spectating && hasChaseTarget)) {
+        this.elimOverlay.classList.remove('hidden');
+        this.elimTimer.textContent =
+          snap.mode === 'ctf' || snap.mode === 'instagib'
+            ? `Respawning in ${(me.respawnMs / 1000).toFixed(1)}s`
+            : 'Eliminated — watching round finish...';
+      } else {
+        this.elimOverlay.classList.add('hidden');
+      }
+    }
+
+    const annLen = snap.announcements.length;
+    const latestAnn = annLen > 0 ? snap.announcements[annLen - 1] : undefined;
+    if (latestAnn && latestAnn.id !== this.lastSeenAnnouncementId) {
+      this.lastSeenAnnouncementId = latestAnn.id;
+      const isPickupForOther =
+        latestAnn.kind === 'pickup' && Boolean(latestAnn.actorId) && latestAnn.actorId !== this.playerId;
+
+      if (!isPickupForOther) {
+        this.announceBanner.textContent = latestAnn.text;
+        this.announceBanner.classList.remove('hidden');
+        if (this.announceHideTimer !== null) window.clearTimeout(this.announceHideTimer);
+        this.announceHideTimer = window.setTimeout(() => {
+          this.announceBanner.classList.add('hidden');
+          this.announceHideTimer = null;
+        }, 3200);
+      }
+
+      if (latestAnn.kind === 'pickup') {
+        if (!isPickupForOther) {
+          this.sound.playPickup(latestAnn.pickupKind ?? 'marker');
+        }
+      } else if (latestAnn.kind === 'flag') {
+        this.sound.playFlagCue(latestAnn.flagAction ?? 'grab');
+      } else if (latestAnn.kind === 'round') {
+        this.sound.playFlagCue('grab');
+      } else if (latestAnn.kind !== 'grenade') {
+        const low = latestAnn.text.toLowerCase();
+        if (low.includes('captured')) this.sound.playFlagCue('capture');
+        else if (low.includes('returned')) this.sound.playFlagCue('return');
+        else this.sound.playFlagCue('grab');
+      }
+    }
+
+    // Dirty-guard killfeed DOM rebuild (zero array allocations!)
+    const kLen = snap.kills.length;
+    const kStart = kLen > 4 ? kLen - 4 : 0;
+    let kfDigest = '';
+    for (let i = kStart; i < kLen; i++) {
+      kfDigest += snap.kills[i].id + ',';
+    }
+    if (kfDigest !== this.lastKillfeedDigest) {
+      this.lastKillfeedDigest = kfDigest;
+      this.killfeedEl.innerHTML = '';
+      for (let i = kStart; i < kLen; i++) {
+        const k = snap.kills[i];
+        const div = document.createElement('div');
+        div.className = 'kill-item';
+        const weaponTag =
+          k.cause === 'grenade'
+            ? '<span style="color:#38bdf8">[GRENADE]</span>'
+            : `[${k.marker}]`;
+        div.innerHTML = `<span style="color:${TEAM_CSS[snap.teamColors[k.killerTeam]]}">${k.killerName}</span> ${weaponTag} <span style="color:${TEAM_CSS[snap.teamColors[k.victimTeam]]}">${k.victimName}</span>`;
+        this.killfeedEl.appendChild(div);
+      }
+    }
+
+    if (!this.scoreboardEl.classList.contains('hidden')) {
+      let sbDigest = `${snap.mapName}:${snap.scores[1]}:${snap.scores[2]}:`;
+      for (let i = 0; i < snap.players.length; i++) {
+        const p = snap.players[i];
+        sbDigest += `${p.id}:${p.team}:${p.kills}:${p.deaths}:${p.captures}:${p.pingMs}|`;
+      }
+      if (sbDigest !== this.lastScoreboardDigest) {
+        this.lastScoreboardDigest = sbDigest;
+        this.sbTitleEl.textContent = `${snap.mapTitle} (${snap.mapName})`;
+        this.sbMetaEl.textContent = `${humans} Humans · ${bots} Bots · ${this.engine.backendLabel} · ${this.net.binaryActive ? '64Hz Binary' : 'JSON'}`;
+        for (const team of [1, 2] as const) {
+          const head = this.sbTeamHeadEls[team];
+          head.textContent = `${snap.teamColors[team].toUpperCase()} — SCORE ${snap.scores[team]}`;
+          head.style.color = TEAM_CSS[snap.teamColors[team]];
+          const rows = this.sbTeamRowEls[team];
+          rows.innerHTML = '';
+          const list = snap.players
+            .filter((p) => p.team === team)
+            .sort((a, b) => b.kills + b.captures * 3 - (a.kills + a.captures * 3));
+          for (const p of list) {
+            const r = document.createElement('div');
+            r.className = `sb-row${p.id === this.playerId ? ' me' : ''}`;
+            r.innerHTML = `<span>${p.name}</span><span>${p.kills}K</span><span>${p.deaths}D</span><span>${p.captures}C</span><span>${p.isBot ? 'BOT' : `${p.pingMs}ms`}</span>`;
+            rows.appendChild(r);
+          }
+        }
+      }
+    }
+  }
+
+  private sampleInputIntoPool(): PlayerInputPacket {
+    const slotIdx = (this.inputRingHead + this.inputRingCount) & (INPUT_POOL_CAP - 1);
+    if (this.inputRingCount < INPUT_POOL_CAP) {
+      this.inputRingCount++;
+    } else {
+      this.inputRingHead = (this.inputRingHead + 1) & (INPUT_POOL_CAP - 1);
+    }
+
+    let forward = 0;
+    let right = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) forward += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) forward -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) right += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) right -= 1;
+
+    const pkt = this.inputPool[slotIdx];
+    pkt.seq = ++this.inputSeq;
+    pkt.dtMs = Math.round(SIM_DT * 1000);
+    pkt.forward = forward;
+    pkt.right = right;
+    pkt.yaw = this.yaw;
+    pkt.pitch = this.pitch;
+
+    // Jump edge-latch: rapid <15.6ms Space/Mouse2/MWheelDown taps NEVER get dropped!
+    const jumpHeldNow = this.keys.has('Space') || this.mouse2Down;
+    let jumpCmd = false;
+    if (this.lastSentJump && this.jumpReleasedSinceTick && this.jumpQueued) {
+      jumpCmd = false;
+      this.jumpReleasedSinceTick = false;
+    } else {
+      jumpCmd = jumpHeldNow || this.jumpQueued;
+      this.jumpQueued = false;
+      this.jumpReleasedSinceTick = false;
+    }
+    this.lastSentJump = jumpCmd;
+    pkt.jump = jumpCmd;
+
+    pkt.crouch = this.keys.has('ControlLeft') || this.keys.has('KeyC') || this.keys.has('ShiftLeft');
+    pkt.fire = this.mouseDown && this.pointerLocked;
+    pkt.marker = this.activeMarker;
+    pkt.throwGrenade = this.pendingGrenadeThrow;
+    pkt.grenadeCookMs = this.pendingGrenadeThrow ? this.pendingGrenadeCookMs : 0;
+    if (this.pendingGrenadeThrow) {
+      this.pendingGrenadeThrow = false;
+      this.pendingGrenadeCookMs = 0;
+      if (this.localGrenadeEstimate > 0) {
+        this.localGrenadeEstimate--;
+      }
+    }
+    pkt.throwSmoke = this.smokeLatch;
+    if (this.smokeLatch) {
+      this.smokeLatch = false;
+      if (this.localSmokeEstimate > 0) {
+        this.localSmokeEstimate--;
+      }
+    }
+    return pkt;
+  }
+
+  private updatePerfTelemetry(nowPerfMs: number, frameMs: number): void {
+    this.frameTimesMs[this.frameRingIdx] = frameMs;
+    this.frameRingIdx = (this.frameRingIdx + 1) & 255;
+    if (this.frameRingFilled < 256) this.frameRingFilled++;
+
+    // Draw live frame-time sparkline at ~30Hz (zero DOM churn, zero heap allocations!)
+    if (
+      this.settings.showGraph &&
+      !this.hudEl.classList.contains('hidden') &&
+      nowPerfMs - this.lastSparklineDrawMs >= 33
+    ) {
+      this.lastSparklineDrawMs = nowPerfMs;
+      this.sparkline.draw(this.frameTimesMs, this.frameRingIdx, this.frameRingFilled, this.lastP99Ms);
+    }
+
+    // Update numeric HUD readout at ~4Hz so figures stay sharp & readable
+    if (nowPerfMs - this.lastHudPerfUpdateMs < 250 || this.frameRingFilled < 8) return;
+    this.lastHudPerfUpdateMs = nowPerfMs;
+
+    const n = this.frameRingFilled;
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const v = this.frameTimesMs[i];
+      sum += v;
+      this.frameSortScratch[i] = v;
+    }
+    const sorted = this.frameSortScratch.subarray(0, n);
+    sorted.sort();
+    const avgMs = sum / n;
+    const p99Ms = sorted[Math.min(n - 1, Math.floor(n * 0.99))];
+    this.lastP99Ms = p99Ms;
+    const fps = Math.round(1000 / Math.max(0.5, avgMs));
+    this.lastMeasuredFps = fps;
+    const onePctLow = Math.round(1000 / Math.max(0.5, p99Ms));
+    const calls = this.engine.getDrawCalls();
+    const netHz = this.net.snapHz ? `${Math.round(this.net.snapHz)}Hz` : this.net.binaryActive ? '64Hz' : '32Hz';
+    const netTag = `${netHz} ${this.net.binaryActive ? 'BIN' : 'JSON'}`;
+    const mapLabel = this.latestSnap?.mapName || this.loadedMapName || 'pbcup';
+
+    this.perfChip.textContent = `${this.engine.backendLabel} • ${fps} FPS • 1%L ${onePctLow} • p99 ${p99Ms.toFixed(1)}ms`;
+    this.mapChip.textContent = `${mapLabel} • ${netTag} • ${this.net.netKbps.toFixed(0)}KB/s • ${this.net.rttMs}ms • ${calls}c`;
+    this.frametimeModeEl.textContent = this.getModeTag();
+  }
+
+  private updateDynamicCrosshair(dtSec: number, speed2d: number): void {
+    if (this.crosshairBloom > 0) {
+      this.crosshairBloom = Math.max(0, this.crosshairBloom - dtSec * 36);
+    }
+
+    // Drive Canvas2D Q2/DP2 crosshair customizer (strictly 0ms idle when gap & cvars unchanged!)
+    const extraGap = this.settings.dynamicCrosshair
+      ? Math.round((Math.min(1, speed2d / 320) * 2.5 + this.crosshairBloom) * 2) * 0.5
+      : 0;
+    if (extraGap !== this.lastCrosshairGapPx) {
+      this.lastCrosshairGapPx = extraGap;
+      this.dp2Console.crosshair.setExtraGap(extraGap);
+    }
+    this.dp2Console.crosshair.renderIfDirty();
+    this.combatFeedback.update(dtSec);
+  }
+
+  private renderReplayFrame(dtSec: number, nowPerfMs: number): void {
+    const snap = this.demoStudio.update(dtSec);
+    if (snap) {
+      if (snap.mapName && snap.mapName !== this.loadedMapName) {
+        const cat = this.catalog.find((m) => m.name === snap.mapName);
+        void this.ensureMapLoaded(snap.mapName, cat?.source ?? 'builtin');
+      }
+
+      const st = this.demoStudio.player.getState();
+      const povMode: ReplayPovMode = st.povMode;
+      let povPlayer: PlayerSnapshot | null = null;
+      if (povMode === 'first_person' && st.povPlayerId) {
+        for (let i = 0; i < snap.players.length; i++) {
+          if (snap.players[i].id === st.povPlayerId) {
+            povPlayer = snap.players[i];
+            break;
+          }
+        }
+      }
+
+      if (povPlayer && povPlayer.alive) {
+        const eyeZ = povPlayer.origin[2] + (povPlayer.ducked ? DUCK_EYE_Z : STAND_EYE_Z);
+        TMP_Q2[0] = povPlayer.origin[0];
+        TMP_Q2[1] = povPlayer.origin[1];
+        TMP_Q2[2] = eyeZ;
+        q2ToThreeInto(TMP_Q2, TMP_EYE);
+        const cp = Math.cos(povPlayer.pitch);
+        const sp = Math.sin(povPlayer.pitch);
+        const cy = Math.cos(povPlayer.yaw);
+        const sy = Math.sin(povPlayer.yaw);
+        TMP_FWD.set(cp * cy, sp, -cp * sy);
+        TMP_LOOK.copy(TMP_EYE).add(TMP_FWD);
+        this.engine.camera.up.set(0, 1, 0);
+        this.engine.camera.position.copy(TMP_EYE);
+        this.engine.camera.lookAt(TMP_LOOK);
+        this.engine.setFov(this.settings.fov);
+        this.sound.updateListener(TMP_EYE, TMP_FWD, TMP_UP);
+        this.fpRig.root.visible = false;
+        this.dp2Console.crosshair.setVisible(true);
+      } else {
+        this.fpRig.root.visible = false;
+        this.dp2Console.crosshair.setVisible(false);
+        this.engine.setFov(this.settings.fov);
+        this.lobbyDirector.update(
+          dtSec,
+          snap,
+          this.currentMap,
+          this.currentCollider,
+          TMP_CAM,
+          TMP_LOOK,
+        );
+        this.engine.camera.up.set(0, 1, 0);
+        this.engine.camera.position.copy(TMP_CAM);
+        this.engine.camera.lookAt(TMP_LOOK);
+        TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
+        this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+      }
+
+      // Sync replay players into 3P rigs (hiding active 1P POV player)
+      this.seenRemoteIds.clear();
+      let shadowCount = 0;
+      for (let i = 0; i < snap.players.length; i++) {
+        const p = snap.players[i];
+        this.seenRemoteIds.add(p.id);
+        const teamColor = snap.teamColors[p.team];
+        let rem = this.remotes.get(p.id);
+        if (!rem) {
+          const rig = createThirdPersonPlayerRig(teamColor);
+          rig.setActiveMarker?.(p.marker);
+          rig.setAlive?.(p.alive);
+          this.engine.scene.add(rig.root);
+          const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
+          for (let k = 0; k < REMOTE_RING_CAP; k++) {
+            ring[k] = { timeMs: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+          }
+          const poseVel: [number, number, number] = [p.velocity[0], p.velocity[1], p.velocity[2]];
+          rem = {
+            rig,
+            samples: ring,
+            sampleHead: 0,
+            sampleCount: 0,
+            ducked: p.ducked,
+            onGround: p.onGround ?? true,
+            crouchSliding: p.crouchSliding ?? false,
+            alive: p.alive,
+            stride: 0,
+            stepAccum: 0,
+            team: p.team,
+            marker: p.marker,
+            carryingFlagColor: null,
+            lastX: p.origin[0],
+            lastY: p.origin[1],
+            velX: p.velocity[0],
+            velY: p.velocity[1],
+            velZ: p.velocity[2],
+            poseVel,
+            poseExtra: { velocity: poseVel, onGround: p.onGround ?? true, marker: p.marker, alive: p.alive, dt: dtSec },
+          };
+          this.remotes.set(p.id, rem);
+        }
+        const hideRig = Boolean(povPlayer && p.id === povPlayer.id);
+        rem.rig.root.visible = p.alive && !hideRig;
+        if (p.alive) {
+          TMP_Q2[0] = p.origin[0];
+          TMP_Q2[1] = p.origin[1];
+          TMP_Q2[2] = p.origin[2];
+          q2ToThreeInto(TMP_Q2, TMP_POS);
+          rem.rig.root.position.copy(TMP_POS);
+          rem.rig.root.rotation.y = p.yaw - Math.PI / 2;
+          if (!hideRig && shadowCount < 24) {
+            const so = shadowCount * 3;
+            SHADOW_POS_BUF[so] = TMP_POS.x;
+            SHADOW_POS_BUF[so + 1] = TMP_POS.y;
+            SHADOW_POS_BUF[so + 2] = TMP_POS.z;
+            shadowCount++;
+          }
+          rem.poseVel[0] = p.velocity[0];
+          rem.poseVel[1] = p.velocity[1];
+          rem.poseVel[2] = p.velocity[2];
+          rem.poseExtra.onGround = p.onGround ?? true;
+          rem.poseExtra.marker = p.marker;
+          rem.poseExtra.alive = p.alive;
+          rem.poseExtra.dt = dtSec;
+          rem.rig.setPose(p.ducked, rem.stride, p.pitch, null, rem.poseExtra);
+        }
+      }
+      for (const [id, rem] of this.remotes.entries()) {
+        if (!this.seenRemoteIds.has(id)) {
+          this.engine.scene.remove(rem.rig.root);
+          this.remotes.delete(id);
+        }
+      }
+      this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
+
+      for (let i = 0; i < snap.flags.length; i++) {
+        const fl = snap.flags[i];
+        let mesh = this.flagMeshes.get(fl.id);
+        if (!mesh) {
+          const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[snap.teamColors[fl.team]];
+          mesh = createWorldFlagMesh(hex);
+          this.engine.scene.add(mesh);
+          this.flagMeshes.set(fl.id, mesh);
+        }
+        mesh.visible = fl.state !== 'carried';
+        q2ToThreeInto(fl.origin, mesh.position);
+        if (mesh.visible) {
+          mesh.rotation.y = Math.sin(nowPerfMs * 0.0025) * 0.18;
+          (mesh.userData as ReactiveFlagUserData).flagMaterial?.update(dtSec);
+        }
+      }
+      this.syncFlagBaseStatesFromSnap(snap, povPlayer ?? undefined);
+      this.worldScene?.updatePlats(snap.plats);
+      this.pickups.update(dtSec, snap.pickupMask, snap.teamColors);
+      this.vfx.updateBalls(snap.projectiles, 0);
+      this.vfx.updateSmokeClouds(snap.smokeClouds, dtSec, this.engine.camera.position);
+      this.objectiveHud.update(
+        this.engine.camera,
+        snap,
+        st.povPlayerId,
+        snap.teamColors,
+        this.cachedViewportW,
+        this.cachedViewportH,
+      );
+    }
+
+    this.vfx.updateParticles(dtSec);
+    this.visor.update(dtSec);
+    this.dp2Console.crosshair.renderIfDirty();
+    this.engine.render();
+    this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
+  }
+
+  private updateSpeedometer(speed2d: number, crouchSliding: boolean, rampSliding: boolean): void {
+    const speedInt = Math.round(speed2d);
+    if (speedInt !== this.lastSpeedInt) {
+      this.lastSpeedInt = speedInt;
+      this.speedValEl.textContent = String(speedInt);
+    }
+
+    // Visual state priority: SLIDE (3) > RAMP (4) > OVERDRIVE >420 (2) > STRAFE >310 (1) > NORMAL (0)
+    let tier = 0;
+    if (crouchSliding) tier = 3;
+    else if (rampSliding) tier = 4;
+    else if (speed2d > 420) tier = 2;
+    else if (speed2d > 310) tier = 1;
+
+    if (tier !== this.lastSpeedTier) {
+      this.lastSpeedTier = tier;
+      this.speedChip.classList.toggle('speed-boost', tier === 1);
+      this.speedChip.classList.toggle('speed-overdrive', tier === 2);
+      this.speedChip.classList.toggle('speed-slide', tier === 3);
+      this.speedChip.classList.toggle('speed-ramp', tier === 4);
+
+      if (tier === 0) {
+        this.speedTagEl.classList.add('hidden');
+      } else {
+        this.speedTagEl.classList.remove('hidden');
+        this.speedTagEl.textContent =
+          tier === 3 ? 'SLIDE' : tier === 4 ? 'RAMP' : tier === 2 ? 'STRAFE+' : 'STRAFE';
+      }
+    }
+  }
+
+  private frameLoop(nowPerfMs: number): void {
+    const rawFrameMs = Math.max(0.5, nowPerfMs - this.lastFramePerfMs);
+    const dtSec = Math.min(0.05, rawFrameMs / 1000);
+    this.lastFramePerfMs = nowPerfMs;
+    this.updatePerfTelemetry(nowPerfMs, rawFrameMs);
+    if (this.localRapidHeat > 0) {
+      this.localRapidHeat = Math.max(0, this.localRapidHeat - dtSec * 0.55);
+    }
+
+    // Lane L: Scrubbable Demo Replay branch (zero live net input while replaying!)
+    if (this.demoStudio.isReplaying()) {
+      this.renderReplayFrame(dtSec, nowPerfMs);
+      requestAnimationFrame((t) => this.frameLoop(t));
+      return;
+    }
+
+    let me: PlayerSnapshot | undefined;
+    if (this.latestSnap) {
+      const ps = this.latestSnap.players;
+      for (let i = 0; i < ps.length; i++) {
+        if (ps[i].id === this.playerId) {
+          me = ps[i];
+          break;
+        }
+      }
+    }
+
+    // Compute shared adaptive jitter-buffer render time once for both chasecam & remote rigs!
+    const baseDelayMs = this.net.binaryActive ? 22 : 38;
+    const interpDelayMs = Math.max(20, Math.min(85, baseDelayMs + this.net.jitterMs * 2.4));
+    const renderTimeMs = nowPerfMs - interpDelayMs;
+
+    // 1. Fixed 64Hz client-side jitmove prediction, spectator chasecam/free-cam, or lobby director
+    const lobbyOpen = !this.lobbyEl.classList.contains('hidden');
+    const intermissionActive = this.isIntermissionVoteActive();
+    const spectating =
+      !lobbyOpen &&
+      !intermissionActive &&
+      Boolean(this.joinedRoomId) &&
+      this.isLocalSpectating(this.latestSnap, me);
+    let hiddenChaseTargetId: string | null = null;
+
+    if (this.joinedRoomId && this.currentCollider && me?.alive && !spectating && !lobbyOpen && !intermissionActive) {
+      this.dp2Console.crosshair.setVisible(true);
+      this.freeCamActive = false;
+      this.chaseCamInitialized = false;
+      this.lastChaseTargetId = null;
+      this.updateSpectateBanner(false, 'chase', '', '', '');
+      this.updateGrenadeCookHud(nowPerfMs);
+      const physicsCfg = PHYSICS_PRESETS[this.roomSettings.physicsPreset];
+
+      this.simAccumulator += dtSec;
+      while (this.simAccumulator >= SIM_DT) {
+        this.prevLocalOrigin[0] = this.localPmove.origin[0];
+        this.prevLocalOrigin[1] = this.localPmove.origin[1];
+        this.prevLocalOrigin[2] = this.localPmove.origin[2];
+        this.prevLocalEye = this.localPmove.eyeHeight;
+
+        const prevOnGround = this.localPmove.onGround;
+        const prevVz = this.localPmove.velocity[2];
+        const prevX = this.localPmove.origin[0];
+        const prevY = this.localPmove.origin[1];
+
+        const pkt = this.sampleInputIntoPool();
+        stepPmove(this.currentCollider, this.localPmove, pkt, SIM_DT, physicsCfg);
+        this.net.sendInput(pkt);
+
+        // Authentic DP2 cl_pred.c stair step accumulation (shifted cleanly out of sub-tick lerp!)
+        const stepDz = this.localPmove.stepDeltaZ ?? 0;
+        if (stepDz > 0.5 && stepDz <= 24) {
+          this.prevLocalOrigin[2] += stepDz;
+          this.predictedStep = clampNum(this.predictedStep + stepDz, 0, 24);
+        }
+
+        // Crisp landing impact audio + translational-only eye dip (ZERO pitch jerk!)
+        if (!prevOnGround && this.localPmove.onGround) {
+          const impactSpeedMps = Math.abs(Math.min(prevVz, this.prevLocalAirVz)) / 32;
+          if (impactSpeedMps >= 1.0) {
+            this.sound.playLanding(impactSpeedMps);
+            this.cameraJuice.notifyLanding(impactSpeedMps);
+          }
+          this.localStrideDist = 0;
+          this.prevLocalAirVz = 0;
+        } else if (!this.localPmove.onGround) {
+          if (this.localPmove.velocity[2] < this.prevLocalAirVz) {
+            this.prevLocalAirVz = this.localPmove.velocity[2];
+          }
+        } else {
+          this.prevLocalAirVz = 0;
+        }
+
+        if (this.localPmove.onGround) {
+          const moved2d = Math.hypot(this.localPmove.origin[0] - prevX, this.localPmove.origin[1] - prevY);
+          const tickSpeed2d = Math.hypot(this.localPmove.velocity[0], this.localPmove.velocity[1]);
+          if (this.localPmove.crouchSliding && tickSpeed2d > 90) {
+            if (nowPerfMs - this.localSlideAudioAtMs >= 260) {
+              this.localSlideAudioAtMs = nowPerfMs;
+              this.sound.playFootstep(this.mapSurface, true);
+            }
+          } else if (tickSpeed2d > 45) {
+            this.localStrideDist += moved2d;
+            if (this.localStrideDist >= 96) {
+              this.localStrideDist -= 96;
+              this.sound.playFootstep(this.mapSurface, false);
+            }
+          }
+        } else {
+          this.localStrideDist = 0;
+        }
+
+        if (pkt.fire && nowPerfMs >= this.localNextShotFeedbackMs) {
+          this.spawnLocalPredictedBall(me, nowPerfMs);
+        }
+
+        this.simAccumulator -= SIM_DT;
+      }
+
+      // 85ms IIR stair camera damping (authentic DP2 cl_pred.c:315-325, silky smooth at 180Hz-360Hz!)
+      if (this.predictedStep !== 0) {
+        this.predictedStep *= Math.exp(-dtSec / 0.085);
+        if (Math.abs(this.predictedStep) < 0.05) this.predictedStep = 0;
+      }
+
+      // Smooth sub-tick interpolation between 64Hz ticks -> silky 180Hz-360Hz butter!
+      const alpha = Math.max(0, Math.min(1, this.simAccumulator / SIM_DT));
+      TMP_Q2[0] = this.prevLocalOrigin[0] + (this.localPmove.origin[0] - this.prevLocalOrigin[0]) * alpha;
+      TMP_Q2[1] = this.prevLocalOrigin[1] + (this.localPmove.origin[1] - this.prevLocalOrigin[1]) * alpha;
+      TMP_Q2[2] =
+        this.prevLocalOrigin[2] +
+        (this.localPmove.origin[2] - this.prevLocalOrigin[2]) * alpha -
+        this.predictedStep +
+        this.prevLocalEye +
+        (this.localPmove.eyeHeight - this.prevLocalEye) * alpha;
+      this.lastCameraQ2[0] = TMP_Q2[0];
+      this.lastCameraQ2[1] = TMP_Q2[1];
+      this.lastCameraQ2[2] = TMP_Q2[2];
+
+      q2ToThreeInto(TMP_Q2, TMP_EYE);
+
+      // Zero-frame-lag raw mouse look direction + zero-aim-interference camera juice!
+      const cp = Math.cos(this.pitch);
+      const sp = Math.sin(this.pitch);
+      const cy = Math.cos(this.yaw);
+      const sy = Math.sin(this.yaw);
+      TMP_FWD.set(cp * cy, sp, -cp * sy);
+
+      this.juiceInput.dt = dtSec;
+      this.juiceInput.yawRad = this.yaw;
+      this.juiceInput.velX = this.localPmove.velocity[0];
+      this.juiceInput.velY = this.localPmove.velocity[1];
+      this.juiceInput.velZ = this.localPmove.velocity[2];
+      this.juiceInput.onGround = this.localPmove.onGround;
+      this.juiceInput.crouchSliding = this.localPmove.crouchSliding;
+      this.juiceInput.ducked = this.localPmove.ducked;
+      const juiceOut = this.cameraJuice.update(this.juiceInput);
+      applyCameraJuiceToCamera(this.engine.camera, TMP_EYE, TMP_FWD, juiceOut);
+
+      // Authentic DP2 underwater moat FX (0.00ms fast-path when dry!)
+      const inWater = (this.currentCollider.pointContents(TMP_Q2) & CONTENTS_WATER) !== 0;
+      this.engine.setUnderwaterState(inWater);
+      const uwSway = this.engine.getUnderwaterCameraSway();
+      if (uwSway.rollRad !== 0) this.engine.camera.rotateZ(uwSway.rollRad);
+      if (uwSway.pitchOffsetRad !== 0) this.engine.camera.rotateX(uwSway.pitchOffsetRad);
+
+      // Zero-alloc 3D HRTF spatial audio listener update!
+      this.sound.updateListener(this.engine.camera.position, TMP_FWD, TMP_UP);
+
+      const speed2d = Math.hypot(this.localPmove.velocity[0], this.localPmove.velocity[1]);
+      this.updateSpeedometer(speed2d, this.localPmove.crouchSliding, this.localPmove.rampSliding);
+      this.updateDynamicCrosshair(dtSec, speed2d);
+
+      this.fpRig.root.visible = true;
+      this.fpRig.update(dtSec, speed2d, this.localPmove.onGround, this.localPmove.ducked);
+      applyViewmodelJuice(this.fpRig.root, juiceOut);
+
+      // Drive Lane 3 Smoked Live Hopper paintball drain & spring slosh (zero allocs!)
+      const safeDt = Math.max(dtSec, 1 / 360);
+      const axQ2 = (this.localPmove.velocity[0] - this.prevLocalVelQ2[0]) / safeDt;
+      const ayQ2 = (this.localPmove.velocity[1] - this.prevLocalVelQ2[1]) / safeDt;
+      const azQ2 = (this.localPmove.velocity[2] - this.prevLocalVelQ2[2]) / safeDt;
+      this.prevLocalVelQ2[0] = this.localPmove.velocity[0];
+      this.prevLocalVelQ2[1] = this.localPmove.velocity[1];
+      this.prevLocalVelQ2[2] = this.localPmove.velocity[2];
+      const strafeAccelX = clampNum((axQ2 * sy - ayQ2 * cy) * Q2_TO_M, -28, 28);
+      const verticalAccelY = clampNum(azQ2 * Q2_TO_M, -32, 32);
+      this.fpRig.updateHopper?.(
+        dtSec,
+        me.ammo,
+        me.hopperMax,
+        strafeAccelX,
+        verticalAccelY,
+        0,
+        this.fpTeamColor ?? 'blue',
+      );
+
+      this.objectiveHud.update(
+        this.engine.camera,
+        this.latestSnap,
+        this.playerId,
+        this.latestSnap?.teamColors,
+        this.cachedViewportW,
+        this.cachedViewportH,
+      );
+    } else if (spectating && this.latestSnap && me) {
+      this.dp2Console.crosshair.setVisible(me.spectateMode !== 'free' && this.chasePov === 'first');
+      this.cancelGrenadeCook();
+      this.fpRig.root.visible = false;
+      this.engine.setFov(this.settings.fov);
+
+      if (me.spectateMode === 'free') {
+        this.chaseCamInitialized = false;
+        this.lastChaseTargetId = null;
+        if (!this.freeCamActive) {
+          this.freeCamActive = true;
+          this.freeCamOriginQ2[0] = this.lastCameraQ2[0];
+          this.freeCamOriginQ2[1] = this.lastCameraQ2[1];
+          this.freeCamOriginQ2[2] = this.lastCameraQ2[2];
+        }
+
+        let fwdInput = 0;
+        let rightInput = 0;
+        let upInput = 0;
+        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fwdInput += 1;
+        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwdInput -= 1;
+        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rightInput += 1;
+        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
+        if (this.keys.has('KeyE')) upInput += 1;
+        if (this.keys.has('ControlLeft') || this.keys.has('KeyC')) upInput -= 1;
+
+        const cp = Math.cos(this.pitch);
+        const sp = Math.sin(this.pitch);
+        const cy = Math.cos(this.yaw);
+        const sy = Math.sin(this.yaw);
+        const fx = cp * cy;
+        const fy = cp * sy;
+        const fz = sp;
+        const rx = sy;
+        const ry = -cy;
+
+        const moveSpeed = this.keys.has('ShiftLeft') ? 720 : 440;
+        const step = moveSpeed * dtSec;
+        this.freeCamOriginQ2[0] += (fx * fwdInput + rx * rightInput) * step;
+        this.freeCamOriginQ2[1] += (fy * fwdInput + ry * rightInput) * step;
+        this.freeCamOriginQ2[2] += (fz * fwdInput + upInput) * step;
+
+        if (this.currentMap) {
+          const b = this.currentMap.bounds;
+          const pad = 24;
+          const minX = b.mins[0] + pad;
+          const maxX = Math.max(minX, b.maxs[0] - pad);
+          const minY = b.mins[1] + pad;
+          const maxY = Math.max(minY, b.maxs[1] - pad);
+          const minZ = b.mins[2] + pad;
+          const maxZ = Math.max(minZ, b.maxs[2] - pad);
+          this.freeCamOriginQ2[0] = clampNum(this.freeCamOriginQ2[0], minX, maxX);
+          this.freeCamOriginQ2[1] = clampNum(this.freeCamOriginQ2[1], minY, maxY);
+          this.freeCamOriginQ2[2] = clampNum(this.freeCamOriginQ2[2], minZ, maxZ);
+        }
+
+        this.lastCameraQ2[0] = this.freeCamOriginQ2[0];
+        this.lastCameraQ2[1] = this.freeCamOriginQ2[1];
+        this.lastCameraQ2[2] = this.freeCamOriginQ2[2];
+
+        q2ToThreeInto(this.freeCamOriginQ2, TMP_CAM);
+        TMP_FWD.set(fx, fz, -fy);
+        TMP_LOOK.copy(TMP_CAM).add(TMP_FWD);
+        this.engine.camera.up.set(0, 1, 0);
+        this.engine.camera.position.copy(TMP_CAM);
+        this.engine.camera.lookAt(TMP_LOOK);
+        this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+        this.elimOverlay.classList.add('hidden');
+        this.updateSpectateBanner(
+          true,
+          'free',
+          'FREE CAM',
+          'FREE SPECTATOR · WASD Fly · [LMB] Chase Player · [SPACE] Return to Chase',
+          '#38bdf8',
+        );
+      } else {
+        this.freeCamActive = false;
+        const target = this.resolveChaseTarget(this.latestSnap, me);
+        if (target) {
+          this.elimOverlay.classList.add('hidden');
+          const rem = this.remotes.get(target.id);
+          let tx = target.origin[0];
+          let ty = target.origin[1];
+          let tz = target.origin[2];
+          let tYaw = target.yaw;
+          let tPitch = target.pitch;
+          let tDucked = target.ducked;
+          if (rem && rem.sampleCount > 0) {
+            this.sampleRemoteAtTime(rem, renderTimeMs, TMP_REMOTE_POSE);
+            tx = TMP_REMOTE_POSE.x;
+            ty = TMP_REMOTE_POSE.y;
+            tz = TMP_REMOTE_POSE.z;
+            tYaw = TMP_REMOTE_POSE.yaw;
+            tPitch = TMP_REMOTE_POSE.pitch;
+            tDucked = rem.ducked;
+          }
+
+          const eyeZ = tz + (tDucked ? DUCK_EYE_Z : STAND_EYE_Z);
+          const cp = Math.cos(tPitch);
+          const sp = Math.sin(tPitch);
+          const cy = Math.cos(tYaw);
+          const sy = Math.sin(tYaw);
+
+          if (this.chasePov === 'first') {
+            hiddenChaseTargetId = target.id;
+            this.chaseCamInitialized = false;
+            TMP_SPEC_CAM_Q2[0] = tx;
+            TMP_SPEC_CAM_Q2[1] = ty;
+            TMP_SPEC_CAM_Q2[2] = eyeZ;
+            this.lastCameraQ2[0] = tx;
+            this.lastCameraQ2[1] = ty;
+            this.lastCameraQ2[2] = eyeZ;
+            q2ToThreeInto(TMP_SPEC_CAM_Q2, TMP_CAM);
+            TMP_FWD.set(cp * cy, sp, -cp * sy);
+            TMP_LOOK.copy(TMP_CAM).add(TMP_FWD);
+          } else {
+            TMP_SPEC_TARGET_Q2[0] = tx;
+            TMP_SPEC_TARGET_Q2[1] = ty;
+            TMP_SPEC_TARGET_Q2[2] = eyeZ;
+            TMP_SPEC_DESIRED_Q2[0] = tx - cy * 96;
+            TMP_SPEC_DESIRED_Q2[1] = ty - sy * 96;
+            TMP_SPEC_DESIRED_Q2[2] = eyeZ + 28;
+
+            if (this.currentCollider) {
+              const tr = this.currentCollider.traceRayInto(
+                TMP_SPEC_TARGET_Q2,
+                TMP_SPEC_DESIRED_Q2,
+                MASK_SHOT,
+                TMP_TRACE,
+              );
+              if (tr.hit && !tr.startsolid) {
+                const dx = TMP_SPEC_DESIRED_Q2[0] - TMP_SPEC_TARGET_Q2[0];
+                const dy = TMP_SPEC_DESIRED_Q2[1] - TMP_SPEC_TARGET_Q2[1];
+                const dz = TMP_SPEC_DESIRED_Q2[2] - TMP_SPEC_TARGET_Q2[2];
+                const dist = Math.hypot(dx, dy, dz) || 1;
+                const safeDist = Math.max(12, tr.fraction * dist - 12);
+                const frac = Math.min(1, safeDist / dist);
+                TMP_SPEC_CAM_Q2[0] = TMP_SPEC_TARGET_Q2[0] + dx * frac;
+                TMP_SPEC_CAM_Q2[1] = TMP_SPEC_TARGET_Q2[1] + dy * frac;
+                TMP_SPEC_CAM_Q2[2] = TMP_SPEC_TARGET_Q2[2] + dz * frac;
+              } else if (tr.startsolid) {
+                TMP_SPEC_CAM_Q2[0] = TMP_SPEC_TARGET_Q2[0];
+                TMP_SPEC_CAM_Q2[1] = TMP_SPEC_TARGET_Q2[1];
+                TMP_SPEC_CAM_Q2[2] = TMP_SPEC_TARGET_Q2[2];
+              } else {
+                TMP_SPEC_CAM_Q2[0] = TMP_SPEC_DESIRED_Q2[0];
+                TMP_SPEC_CAM_Q2[1] = TMP_SPEC_DESIRED_Q2[1];
+                TMP_SPEC_CAM_Q2[2] = TMP_SPEC_DESIRED_Q2[2];
+              }
+            } else {
+              TMP_SPEC_CAM_Q2[0] = TMP_SPEC_DESIRED_Q2[0];
+              TMP_SPEC_CAM_Q2[1] = TMP_SPEC_DESIRED_Q2[1];
+              TMP_SPEC_CAM_Q2[2] = TMP_SPEC_DESIRED_Q2[2];
+            }
+
+            if (!this.chaseCamInitialized || this.lastChaseTargetId !== target.id) {
+              this.chaseCamQ2[0] = TMP_SPEC_CAM_Q2[0];
+              this.chaseCamQ2[1] = TMP_SPEC_CAM_Q2[1];
+              this.chaseCamQ2[2] = TMP_SPEC_CAM_Q2[2];
+              this.chaseCamInitialized = true;
+            } else {
+              const smooth = 1 - Math.exp(-dtSec * 20);
+              this.chaseCamQ2[0] += (TMP_SPEC_CAM_Q2[0] - this.chaseCamQ2[0]) * smooth;
+              this.chaseCamQ2[1] += (TMP_SPEC_CAM_Q2[1] - this.chaseCamQ2[1]) * smooth;
+              this.chaseCamQ2[2] += (TMP_SPEC_CAM_Q2[2] - this.chaseCamQ2[2]) * smooth;
+              // Final wall safety clamp so smoothed arm NEVER clips geometry
+              if (this.currentCollider) {
+                const tr2 = this.currentCollider.traceRayInto(
+                  TMP_SPEC_TARGET_Q2,
+                  this.chaseCamQ2,
+                  MASK_SHOT,
+                  TMP_TRACE,
+                );
+                if (tr2.hit && !tr2.startsolid) {
+                  const dx = this.chaseCamQ2[0] - TMP_SPEC_TARGET_Q2[0];
+                  const dy = this.chaseCamQ2[1] - TMP_SPEC_TARGET_Q2[1];
+                  const dz = this.chaseCamQ2[2] - TMP_SPEC_TARGET_Q2[2];
+                  const dist = Math.hypot(dx, dy, dz) || 1;
+                  const safeDist = Math.max(12, tr2.fraction * dist - 10);
+                  const frac = Math.min(1, safeDist / dist);
+                  this.chaseCamQ2[0] = TMP_SPEC_TARGET_Q2[0] + dx * frac;
+                  this.chaseCamQ2[1] = TMP_SPEC_TARGET_Q2[1] + dy * frac;
+                  this.chaseCamQ2[2] = TMP_SPEC_TARGET_Q2[2] + dz * frac;
+                }
+              }
+            }
+
+            this.lastCameraQ2[0] = this.chaseCamQ2[0];
+            this.lastCameraQ2[1] = this.chaseCamQ2[1];
+            this.lastCameraQ2[2] = this.chaseCamQ2[2];
+
+            TMP_SPEC_LOOK_Q2[0] = tx + cp * cy * 96;
+            TMP_SPEC_LOOK_Q2[1] = ty + cp * sy * 96;
+            TMP_SPEC_LOOK_Q2[2] = eyeZ + sp * 64;
+            q2ToThreeInto(this.chaseCamQ2, TMP_CAM);
+            q2ToThreeInto(TMP_SPEC_LOOK_Q2, TMP_LOOK);
+            TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
+          }
+
+          this.lastChaseTargetId = target.id;
+          this.yaw = tYaw;
+          this.pitch = tPitch;
+          this.engine.camera.up.set(0, 1, 0);
+          this.engine.camera.position.copy(TMP_CAM);
+          this.engine.camera.lookAt(TMP_LOOK);
+          this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+
+          const teamColor = this.latestSnap.teamColors[target.team];
+          this.updateSpectateBanner(
+            true,
+            'chase',
+            this.chasePov === 'first' ? 'CHASE 1P' : 'CHASE 3P',
+            `SPECTATING: ${target.name} [${teamColor.toUpperCase()}] · [LMB] Next · [RMB] Prev · [V] 1st/3rd · [SPACE] Free-Cam`,
+            TEAM_CSS[teamColor],
+          );
+        } else {
+          this.lastChaseTargetId = null;
+          this.chaseCamInitialized = false;
+          this.updateSpectateBanner(false, 'chase', '', '', '');
+          this.lobbyDirector.update(
+            dtSec,
+            this.latestSnap,
+            this.currentMap,
+            this.currentCollider,
+            TMP_CAM,
+            TMP_LOOK,
+          );
+          this.engine.camera.up.set(0, 1, 0);
+          this.engine.camera.position.copy(TMP_CAM);
+          this.engine.camera.lookAt(TMP_LOOK);
+          TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
+          this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+        }
+      }
+
+      this.combatFeedback.update(dtSec);
+      const specInWater = this.currentCollider
+        ? (this.currentCollider.pointContents(this.lastCameraQ2) & CONTENTS_WATER) !== 0
+        : false;
+      this.engine.setUnderwaterState(specInWater);
+      const specUwSway = this.engine.getUnderwaterCameraSway();
+      if (specUwSway.rollRad !== 0) this.engine.camera.rotateZ(specUwSway.rollRad);
+      if (specUwSway.pitchOffsetRad !== 0) this.engine.camera.rotateX(specUwSway.pitchOffsetRad);
+      this.objectiveHud.update(
+        this.engine.camera,
+        this.latestSnap,
+        this.playerId,
+        this.latestSnap?.teamColors,
+        this.cachedViewportW,
+        this.cachedViewportH,
+      );
+    } else {
+      this.dp2Console.crosshair.setVisible(false);
+      this.freeCamActive = false;
+      this.chaseCamInitialized = false;
+      this.lastChaseTargetId = null;
+      this.updateSpectateBanner(false, 'chase', '', '', '');
+      this.engine.setUnderwaterState(false);
+      this.cancelGrenadeCook();
+      this.fpRig.root.visible = false;
+      this.engine.setFov(this.settings.fov);
+      const dirStatus = this.lobbyDirector.update(
+        dtSec,
+        this.latestSnap,
+        this.currentMap,
+        this.currentCollider,
+        TMP_CAM,
+        TMP_LOOK,
+      );
+      this.engine.camera.up.set(0, 1, 0);
+      this.engine.camera.position.copy(TMP_CAM);
+      this.engine.camera.lookAt(TMP_LOOK);
+      TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
+      this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+      if (this.lobbyCamLabelEl && dirStatus.targetLabel !== this.lastLobbyCamLabel) {
+        this.lastLobbyCamLabel = dirStatus.targetLabel;
+        this.lobbyCamLabelEl.textContent = dirStatus.targetLabel;
+      }
+      this.combatFeedback.update(dtSec);
+      if (!lobbyOpen && this.joinedRoomId) {
+        this.objectiveHud.update(
+          this.engine.camera,
+          this.latestSnap,
+          this.playerId,
+          this.latestSnap?.teamColors,
+          this.cachedViewportW,
+          this.cachedViewportH,
+        );
+      }
+    }
+
+    // 2. Adaptive jitter-buffer interpolation for remote players, spatial footsteps, & contact shadows
+    let shadowCount = 0;
+
+    for (const [remId, rem] of this.remotes.entries()) {
+      const visible = rem.alive && remId !== hiddenChaseTargetId;
+      rem.rig.root.visible = visible;
+      if (!rem.alive || rem.sampleCount === 0) continue;
+
+      this.sampleRemoteAtTime(rem, renderTimeMs, TMP_REMOTE_POSE);
+      const ix = TMP_REMOTE_POSE.x;
+      const iy = TMP_REMOTE_POSE.y;
+      const iz = TMP_REMOTE_POSE.z;
+
+      TMP_Q2[0] = ix; TMP_Q2[1] = iy; TMP_Q2[2] = iz;
+      q2ToThreeInto(TMP_Q2, TMP_POS);
+      rem.rig.root.position.copy(TMP_POS);
+
+      if (visible && shadowCount < 24) {
+        const so = shadowCount * 3;
+        SHADOW_POS_BUF[so] = TMP_POS.x;
+        SHADOW_POS_BUF[so + 1] = TMP_POS.y;
+        SHADOW_POS_BUF[so + 2] = TMP_POS.z;
+        shadowCount++;
+      }
+
+      rem.rig.root.rotation.y = TMP_REMOTE_POSE.yaw - Math.PI / 2;
+
+      const stepDist = Math.hypot(ix - rem.lastX, iy - rem.lastY);
+      rem.lastX = ix;
+      rem.lastY = iy;
+      if (stepDist > 0.15) rem.stride += dtSec * 11;
+
+      if (rem.onGround && stepDist > 0.05 && stepDist < 48) {
+        rem.stepAccum += stepDist;
+        const stepThresh = rem.crouchSliding ? 128 : 104;
+        if (rem.stepAccum >= stepThresh) {
+          rem.stepAccum = 0;
+          this.sound.playFootstep(this.mapSurface, rem.crouchSliding, TMP_POS);
+        }
+      } else if (!rem.onGround) {
+        rem.stepAccum = 0;
+      }
+
+      rem.poseVel[0] = rem.velX;
+      rem.poseVel[1] = rem.velY;
+      rem.poseVel[2] = rem.velZ;
+      rem.poseExtra.onGround = rem.onGround;
+      rem.poseExtra.marker = rem.marker;
+      rem.poseExtra.alive = rem.alive;
+      rem.poseExtra.dt = dtSec;
+      rem.rig.setPose(rem.ducked, rem.stride, TMP_REMOTE_POSE.pitch, rem.carryingFlagColor, rem.poseExtra);
+    }
+
+    this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
+
+    // 3. Sync dynamic func_plat elevators, animate flags, pickups, projectiles, smoke clouds, particles, visor & vote HUD
+    this.updateInterpolatedPlats(nowPerfMs);
+    for (const fg of this.flagMeshes.values()) {
+      if (!fg.visible) continue;
+      fg.rotation.y = Math.sin(nowPerfMs * 0.0025) * 0.18;
+      (fg.userData as ReactiveFlagUserData).flagMaterial?.update(dtSec);
+    }
+    this.pickups.update(dtSec, this.latestSnap?.pickupMask, this.latestSnap?.teamColors);
+    const snapAgeSec = Math.min(0.06, Math.max(0, (nowPerfMs - this.lastSnapAtPerfMs) / 1000));
+    this.renderBalls.length = 0;
+    let outBallCount = 0;
+    const activeRuleset = RULESET_PRESETS[this.roomSettings.ruleset];
+
+    if (this.latestSnap) {
+      const projs = this.latestSnap.projectiles;
+      const ballGrav = this.latestSnap.mode === 'instagib' ? INSTAGIB_GRAVITY : activeRuleset.ballGravity;
+      const halfBallG = 0.5 * ballGrav * snapAgeSec * snapAgeSec;
+      const halfGrenG = 0.5 * GRENADE_GRAVITY_Q2 * snapAgeSec * snapAgeSec;
+
+      for (let i = 0; i < projs.length && outBallCount < RENDER_BALLS_CAP; i++) {
+        const pr = projs[i];
+        const isGren = pr.kind === 'grenade' || pr.kind === 'smoke';
+        const g = isGren ? GRENADE_GRAVITY_Q2 : ballGrav;
+        const halfG = isGren ? halfGrenG : halfBallG;
+        const qx = pr.origin[0] + pr.velocity[0] * snapAgeSec;
+        const qy = pr.origin[1] + pr.velocity[1] * snapAgeSec;
+        const qz = pr.origin[2] + pr.velocity[2] * snapAgeSec - halfG;
+
+        const dst = this.renderBallPool[outBallCount++];
+        dst.id = pr.id;
+        dst.ownerId = pr.ownerId;
+        dst.team = pr.team;
+        dst.color = pr.color;
+        dst.kind = pr.kind;
+        dst.origin[0] = qx;
+        dst.origin[1] = qy;
+        dst.origin[2] = qz;
+        dst.velocity[0] = pr.velocity[0];
+        dst.velocity[1] = pr.velocity[1];
+        dst.velocity[2] = pr.velocity[2] - g * snapAgeSec;
+        dst.fuseMs = isGren ? Math.max(0, (pr.fuseMs ?? 750) - snapAgeSec * 1000) : undefined;
+        this.renderBalls.push(dst);
+      }
+    }
+
+    // Append active non-retired 0ms local predicted paintballs (wall-clamped & deduplicated!)
+    for (let i = 0; i < LOCAL_PRED_CAP && outBallCount < RENDER_BALLS_CAP; i++) {
+      const pb = this.localPredBalls[i];
+      if (!pb.active) continue;
+      const ageSec = (nowPerfMs - pb.spawnPerfMs) / 1000;
+      if (ageSec < 0 || ageSec >= pb.maxAgeSec) {
+        pb.active = false;
+        continue;
+      }
+
+      const trailScale = clampNum(ageSec / 0.036, 0.16, 1.0);
+      const dst = this.renderBallPool[outBallCount++];
+      dst.id = -(i + 1);
+      dst.ownerId = this.playerId ?? '';
+      dst.team = me?.team ?? 1;
+      dst.color = pb.color;
+      dst.kind = 'ball';
+      dst.origin[0] = pb.ox + pb.vx * ageSec;
+      dst.origin[1] = pb.oy + pb.vy * ageSec;
+      dst.origin[2] = pb.oz + pb.vz * ageSec - 0.5 * pb.gravity * ageSec * ageSec;
+      dst.velocity[0] = pb.vx * trailScale;
+      dst.velocity[1] = pb.vy * trailScale;
+      dst.velocity[2] = (pb.vz - pb.gravity * ageSec) * trailScale;
+      dst.fuseMs = undefined;
+      this.renderBalls.push(dst);
+    }
+
+    this.vfx.updateBalls(this.renderBalls, 0);
+    this.vfx.updateParticles(dtSec);
+    this.vfx.updateSmokeClouds(this.latestSnap?.smokeClouds, dtSec, this.engine.camera.position);
+    this.visor.update(dtSec);
+    this.dp2Console.crosshair.renderIfDirty();
+    this.updateVoteUi(nowPerfMs);
+
+    // 4. Render WebGPU frame + same-rAF Capture Studio PNG snapshot hook!
+    this.engine.render();
+    this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
+    requestAnimationFrame((t) => this.frameLoop(t));
+  }
+}
+
+const app = new Dp3WebApp();
+void app.start();

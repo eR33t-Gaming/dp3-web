@@ -1,0 +1,26 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.local
+coverage/
+output/
+.cache/
+# Never commit retail DP2 / Quake II maps, textures, models, or sounds into this repo
+pball/
+*.bsp
+*.pak
+*.wal
+*.tga
+*.wav
+*.dm2
+*.md2
+*.md3
+*.iqm
+*.pcx
+
+# Local multi-agent coordination / scratch notes (keep out of public repo)
+TEAM_SYNC.md
+SWARM-PROMPT.md
+HANDOFF.md
+HANDOFF-AUDIO-CODEX.md

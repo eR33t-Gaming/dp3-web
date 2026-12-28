@@ -1,0 +1,48 @@
+[Unit]
+Description=DP3-Web 64Hz Authoritative Paintball Server (play.er33t.com)
+Documentation=https://github.com/eR33t-Gaming/dp3-web
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/dp3-web
+
+# Pin EC2 Node 24.24.0 runtime explicitly for non-interactive systemd execution
+Environment=NODE_ENV=production
+Environment=DP3_HOST=127.0.0.1
+Environment=DP3_PORT=27950
+Environment=DP3_PBALL_DIR=/home/ubuntu/dp3-data/pball
+Environment=PATH=/home/ubuntu/.nvm/versions/node/v24.24.0/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/home/ubuntu/dp3-web/.env
+
+ExecStart=/home/ubuntu/.nvm/versions/node/v24.24.0/bin/node --import tsx /home/ubuntu/dp3-web/apps/server/src/index.ts
+
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+LimitNOFILE=65536
+MemoryMax=1G
+
+# Systemd filesystem & privilege hardening (zero write access to retail pball data!)
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadOnlyPaths=/home/ubuntu/dp3-data/pball /home/ubuntu/dp3-web
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dp3-web
+
+[Install]
+WantedBy=multi-user.target

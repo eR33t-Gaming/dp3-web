@@ -1,0 +1,2139 @@
+import * as THREE from 'three/webgpu';
+import {
+  Fn,
+  abs,
+  clamp,
+  cos,
+  dot,
+  float,
+  length,
+  max,
+  mix,
+  normalMap,
+  normalView,
+  positionLocal,
+  positionViewDirection,
+  pow,
+  sin,
+  smoothstep,
+  texture,
+  time,
+  uniform,
+  uv,
+  vec2,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import { TeamColor } from '@dp3/bsp';
+import { MARKER_PROFILES, MarkerId } from '@dp3/sim';
+import {
+  CharAtlasTileRect,
+  loadCharAtlasManifest,
+  loadDp3AssetTexture,
+  loadThirdPersonMarkerMd3,
+  loadUnpremultipliedTextureUrl,
+  resolveCharCacheUrl,
+} from './md3Loader.js';
+import { TEAM_HEX } from './paintVfx.js';
+
+export interface ThirdPersonPoseExtra {
+  velocity?: [number, number, number];
+  onGround?: boolean;
+  marker?: MarkerId;
+  alive?: boolean;
+  dt?: number;
+}
+
+export interface ThirdPersonPlayerRig {
+  root: THREE.Group;
+  setTeamColor(color: TeamColor): void;
+  setPose(
+    ducked: boolean,
+    stridePhase: number,
+    pitch: number,
+    carryingFlagColor: TeamColor | null,
+    extra?: ThirdPersonPoseExtra,
+  ): void;
+  /** Stamps a live GPU wet clearcoat paint splat in rig-local coordinates onto jersey/mask/visor. */
+  addPaintHit(localPos: THREE.Vector3 | [number, number, number], color: TeamColor, radius?: number): void;
+  /** Clears all stamped wet paint-splat hits (auto-invoked on respawn teleports). */
+  clearPaintHits(): void;
+  /** Switches the third-person marker (upgrades seamlessly to cached DP3 `g_<dir>/tris.md3` when available). */
+  setActiveMarker(marker: MarkerId): void;
+  /** Kicks the third-person marker & upper shoulders with damped shot recoil. */
+  triggerRecoil(kick?: number): void;
+  /** Drives optional tag-out "HIT! GUN UP!" surrender posture when eliminated. */
+  setAlive(alive: boolean): void;
+}
+
+type KitPartName = 'jersey' | 'pants' | 'mask' | 'lens' | 'gloves' | 'shoes';
+
+const TEAM_CODE: Record<TeamColor, 'r' | 'b' | 'p' | 'y'> = {
+  red: 'r',
+  blue: 'b',
+  purple: 'p',
+  yellow: 'y',
+};
+
+const TEAM_RGB_CSS: Record<TeamColor, { main: string; bright: string; dark: string }> = {
+  red: { main: '#df3342', bright: '#ff6b78', dark: '#5e141c' },
+  blue: { main: '#248ae6', bright: '#66c0ff', dark: '#103760' },
+  purple: { main: '#9a4ae8', bright: '#c98aff', dark: '#3f1966' },
+  yellow: { main: '#e2b222', bright: '#ffe16b', dark: '#5e470c' },
+};
+
+// ============================================================================
+// SINGLE-ATLAS GPU-TINTED TEXTURE STREAMER (270 KB SHARED ACROSS ALL 4 TEAMS!)
+// ============================================================================
+
+export interface SharedAthleteAtlas {
+  albedoTex: THREE.Texture;
+  maskRoughTex: THREE.Texture;
+  normalTex: THREE.Texture;
+  parts: Record<KitPartName, CharAtlasTileRect>;
+}
+
+let sharedAtlasPromise: Promise<SharedAthleteAtlas | null> | null = null;
+let resolvedSharedAtlas: SharedAthleteAtlas | null | undefined; // undefined = pending
+
+// Dedicated 1x1 placeholder texture (unique UUID — never aliases albedo/normal TextureNode bindings!)
+const PLACEHOLDER_MASK_ROUGH = (() => {
+  const tex = new THREE.DataTexture(new Uint8Array([0, 178, 12, 255]), 1, 1, THREE.RGBAFormat);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+})();
+
+/**
+ * Streams the single 3x2 baked character atlas (`/.cache/char/athlete_{albedo,mask_rough,normal}.webp`,
+ * ~270 KB total vs 41+ MB of per-team PNGs!) ONCE across all 4 teams & all players.
+ * Returns `null` cleanly if unbaked so standalone / raw PNG fallback stays 100% intact.
+ */
+export function loadSharedAthleteAtlas(): Promise<SharedAthleteAtlas | null> {
+  if (sharedAtlasPromise) return sharedAtlasPromise;
+  sharedAtlasPromise = (async (): Promise<SharedAthleteAtlas | null> => {
+    const manifest = await loadCharAtlasManifest();
+    const files = manifest?.atlas?.files;
+    const parts = manifest?.atlas?.parts ?? manifest?.parts ?? manifest?.tiles ?? manifest?.rects;
+    const albedoFile = files?.albedo ?? manifest?.atlas?.albedo ?? manifest?.albedo;
+    const maskRoughFile = files?.maskRough ?? manifest?.atlas?.maskRough ?? manifest?.maskRough;
+    const normalFile = files?.normal ?? manifest?.atlas?.normal ?? manifest?.normal;
+
+    if (!albedoFile || !maskRoughFile || !normalFile || !parts) {
+      resolvedSharedAtlas = null;
+      return null;
+    }
+
+    const requiredParts: KitPartName[] = ['jersey', 'pants', 'mask', 'lens', 'gloves', 'shoes'];
+    for (let i = 0; i < requiredParts.length; i++) {
+      if (!parts[requiredParts[i]]) {
+        resolvedSharedAtlas = null;
+        return null;
+      }
+    }
+
+    const [albedoTex, maskRoughTex, normalTex] = await Promise.all([
+      loadUnpremultipliedTextureUrl(resolveCharCacheUrl(albedoFile), true),
+      loadUnpremultipliedTextureUrl(resolveCharCacheUrl(maskRoughFile), false),
+      loadUnpremultipliedTextureUrl(resolveCharCacheUrl(normalFile), false),
+    ]);
+
+    if (!albedoTex || !maskRoughTex || !normalTex) {
+      resolvedSharedAtlas = null;
+      return null;
+    }
+
+    resolvedSharedAtlas = {
+      albedoTex,
+      maskRoughTex,
+      normalTex,
+      parts: {
+        jersey: parts.jersey,
+        pants: parts.pants,
+        mask: parts.mask,
+        lens: parts.lens,
+        gloves: parts.gloves,
+        shoes: parts.shoes,
+      },
+    };
+    return resolvedSharedAtlas;
+  })();
+  return sharedAtlasPromise;
+}
+
+// ============================================================================
+// SHARED PROCEDURAL FALLBACK + ATLAS-BACKED TEAM KIT TEXTURES (FOR FP GLOVES!)
+// ============================================================================
+
+export interface TeamKitTextures {
+  jersey: THREE.Texture;
+  jerseyNormal: THREE.Texture;
+  pants: THREE.Texture;
+  pantsNormal: THREE.Texture;
+  mask: THREE.Texture;
+  maskNormal: THREE.Texture;
+  lens: THREE.Texture;
+  gloves: THREE.Texture;
+  glovesNormal: THREE.Texture;
+  shoes: THREE.Texture;
+  shoesNormal: THREE.Texture;
+  streamed: boolean;
+}
+
+interface TeamKitEntry {
+  textures: TeamKitTextures;
+  listeners: Set<(tex: TeamKitTextures) => void>;
+}
+
+const teamKitCache = new Map<TeamColor, TeamKitEntry>();
+
+function makeCanvasTexture(
+  canvas: HTMLCanvasElement,
+  srgb: boolean,
+  repeat = false,
+): THREE.CanvasTexture {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.flipY = true;
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.wrapS = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createNeutralDataTexture(r: number, g: number, b: number, srgb: boolean): THREE.DataTexture {
+  const data = new Uint8Array([r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255]);
+  const tex = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makeFabricNormalCanvas(
+  size: number,
+  pattern: 'hex' | 'cordura' | 'polymer' | 'kevlar',
+): THREE.Texture {
+  if (typeof document === 'undefined') {
+    return createNeutralDataTexture(128, 128, 255, false);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(128, 128, 255, false);
+
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let nx = 0;
+      let ny = 0;
+      if (pattern === 'hex') {
+        const fx = (x % 8) / 8;
+        const fy = ((y + ((x >> 3) & 1) * 4) % 8) / 8;
+        nx = Math.sin(fx * Math.PI * 2) * 0.24;
+        ny = Math.sin(fy * Math.PI * 2) * 0.24;
+      } else if (pattern === 'cordura') {
+        const weave = ((x >> 2) + (y >> 2)) & 1 ? 1 : -1;
+        nx = Math.sin((x % 4) * Math.PI * 0.5) * 0.18 * weave;
+        ny = Math.cos((y % 4) * Math.PI * 0.5) * 0.18 * weave;
+      } else if (pattern === 'kevlar') {
+        const diag = ((x + y) % 6) / 6;
+        nx = Math.sin(diag * Math.PI * 2) * 0.26;
+        ny = Math.cos(((x - y + 600) % 6) / 6 * Math.PI * 2) * 0.22;
+      } else {
+        const h1 = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+        const h2 = Math.sin(x * 39.346 + y * 11.135) * 24634.6345;
+        nx = ((h1 - Math.floor(h1)) - 0.5) * 0.14;
+        ny = ((h2 - Math.floor(h2)) - 0.5) * 0.14;
+      }
+      const nz = Math.sqrt(Math.max(0.01, 1 - nx * nx - ny * ny));
+      const idx = (y * size + x) * 4;
+      d[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      d[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      d[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      d[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return makeCanvasTexture(canvas, false, true);
+}
+
+/**
+ * Generates crisp 4-quadrant procedural jersey matching DP3's `default*_jersey.png` atlas layout.
+ */
+function makeProceduralJerseyTexture(color: TeamColor): THREE.Texture {
+  const pal = TEAM_RGB_CSS[color];
+  if (typeof document === 'undefined') {
+    const c = new THREE.Color(TEAM_HEX[color]);
+    return createNeutralDataTexture(Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255), true);
+  }
+  const s = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = s;
+  canvas.height = s;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(128, 128, 200, true);
+
+  ctx.fillStyle = '#1b2028';
+  ctx.fillRect(0, 0, s, s);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.035)';
+  for (let y = 0; y < s; y += 8) {
+    for (let x = (y % 16 === 0 ? 0 : 4); x < s; x += 8) {
+      ctx.fillRect(x, y, 3, 3);
+    }
+  }
+
+  // Bottom-left quadrant (canvas y: 256..512, x: 0..256): FRONT CHEST
+  const chestGrad = ctx.createLinearGradient(30, 260, 226, 500);
+  chestGrad.addColorStop(0, pal.bright);
+  chestGrad.addColorStop(0.55, pal.main);
+  chestGrad.addColorStop(1, pal.dark);
+  ctx.fillStyle = chestGrad;
+  ctx.beginPath();
+  ctx.moveTo(48, 272);
+  ctx.lineTo(208, 272);
+  ctx.lineTo(232, 370);
+  ctx.lineTo(188, 496);
+  ctx.lineTo(68, 496);
+  ctx.lineTo(24, 370);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#e5edf7';
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  ctx.fillStyle = '#191f28';
+  ctx.beginPath();
+  ctx.ellipse(128, 360, 56, 72, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = pal.bright;
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  ctx.fillStyle = '#eef4fb';
+  ctx.font = '900 54px "Arial Black", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('dp', 128, 354);
+
+  ctx.fillStyle = pal.main;
+  for (let i = 0; i < 3; i++) {
+    ctx.fillRect(92, 400 + i * 22, 72, 13);
+  }
+
+  // Top-right quadrant (canvas y: 0..256, x: 256..512): BACK PANEL
+  ctx.fillStyle = pal.main;
+  ctx.beginPath();
+  ctx.moveTo(298, 18);
+  ctx.lineTo(470, 18);
+  ctx.lineTo(484, 140);
+  ctx.lineTo(444, 240);
+  ctx.lineTo(324, 240);
+  ctx.lineTo(284, 140);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#dce6f2';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+  ctx.fillStyle = pal.dark;
+  for (let i = -1; i <= 1; i++) {
+    ctx.beginPath();
+    ctx.ellipse(384 + i * 26, 134, 12, 76, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Top-left & Bottom-right quadrants: SLEEVES + SHOULDER STRIPES
+  const drawSleeve = (ox: number, oy: number) => {
+    ctx.fillStyle = pal.main;
+    ctx.fillRect(ox + 68, oy + 12, 120, 232);
+    ctx.fillStyle = '#dfe7f2';
+    ctx.fillRect(ox + 92, oy + 16, 72, 48);
+    ctx.fillStyle = '#1d242e';
+    ctx.fillRect(ox + 96, oy + 82, 64, 28);
+    ctx.fillRect(ox + 96, oy + 128, 64, 28);
+    ctx.strokeStyle = '#e5edf7';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(ox + 68, oy + 12, 120, 232);
+  };
+  drawSleeve(0, 0);
+  drawSleeve(256, 256);
+
+  return makeCanvasTexture(canvas, true, false);
+}
+
+function makeProceduralPantsTexture(color: TeamColor): THREE.Texture {
+  const pal = TEAM_RGB_CSS[color];
+  if (typeof document === 'undefined') {
+    return createNeutralDataTexture(32, 38, 48, true);
+  }
+  const s = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = s;
+  canvas.height = s;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(32, 38, 48, true);
+
+  ctx.fillStyle = '#1b2029';
+  ctx.fillRect(0, 0, s, s);
+  ctx.fillStyle = pal.main;
+  ctx.fillRect(36, 0, 68, s);
+  ctx.fillRect(152, 0, 68, s);
+  ctx.fillStyle = '#252c38';
+  ctx.fillRect(46, 98, 52, 76);
+  ctx.fillRect(158, 98, 52, 76);
+  ctx.fillStyle = '#d4dde9';
+  ctx.fillRect(52, 108, 40, 24);
+  ctx.fillRect(164, 108, 40, 24);
+  ctx.strokeStyle = '#d7e0ec';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(36, 2, 68, s - 4);
+  ctx.strokeRect(152, 2, 68, s - 4);
+
+  return makeCanvasTexture(canvas, true, false);
+}
+
+function makeProceduralMaskTexture(color: TeamColor): THREE.Texture {
+  const pal = TEAM_RGB_CSS[color];
+  if (typeof document === 'undefined') {
+    return createNeutralDataTexture(26, 30, 38, true);
+  }
+  const w = 512;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(26, 30, 38, true);
+
+  ctx.fillStyle = '#1c222c';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = pal.main;
+  ctx.fillRect(0, 0, w, 98);
+  ctx.fillStyle = '#161b23';
+  ctx.fillRect(108, 22, 296, 62);
+
+  ctx.fillStyle = '#252c36';
+  ctx.fillRect(96, 96, 320, 148);
+  ctx.fillStyle = '#0a0d12';
+  for (let col = -7; col <= 7; col++) {
+    const x = w * 0.5 + col * 16;
+    const rows = Math.abs(col) < 4 ? 3 : 2;
+    for (let r = 0; r < rows; r++) {
+      ctx.fillRect(x - 3, 120 + r * 30, 6, 20);
+    }
+  }
+  for (const side of [28, w - 88]) {
+    ctx.fillStyle = '#12161d';
+    for (let i = 0; i < 4; i++) {
+      ctx.fillRect(side + i * 14, 24, 7, 46);
+    }
+  }
+  return makeCanvasTexture(canvas, true, false);
+}
+
+function makeProceduralLensTexture(color: TeamColor): THREE.Texture {
+  const pal = TEAM_RGB_CSS[color];
+  if (typeof document === 'undefined') {
+    const c = new THREE.Color(TEAM_HEX[color]);
+    return createNeutralDataTexture(Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255), true);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(100, 180, 255, true);
+
+  const grad = ctx.createLinearGradient(0, 0, 256, 128);
+  grad.addColorStop(0.0, pal.dark);
+  grad.addColorStop(0.32, pal.main);
+  grad.addColorStop(0.55, pal.bright);
+  grad.addColorStop(0.78, pal.main);
+  grad.addColorStop(1.0, pal.dark);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 128);
+
+  const sheen = ctx.createLinearGradient(0, 14, 0, 62);
+  sheen.addColorStop(0, 'rgba(255,255,255,0.42)');
+  sheen.addColorStop(0.5, 'rgba(255,255,255,0.08)');
+  sheen.addColorStop(1, 'rgba(255,255,255,0.0)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, 14, 256, 48);
+
+  return makeCanvasTexture(canvas, true, false);
+}
+
+function makeProceduralGlovesTexture(color: TeamColor): THREE.Texture {
+  const pal = TEAM_RGB_CSS[color];
+  if (typeof document === 'undefined') {
+    return createNeutralDataTexture(42, 48, 58, true);
+  }
+  const s = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = s;
+  canvas.height = s;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(42, 48, 58, true);
+
+  ctx.fillStyle = '#242a34';
+  ctx.fillRect(0, 0, s, s);
+  ctx.fillStyle = pal.main;
+  ctx.fillRect(16, 14, 96, 104);
+  ctx.fillRect(144, 14, 96, 104);
+  ctx.fillStyle = '#e5edf7';
+  for (let i = 0; i < 4; i++) {
+    ctx.fillRect(24 + i * 22, 48, 14, 20);
+    ctx.fillRect(152 + i * 22, 48, 14, 20);
+  }
+  ctx.fillStyle = '#171c24';
+  ctx.fillRect(0, 134, s, 122);
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  for (let y = 144; y < s; y += 12) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(s, y);
+    ctx.stroke();
+  }
+  return makeCanvasTexture(canvas, true, false);
+}
+
+function makeProceduralShoesTexture(color: TeamColor): THREE.Texture {
+  const pal = TEAM_RGB_CSS[color];
+  if (typeof document === 'undefined') {
+    return createNeutralDataTexture(30, 34, 42, true);
+  }
+  const s = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = s;
+  canvas.height = s;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return createNeutralDataTexture(30, 34, 42, true);
+
+  ctx.fillStyle = '#1e242e';
+  ctx.fillRect(0, 0, s, s);
+  ctx.fillStyle = pal.main;
+  ctx.fillRect(0, 20, s, 38);
+  ctx.fillRect(0, s - 58, s, 38);
+  ctx.fillStyle = '#d7e0ec';
+  ctx.fillRect(0, 56, s, 8);
+  ctx.fillRect(0, s - 66, s, 8);
+  return makeCanvasTexture(canvas, true, false);
+}
+
+let sharedFabricNormals: {
+  hex: THREE.Texture;
+  cordura: THREE.Texture;
+  polymer: THREE.Texture;
+  kevlar: THREE.Texture;
+} | null = null;
+
+function getFallbackNormals() {
+  if (!sharedFabricNormals) {
+    sharedFabricNormals = {
+      hex: makeFabricNormalCanvas(128, 'hex'),
+      cordura: makeFabricNormalCanvas(128, 'cordura'),
+      polymer: makeFabricNormalCanvas(128, 'polymer'),
+      kevlar: makeFabricNormalCanvas(128, 'kevlar'),
+    };
+  }
+  return sharedFabricNormals;
+}
+
+/**
+ * Crops & team-tints a single tile (`jersey` or `gloves`) directly from the already-loaded
+ * 3x2 baked single atlas (0 extra HTTP fetches!) so `models.ts` first-person gloves & sleeves
+ * never trigger legacy 44 MB `/assets/pball/players/male/default*` PNG downloads!
+ */
+function extractTintedTileFromAtlas(
+  atlas: SharedAthleteAtlas,
+  part: KitPartName,
+  color: TeamColor,
+): { albedo: THREE.Texture; normal: THREE.Texture } | null {
+  if (typeof document === 'undefined') return null;
+  const aImg = atlas.albedoTex.image as CanvasImageSource & { width?: number; height?: number };
+  const mImg = atlas.maskRoughTex.image as CanvasImageSource & { width?: number; height?: number };
+  const nImg = atlas.normalTex.image as CanvasImageSource & { width?: number; height?: number };
+  const aw = aImg?.width ?? 0;
+  const ah = aImg?.height ?? 0;
+  if (aw < 16 || ah < 16) return null;
+
+  const rect = atlas.parts[part];
+  const sx = Math.max(0, Math.round(rect.u0 * aw));
+  const sy = Math.max(0, Math.round((1 - rect.v1) * ah));
+  const sw = Math.max(1, Math.round((rect.u1 - rect.u0) * aw));
+  const sh = Math.max(1, Math.round((rect.v1 - rect.v0) * ah));
+  const outSize = 512;
+
+  const albCanvas = document.createElement('canvas');
+  albCanvas.width = outSize;
+  albCanvas.height = outSize;
+  const aCtx = albCanvas.getContext('2d');
+
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = outSize;
+  maskCanvas.height = outSize;
+  const mCtx = maskCanvas.getContext('2d');
+
+  const normCanvas = document.createElement('canvas');
+  normCanvas.width = outSize;
+  normCanvas.height = outSize;
+  const nCtx = normCanvas.getContext('2d');
+
+  if (!aCtx || !mCtx || !nCtx) return null;
+
+  aCtx.drawImage(aImg, sx, sy, sw, sh, 0, 0, outSize, outSize);
+  mCtx.drawImage(mImg, sx, sy, sw, sh, 0, 0, outSize, outSize);
+  nCtx.drawImage(nImg, sx, sy, sw, sh, 0, 0, outSize, outSize);
+
+  const aData = aCtx.getImageData(0, 0, outSize, outSize);
+  const mData = mCtx.getImageData(0, 0, outSize, outSize).data;
+  const px = aData.data;
+
+  // Match GPU TSL linear team tinting (`baseRgb * uTeamColor * 1.18`) in exact sRGB->Linear->sRGB space
+  const teamCol = new THREE.Color(TEAM_HEX[color]);
+  const tr = teamCol.r * 1.18;
+  const tg = teamCol.g * 1.18;
+  const tb = teamCol.b * 1.18;
+  const inv255 = 1 / 255;
+
+  for (let i = 0; i < px.length; i += 4) {
+    const mask = mData[i] * inv255;
+    if (mask <= 0.004) continue;
+    const invM = 1 - mask;
+    const sr = px[i] * inv255;
+    const sg = px[i + 1] * inv255;
+    const sb = px[i + 2] * inv255;
+    const lr = Math.pow(sr, 2.2);
+    const lg = Math.pow(sg, 2.2);
+    const lb = Math.pow(sb, 2.2);
+    const outR = Math.min(1, lr * invM + lr * tr * mask);
+    const outG = Math.min(1, lg * invM + lg * tg * mask);
+    const outB = Math.min(1, lb * invM + lb * tb * mask);
+    px[i] = Math.round(Math.pow(outR, 1 / 2.2) * 255);
+    px[i + 1] = Math.round(Math.pow(outG, 1 / 2.2) * 255);
+    px[i + 2] = Math.round(Math.pow(outB, 1 / 2.2) * 255);
+    px[i + 3] = 255;
+  }
+  aCtx.putImageData(aData, 0, 0);
+
+  return {
+    albedo: makeCanvasTexture(albCanvas, true, false),
+    normal: makeCanvasTexture(normCanvas, false, false),
+  };
+}
+
+/**
+ * Returns immediately usable procedural PBR kit textures for `color` while upgrading
+ * transparently from the single 270 KB baked `/.cache/char/` atlas (zero legacy 44 MB PNG fetches!),
+ * or falling back to read-only `/assets/pball/players/male/default{r,b,p,y}_*.png` when unbaked.
+ * Used directly by `models.ts` for first-person gloves & jersey sleeves!
+ */
+export function acquireTeamKitTextures(
+  color: TeamColor,
+  onUpgrade?: (tex: TeamKitTextures) => void,
+): TeamKitTextures {
+  let entry = teamKitCache.get(color);
+  if (!entry) {
+    const norms = getFallbackNormals();
+    const textures: TeamKitTextures = {
+      jersey: makeProceduralJerseyTexture(color),
+      jerseyNormal: norms.hex,
+      pants: makeProceduralPantsTexture(color),
+      pantsNormal: norms.cordura,
+      mask: makeProceduralMaskTexture(color),
+      maskNormal: norms.polymer,
+      lens: makeProceduralLensTexture(color),
+      gloves: makeProceduralGlovesTexture(color),
+      glovesNormal: norms.kevlar,
+      shoes: makeProceduralShoesTexture(color),
+      shoesNormal: norms.cordura,
+      streamed: false,
+    };
+    entry = { textures, listeners: new Set() };
+    teamKitCache.set(color, entry);
+
+    // Prefer single baked 270 KB atlas (zero legacy PNG downloads!); fallback to raw PNGs only if unbaked
+    void loadSharedAthleteAtlas().then(async (atlas) => {
+      if (atlas) {
+        const jTile = extractTintedTileFromAtlas(atlas, 'jersey', color);
+        const gTile = extractTintedTileFromAtlas(atlas, 'gloves', color);
+        let changed = false;
+        if (jTile) {
+          entry!.textures.jersey = jTile.albedo;
+          entry!.textures.jerseyNormal = jTile.normal;
+          changed = true;
+        }
+        if (gTile) {
+          entry!.textures.gloves = gTile.albedo;
+          entry!.textures.glovesNormal = gTile.normal;
+          changed = true;
+        }
+        entry!.textures.streamed = changed;
+        if (changed) {
+          for (const cb of entry!.listeners) cb(entry!.textures);
+        }
+        return;
+      }
+
+      // Unbaked fallback: stream raw read-only DP3 player PNGs
+      const code = TEAM_CODE[color];
+      const base = `players/male/default${code}`;
+      const [j, jn, p, pn, m, mn, l, g, gn, s, sn] = await Promise.all([
+        loadDp3AssetTexture(`${base}_jersey.png`, true),
+        loadDp3AssetTexture(`${base}_jersey_n.png`, false),
+        loadDp3AssetTexture(`${base}_pants.png`, true),
+        loadDp3AssetTexture(`${base}_pants_n.png`, false),
+        loadDp3AssetTexture(`${base}_mask.png`, true),
+        loadDp3AssetTexture(`${base}_mask_n.png`, false),
+        loadDp3AssetTexture(`${base}_lens.png`, true),
+        loadDp3AssetTexture(`${base}_gloves.png`, true),
+        loadDp3AssetTexture(`${base}_gloves_n.png`, false),
+        loadDp3AssetTexture(`${base}_shoes.png`, true),
+        loadDp3AssetTexture(`${base}_shoes_n.png`, false),
+      ]);
+      let changed = false;
+      if (j) { entry!.textures.jersey = j; changed = true; }
+      if (jn) { entry!.textures.jerseyNormal = jn; changed = true; }
+      if (p) { entry!.textures.pants = p; changed = true; }
+      if (pn) { entry!.textures.pantsNormal = pn; changed = true; }
+      if (m) { entry!.textures.mask = m; changed = true; }
+      if (mn) { entry!.textures.maskNormal = mn; changed = true; }
+      if (l) { entry!.textures.lens = l; changed = true; }
+      if (g) { entry!.textures.gloves = g; changed = true; }
+      if (gn) { entry!.textures.glovesNormal = gn; changed = true; }
+      if (s) { entry!.textures.shoes = s; changed = true; }
+      if (sn) { entry!.textures.shoesNormal = sn; changed = true; }
+      entry!.textures.streamed = changed;
+      if (changed) {
+        for (const cb of entry!.listeners) cb(entry!.textures);
+      }
+    });
+  }
+
+  if (onUpgrade) {
+    entry.listeners.add(onUpgrade);
+  }
+  return entry.textures;
+}
+
+// ============================================================================
+// SCULPTED ANATOMY GEOMETRY BUILDERS (MERGED ONCE GLOBALLY FOR LOW DRAW CALLS!)
+// ============================================================================
+
+function remapGeometryUvs(
+  geom: THREE.BufferGeometry,
+  u0: number,
+  v0: number,
+  u1: number,
+  v1: number,
+): THREE.BufferGeometry {
+  const attr = geom.getAttribute('uv');
+  if (!attr) return geom;
+  const du = u1 - u0;
+  const dv = v1 - v0;
+  for (let i = 0; i < attr.count; i++) {
+    attr.setXY(i, u0 + attr.getX(i) * du, v0 + attr.getY(i) * dv);
+  }
+  attr.needsUpdate = true;
+  return geom;
+}
+
+function mergeNormalizedGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const expanded: THREE.BufferGeometry[] = [];
+  let totalVerts = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const g = parts[i].index ? parts[i].toNonIndexed() : parts[i];
+    if (!g.getAttribute('normal')) g.computeVertexNormals();
+    const pos = g.getAttribute('position');
+    totalVerts += pos.count;
+    expanded.push(g);
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+
+  let cursor = 0;
+  for (let i = 0; i < expanded.length; i++) {
+    const g = expanded[i];
+    const pos = g.getAttribute('position');
+    const norm = g.getAttribute('normal');
+    const uvAttr = g.getAttribute('uv');
+    const n = pos.count;
+    for (let v = 0; v < n; v++) {
+      const p3 = (cursor + v) * 3;
+      const p2 = (cursor + v) * 2;
+      positions[p3] = pos.getX(v);
+      positions[p3 + 1] = pos.getY(v);
+      positions[p3 + 2] = pos.getZ(v);
+      normals[p3] = norm.getX(v);
+      normals[p3 + 1] = norm.getY(v);
+      normals[p3 + 2] = norm.getZ(v);
+      if (uvAttr) {
+        uvs[p2] = uvAttr.getX(v);
+        uvs[p2 + 1] = uvAttr.getY(v);
+      }
+    }
+    cursor += n;
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  merged.computeBoundingBox();
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+/**
+ * Sculpted athletic tournament paintball torso + angled padded shoulder armor + collar.
+ * Front maps cleanly left-to-right onto `default*_jersey` chest (unmirrored `dp` logo!),
+ * back onto spine ribs, shoulder pads onto white/silver tournament sleeve stripes.
+ */
+function buildSculptedTorsoGeometry(): THREE.BufferGeometry {
+  const rings = [
+    { y: 0.0, rx: 0.165, rzFront: 0.115, rzBack: 0.115, zOff: 0.0 },
+    { y: 0.1, rx: 0.16, rzFront: 0.12, rzBack: 0.118, zOff: 0.0 },
+    { y: 0.22, rx: 0.185, rzFront: 0.138, rzBack: 0.132, zOff: -0.004 },
+    { y: 0.36, rx: 0.225, rzFront: 0.155, rzBack: 0.142, zOff: -0.008 },
+    { y: 0.48, rx: 0.235, rzFront: 0.145, rzBack: 0.135, zOff: -0.005 },
+    { y: 0.545, rx: 0.145, rzFront: 0.105, rzBack: 0.105, zOff: 0.0 },
+    { y: 0.575, rx: 0.088, rzFront: 0.088, rzBack: 0.088, zOff: 0.0 },
+  ];
+
+  const segs = 20;
+  const posList: number[] = [];
+  const uvList: number[] = [];
+
+  const buildHalf = (isFront: boolean) => {
+    const halfSegs = segs / 2;
+    const gridPos: [number, number, number][][] = [];
+    const gridUv: [number, number][][] = [];
+
+    for (let r = 0; r < rings.length; r++) {
+      const ring = rings[r];
+      const vFrac = r / (rings.length - 1);
+      const rowPos: [number, number, number][] = [];
+      const rowUv: [number, number][] = [];
+      for (let s = 0; s <= halfSegs; s++) {
+        const uFrac = s / halfSegs;
+        const ang = isFront ? -uFrac * Math.PI : Math.PI - uFrac * Math.PI;
+        const cx = Math.cos(ang);
+        const sz = Math.sin(ang);
+        const pecBoost = isFront && r === 3 ? 1.0 + 0.08 * Math.sin(uFrac * Math.PI) : 1.0;
+        const rz = (sz < 0 ? ring.rzFront : ring.rzBack) * pecBoost;
+        const px = cx * ring.rx;
+        const py = ring.y;
+        const pz = sz * rz + ring.zOff;
+        rowPos.push([px, py, pz]);
+
+        if (isFront) {
+          // Map cleanly left-to-right onto DP3 front chest (`u: 0.08..0.48, v: 0.03..0.48`) so `dp` reads unmirrored
+          rowUv.push([0.08 + uFrac * 0.4, 0.03 + vFrac * 0.45]);
+        } else {
+          // Map cleanly onto DP3 back panel (`u: 0.54..0.96, v: 0.52..0.97`)
+          rowUv.push([0.54 + uFrac * 0.42, 0.52 + vFrac * 0.45]);
+        }
+      }
+      gridPos.push(rowPos);
+      gridUv.push(rowUv);
+    }
+
+    for (let r = 0; r < rings.length - 1; r++) {
+      for (let s = 0; s < halfSegs; s++) {
+        const a = gridPos[r][s];
+        const b = gridPos[r][s + 1];
+        const c = gridPos[r + 1][s + 1];
+        const d = gridPos[r + 1][s];
+        const ua = gridUv[r][s];
+        const ub = gridUv[r][s + 1];
+        const uc = gridUv[r + 1][s + 1];
+        const ud = gridUv[r + 1][s];
+
+        // Outward CCW winding (front chest -> -Z, back spine -> +Z)
+        posList.push(...a, ...b, ...c, ...a, ...c, ...d);
+        uvList.push(...ua, ...ub, ...uc, ...ua, ...uc, ...ud);
+      }
+    }
+  };
+
+  buildHalf(true);
+  buildHalf(false);
+
+  const torsoCore = new THREE.BufferGeometry();
+  torsoCore.setAttribute('position', new THREE.Float32BufferAttribute(posList, 3));
+  torsoCore.setAttribute('uv', new THREE.Float32BufferAttribute(uvList, 2));
+  torsoCore.computeVertexNormals();
+
+  const parts: THREE.BufferGeometry[] = [torsoCore];
+  for (const side of [-1, 1]) {
+    const pad = new THREE.SphereGeometry(0.112, 12, 10);
+    pad.scale(0.95, 0.78, 1.12);
+    pad.rotateZ(side * -0.26);
+    pad.translate(side * 0.245, 0.455, -0.008);
+    remapGeometryUvs(pad, 0.6, 0.06, 0.92, 0.44);
+    parts.push(pad);
+  }
+
+  const collar = new THREE.CylinderGeometry(0.088, 0.105, 0.055, 14);
+  collar.translate(0, 0.585, 0);
+  remapGeometryUvs(collar, 0.22, 0.42, 0.36, 0.48);
+  parts.push(collar);
+
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildHarnessBeltGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const waistBand = new THREE.CylinderGeometry(0.184, 0.186, 0.13, 18);
+  waistBand.scale(1.0, 1.0, 0.78);
+  waistBand.translate(0, 0.075, 0.02);
+  parts.push(waistBand);
+
+  const packBody = new THREE.BoxGeometry(0.36, 0.175, 0.105);
+  packBody.translate(0, 0.095, 0.155);
+  parts.push(packBody);
+
+  const xOffs = [-0.128, -0.043, 0.043, 0.128];
+  const tilts = [0.16, 0.05, -0.05, -0.16];
+  for (let i = 0; i < 4; i++) {
+    const sleeve = new THREE.CylinderGeometry(0.039, 0.036, 0.155, 10);
+    sleeve.rotateZ(tilts[i]);
+    sleeve.translate(xOffs[i], 0.095, 0.198);
+    parts.push(sleeve);
+  }
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildPodsGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const xOffs = [-0.128, -0.043, 0.043, 0.128];
+  const tilts = [0.16, 0.05, -0.05, -0.16];
+  for (let i = 0; i < 4; i++) {
+    const tube = new THREE.CylinderGeometry(0.034, 0.031, 0.235, 10);
+    tube.rotateZ(tilts[i]);
+    tube.translate(xOffs[i], 0.092, 0.205);
+    parts.push(tube);
+
+    const lid = new THREE.CylinderGeometry(0.037, 0.035, 0.026, 10);
+    lid.rotateZ(tilts[i]);
+    lid.translate(xOffs[i] - Math.sin(tilts[i]) * 0.12, 0.092 + Math.cos(tilts[i]) * 0.12, 0.205);
+    parts.push(lid);
+  }
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildMaskShellGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+
+  const cranium = new THREE.SphereGeometry(0.155, 16, 12);
+  cranium.scale(0.96, 1.06, 1.06);
+  cranium.translate(0, 0.145, 0.012);
+  remapGeometryUvs(cranium, 0.34, 0.78, 0.66, 0.96);
+  parts.push(cranium);
+
+  const strap = new THREE.CylinderGeometry(0.158, 0.158, 0.048, 16, 1, true, -Math.PI * 0.62, Math.PI * 1.24);
+  strap.translate(0, 0.155, 0.014);
+  remapGeometryUvs(strap, 0.36, 0.04, 0.64, 0.18);
+  parts.push(strap);
+
+  const brow = new THREE.CylinderGeometry(0.166, 0.178, 0.042, 16, 1, false, Math.PI * 0.62, Math.PI * 0.76);
+  brow.rotateX(-0.16);
+  brow.translate(0, 0.226, -0.028);
+  remapGeometryUvs(brow, 0.26, 0.72, 0.74, 0.88);
+  parts.push(brow);
+
+  const jaw = new THREE.CylinderGeometry(0.152, 0.105, 0.132, 16, 3, false, Math.PI * 0.56, Math.PI * 0.88);
+  const jPos = jaw.getAttribute('position');
+  for (let i = 0; i < jPos.count; i++) {
+    const x = jPos.getX(i);
+    const y = jPos.getY(i);
+    const z = jPos.getZ(i);
+    const centerFactor = Math.max(0, 1 - Math.abs(x) / 0.15);
+    const chinPinch = y < 0 ? 1 + (y / 0.066) * 0.15 : 1;
+    jPos.setXYZ(i, x * chinPinch, y - centerFactor * 0.015, z - centerFactor * 0.048);
+  }
+  jaw.computeVertexNormals();
+  jaw.translate(0, 0.048, -0.025);
+  remapGeometryUvs(jaw, 0.22, 0.24, 0.78, 0.64);
+  parts.push(jaw);
+
+  for (const side of [-1, 1]) {
+    const ear = new THREE.BoxGeometry(0.036, 0.115, 0.135);
+    ear.rotateY(side * 0.22);
+    ear.rotateZ(side * 0.12);
+    ear.translate(side * 0.148, 0.105, -0.008);
+    remapGeometryUvs(ear, side < 0 ? 0.02 : 0.78, 0.66, side < 0 ? 0.22 : 0.98, 0.95);
+    parts.push(ear);
+  }
+
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildVisorLensGeometry(): THREE.BufferGeometry {
+  const lens = new THREE.CylinderGeometry(
+    0.162,
+    0.158,
+    0.094,
+    18,
+    4,
+    false,
+    Math.PI * 0.62,
+    Math.PI * 0.76,
+  );
+  const pos = lens.getAttribute('position');
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const center = Math.max(0, 1 - Math.abs(x) / 0.16);
+    const bulge = 1 + 0.055 * (1 - (y / 0.047) * (y / 0.047));
+    const noseCut = y < -0.022 ? center * 0.016 : 0;
+    pos.setXYZ(i, x * bulge, y + noseCut, z * bulge - center * 0.016);
+  }
+  lens.computeVertexNormals();
+  lens.translate(0, 0.152, -0.022);
+  remapGeometryUvs(lens, 0.06, 0.14, 0.94, 0.86);
+  return lens;
+}
+
+function buildUpperArmGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const bicep = new THREE.CylinderGeometry(0.064, 0.053, 0.26, 12);
+  bicep.translate(0, -0.135, 0);
+  remapGeometryUvs(bicep, 0.18, 0.56, 0.48, 0.96);
+  parts.push(bicep);
+
+  const elbowPad = new THREE.SphereGeometry(0.056, 10, 8);
+  elbowPad.scale(0.96, 1.05, 1.08);
+  elbowPad.translate(0, -0.265, 0.008);
+  remapGeometryUvs(elbowPad, 0.24, 0.62, 0.42, 0.8);
+  parts.push(elbowPad);
+
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildForearmGloveGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const forearm = new THREE.CylinderGeometry(0.051, 0.04, 0.195, 10);
+  forearm.translate(0, -0.098, 0);
+  remapGeometryUvs(forearm, 0.12, 0.06, 0.44, 0.44);
+  parts.push(forearm);
+
+  const cuff = new THREE.CylinderGeometry(0.044, 0.044, 0.036, 10);
+  cuff.translate(0, -0.195, 0);
+  remapGeometryUvs(cuff, 0.12, 0.54, 0.44, 0.68);
+  parts.push(cuff);
+
+  const palm = new THREE.BoxGeometry(0.066, 0.072, 0.082);
+  palm.translate(0, -0.242, -0.01);
+  remapGeometryUvs(palm, 0.08, 0.54, 0.44, 0.96);
+  parts.push(palm);
+
+  const knuckles = new THREE.SphereGeometry(0.04, 10, 8);
+  knuckles.scale(0.95, 0.72, 1.12);
+  knuckles.translate(0, -0.264, -0.025);
+  remapGeometryUvs(knuckles, 0.56, 0.58, 0.92, 0.96);
+  parts.push(knuckles);
+
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildThighGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const hipCap = new THREE.SphereGeometry(0.092, 10, 8);
+  hipCap.scale(0.95, 0.88, 1.02);
+  remapGeometryUvs(hipCap, 0.14, 0.74, 0.42, 0.96);
+  parts.push(hipCap);
+
+  const quad = new THREE.CylinderGeometry(0.092, 0.072, 0.35, 12);
+  quad.translate(0, -0.175, 0);
+  remapGeometryUvs(quad, 0.14, 0.34, 0.44, 0.96);
+  parts.push(quad);
+
+  const kneePad = new THREE.SphereGeometry(0.074, 10, 8);
+  kneePad.scale(0.95, 1.14, 1.08);
+  kneePad.translate(0, -0.355, -0.016);
+  remapGeometryUvs(kneePad, 0.16, 0.36, 0.4, 0.62);
+  parts.push(kneePad);
+
+  return mergeNormalizedGeometries(parts);
+}
+
+function buildShinGeometry(): THREE.BufferGeometry {
+  const calf = new THREE.CylinderGeometry(0.068, 0.054, 0.315, 12);
+  calf.translate(0, -0.155, 0.004);
+  remapGeometryUvs(calf, 0.56, 0.04, 0.86, 0.58);
+  return calf;
+}
+
+function buildCleatGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const ankle = new THREE.CylinderGeometry(0.054, 0.058, 0.06, 10);
+  ankle.translate(0, -0.01, 0.005);
+  remapGeometryUvs(ankle, 0.1, 0.1, 0.4, 0.45);
+  parts.push(ankle);
+
+  const shoeUpper = new THREE.BoxGeometry(0.098, 0.068, 0.215);
+  shoeUpper.translate(0, -0.024, -0.048);
+  remapGeometryUvs(shoeUpper, 0.08, 0.06, 0.92, 0.42);
+  parts.push(shoeUpper);
+
+  const toe = new THREE.SphereGeometry(0.052, 10, 8);
+  toe.scale(0.94, 0.64, 1.28);
+  toe.translate(0, -0.032, -0.145);
+  remapGeometryUvs(toe, 0.18, 0.72, 0.82, 0.96);
+  parts.push(toe);
+
+  const sole = new THREE.BoxGeometry(0.104, 0.018, 0.248);
+  sole.translate(0, -0.051, -0.058);
+  remapGeometryUvs(sole, 0.3, 0.44, 0.7, 0.6);
+  parts.push(sole);
+
+  return mergeNormalizedGeometries(parts);
+}
+
+interface SharedRigGeometries {
+  torso: THREE.BufferGeometry;
+  harnessBelt: THREE.BufferGeometry;
+  pods: THREE.BufferGeometry;
+  maskShell: THREE.BufferGeometry;
+  visorLens: THREE.BufferGeometry;
+  upperArm: THREE.BufferGeometry;
+  forearmGlove: THREE.BufferGeometry;
+  thigh: THREE.BufferGeometry;
+  shin: THREE.BufferGeometry;
+  cleat: THREE.BufferGeometry;
+  flagPole: THREE.BufferGeometry;
+  flagCloth: THREE.BufferGeometry;
+}
+
+let cachedGeoms: SharedRigGeometries | null = null;
+
+function getSharedRigGeometries(): SharedRigGeometries {
+  if (!cachedGeoms) {
+    cachedGeoms = {
+      torso: buildSculptedTorsoGeometry(),
+      harnessBelt: buildHarnessBeltGeometry(),
+      pods: buildPodsGeometry(),
+      maskShell: buildMaskShellGeometry(),
+      visorLens: buildVisorLensGeometry(),
+      upperArm: buildUpperArmGeometry(),
+      forearmGlove: buildForearmGloveGeometry(),
+      thigh: buildThighGeometry(),
+      shin: buildShinGeometry(),
+      cleat: buildCleatGeometry(),
+      flagPole: new THREE.CylinderGeometry(0.02, 0.02, 1.38, 8),
+      flagCloth: new THREE.PlaneGeometry(0.66, 0.38, 8, 2),
+    };
+  }
+  return cachedGeoms;
+}
+
+// ============================================================================
+// UNIFIED SINGLE-ATLAS TSL PHYSICAL MATERIALS (GPU TEAM-TINT + 4 PAINT HITS!)
+// ============================================================================
+
+interface PaintHitUniforms {
+  pos0: ReturnType<typeof uniform<THREE.Vector4>>;
+  pos1: ReturnType<typeof uniform<THREE.Vector4>>;
+  pos2: ReturnType<typeof uniform<THREE.Vector4>>;
+  pos3: ReturnType<typeof uniform<THREE.Vector4>>;
+  col0: ReturnType<typeof uniform<THREE.Vector4>>;
+  col1: ReturnType<typeof uniform<THREE.Vector4>>;
+  col2: ReturnType<typeof uniform<THREE.Vector4>>;
+  col3: ReturnType<typeof uniform<THREE.Vector4>>;
+}
+
+interface KitPartMaterialHandle {
+  part: KitPartName;
+  material: THREE.MeshPhysicalNodeMaterial;
+  albedoNode: ReturnType<typeof texture>;
+  maskRoughNode: ReturnType<typeof texture>;
+  normalTexNode: ReturnType<typeof texture> | null;
+  uTeamColor: ReturnType<typeof uniform<THREE.Color>>;
+  uUvRect: ReturnType<typeof uniform<THREE.Vector4>>;
+  uAtlasMode: ReturnType<typeof uniform<number>>;
+}
+
+/**
+ * Builds a single-atlas-capable WebGPU TSL `MeshPhysicalNodeMaterial` supporting:
+ * 1. Seamless zero-recompile upgrade from standalone procedural / per-team textures (`uAtlasMode = 0`)
+ *    to the shared 3x2 baked character atlas (`uAtlasMode = 1`, `uUvRect = [u0, v0, du, dv]`),
+ *    sharing 3 GPU textures (270 KB total!) across ALL 4 teams & ALL players!
+ * 2. Pixel-accurate GPU team tinting driven by `maskRough.r` (keeping white `dp` logo, silver
+ *    piping, black carbon pads, and dark mask vents 100% crisp!) + DP3 roughness (`maskRough.g`)
+ *    & metalness (`maskRough.b`).
+ * 3. Subtle competitive Fresnel rim readability + optional 4 live GPU wet paint-splat hit slots!
+ */
+function createKitPartMaterial(opts: {
+  part: KitPartName;
+  initialAlbedo: THREE.Texture;
+  initialNormal: THREE.Texture | null;
+  normalScale: number;
+  teamHex: number;
+  baseRoughness: number;
+  baseMetalness: number;
+  baseClearcoat: number;
+  baseClearcoatRoughness: number;
+  baseEmissive: number;
+  rimStrength: number;
+  iridescence?: number;
+  minTeamTint?: number;
+  tintBoost?: number;
+  minAtlasMetalness?: number;
+  localOffset?: [number, number, number];
+  hits?: PaintHitUniforms;
+}): KitPartMaterialHandle {
+  const mat = new THREE.MeshPhysicalNodeMaterial({
+    roughness: opts.baseRoughness,
+    metalness: opts.baseMetalness,
+    clearcoat: opts.baseClearcoat,
+    clearcoatRoughness: opts.baseClearcoatRoughness,
+    iridescence: opts.iridescence ?? 0,
+    iridescenceIOR: 1.45,
+    envMapIntensity: opts.iridescence ? 1.35 : 0.92,
+  });
+
+  const uUvRect = uniform(new THREE.Vector4(0, 0, 1, 1));
+  const uAtlasMode = uniform(0.0);
+  const uTeamColor = uniform(new THREE.Color(opts.teamHex));
+
+  // Sub-rect atlas UV (identity `[0,0,1,1]` in fallback mode -> exact `[u0,v0,du,dv]` in single-atlas mode!)
+  const sampleUv = uv().mul(uUvRect.zw).add(uUvRect.xy);
+
+  const albedoNode = texture(opts.initialAlbedo, sampleUv);
+  const maskRoughNode = texture(PLACEHOLDER_MASK_ROUGH, sampleUv);
+  const normalTexNode = opts.initialNormal ? texture(opts.initialNormal, sampleUv) : null;
+
+  if (normalTexNode) {
+    mat.normalNode = normalMap(normalTexNode.rgb, vec2(opts.normalScale, opts.normalScale));
+  }
+
+  const minTeamTint = opts.minTeamTint ?? 0.0;
+  const tintBoost = opts.tintBoost ?? 1.18;
+  const minAtlasMetalness = opts.minAtlasMetalness ?? opts.baseMetalness;
+
+  // Compute GPU team-tinted kit albedo + extracted DP3 roughness/metalness when single atlas is active
+  const evalKitRgb = Fn(() => {
+    const baseRgb = albedoNode.rgb;
+    const rawMask = maskRoughNode.r;
+    const effMask = minTeamTint > 0 ? max(rawMask, float(minTeamTint)) : rawMask;
+    const tinted = baseRgb.mul(uTeamColor).mul(float(tintBoost));
+    return mix(baseRgb, tinted, effMask.mul(uAtlasMode));
+  });
+
+  const kitRoughNode = mix(
+    float(opts.baseRoughness),
+    clamp(maskRoughNode.g, float(0.07), float(0.94)),
+    uAtlasMode,
+  );
+  const kitMetalNode = mix(
+    float(opts.baseMetalness),
+    max(float(minAtlasMetalness), maskRoughNode.b),
+    uAtlasMode,
+  );
+  mat.metalnessNode = kitMetalNode;
+
+  if (opts.hits && opts.localOffset) {
+    const hits = opts.hits;
+    const meshOffset = vec3(opts.localOffset[0], opts.localOffset[1], opts.localOffset[2]);
+
+    // Shared 4-slot GPU wet paint-splat evaluator in upper-body local space (zero branching!)
+    const evalPaintHits = Fn(() => {
+      const p = positionLocal.add(meshOffset);
+
+      const evalSlot = (
+        uPos: ReturnType<typeof uniform<THREE.Vector4>>,
+        uCol: ReturnType<typeof uniform<THREE.Vector4>>,
+      ) => {
+        const d = p.sub(uPos.xyz);
+        const dist = length(d);
+        const rad = max(uPos.w, float(0.0001));
+        const lobe = float(1.0).add(
+          sin(d.x.mul(36.0).add(d.y.mul(27.0)))
+            .mul(cos(d.z.mul(31.0).sub(d.x.mul(19.0))))
+            .mul(0.24),
+        );
+        return float(1.0).sub(smoothstep(rad.mul(0.52), rad.mul(lobe), dist)).mul(uCol.w);
+      };
+
+      const m0 = evalSlot(hits.pos0, hits.col0);
+      const m1 = evalSlot(hits.pos1, hits.col1);
+      const m2 = evalSlot(hits.pos2, hits.col2);
+      const m3 = evalSlot(hits.pos3, hits.col3);
+
+      let paintRgb = vec3(0.0, 0.0, 0.0);
+      paintRgb = mix(paintRgb, hits.col0.xyz, m0);
+      paintRgb = mix(paintRgb, hits.col1.xyz, m1);
+      paintRgb = mix(paintRgb, hits.col2.xyz, m2);
+      paintRgb = mix(paintRgb, hits.col3.xyz, m3);
+      const coverage = clamp(max(max(m0, m1), max(m2, m3)), float(0.0), float(1.0));
+      return vec4(paintRgb, coverage);
+    });
+
+    const hitEval = evalPaintHits();
+
+    mat.colorNode = Fn(() => {
+      const kitRgb = evalKitRgb();
+      return mix(kitRgb, hitEval.xyz.mul(1.12), hitEval.w);
+    })();
+
+    mat.roughnessNode = mix(kitRoughNode, float(0.07), hitEval.w);
+    mat.clearcoatNode = mix(float(opts.baseClearcoat), float(1.0), hitEval.w);
+    mat.clearcoatRoughnessNode = mix(float(opts.baseClearcoatRoughness), float(0.04), hitEval.w);
+
+    mat.emissiveNode = Fn(() => {
+      const ndotv = clamp(abs(dot(normalView, positionViewDirection)), float(0.0), float(1.0));
+      const rim = pow(float(1.0).sub(ndotv), float(2.85));
+      const rimGlow = uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)));
+      return mix(rimGlow, hitEval.xyz.mul(0.24), hitEval.w);
+    })();
+  } else {
+    mat.colorNode = evalKitRgb();
+    mat.roughnessNode = kitRoughNode;
+    mat.emissiveNode = Fn(() => {
+      const ndotv = clamp(abs(dot(normalView, positionViewDirection)), float(0.0), float(1.0));
+      const rim = pow(float(1.0).sub(ndotv), float(3.0));
+      return uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)));
+    })();
+  }
+
+  return {
+    part: opts.part,
+    material: mat,
+    albedoNode,
+    maskRoughNode,
+    normalTexNode,
+    uTeamColor,
+    uUvRect,
+    uAtlasMode,
+  };
+}
+
+function createCarriedFlagClothMaterial(colorHex: number): THREE.MeshPhysicalNodeMaterial {
+  const mat = new THREE.MeshPhysicalNodeMaterial({
+    color: colorHex,
+    emissive: colorHex,
+    emissiveIntensity: 0.42,
+    roughness: 0.42,
+    metalness: 0.05,
+    clearcoat: 0.18,
+    side: THREE.DoubleSide,
+  });
+  mat.positionNode = Fn(() => {
+    const pin = uv().x;
+    const w1 = sin(uv().x.mul(7.2).sub(time.mul(6.8))).mul(0.065);
+    const w2 = cos(uv().x.mul(13.5).sub(time.mul(10.6)).add(uv().y.mul(3.4))).mul(0.022);
+    const yRipple = sin(uv().x.mul(4.8).sub(time.mul(4.6))).mul(0.018).mul(pin);
+    return positionLocal.add(vec3(float(0.0), yRipple, w1.add(w2).mul(pin)));
+  })();
+  return mat;
+}
+
+/**
+ * Compact procedural third-person marker fallback (replaced seamlessly by cached `g_<dir>/tris.md3`
+ * once streamed from `/assets/pball/models/weapons/`!).
+ */
+function buildProceduralThirdPersonMarker(marker: MarkerId): THREE.Group {
+  const g = new THREE.Group();
+  const prof = MARKER_PROFILES[marker];
+  const bodyColor = new THREE.Color(prof.bodyColor).lerp(new THREE.Color(0x5a687a), 0.25);
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: bodyColor,
+    metalness: 0.62,
+    roughness: 0.28,
+  });
+  const accentMat = new THREE.MeshStandardMaterial({
+    color: prof.accentColor,
+    metalness: 0.72,
+    roughness: 0.22,
+  });
+  const hopperMat = new THREE.MeshStandardMaterial({
+    color: 0x1c222c,
+    metalness: 0.15,
+    roughness: 0.22,
+  });
+
+  const isPgp = marker === 'pgp';
+  const bodyLen = isPgp ? 0.28 : 0.48;
+  const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.072, bodyLen * 0.52), bodyMat);
+  receiver.position.set(0, 0.04, -bodyLen * 0.26);
+  g.add(receiver);
+
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, bodyLen * 0.68, 10), accentMat);
+  barrel.rotation.x = Math.PI / 2;
+  barrel.position.set(0, 0.048, -bodyLen * 0.78);
+  g.add(barrel);
+
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.105, 0.048), hopperMat);
+  grip.position.set(0, -0.025, -0.02);
+  grip.rotation.x = 0.22;
+  g.add(grip);
+
+  if (!isPgp) {
+    const hopper = new THREE.Mesh(new THREE.SphereGeometry(0.072, 10, 8), hopperMat);
+    hopper.scale.set(0.82, 0.8, 1.38);
+    hopper.position.set(0.032, 0.135, -0.14);
+    g.add(hopper);
+
+    const tank = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.18, 10), bodyMat);
+    tank.rotation.x = Math.PI / 2;
+    tank.position.set(0, -0.055, 0.085);
+    g.add(tank);
+  }
+  return g;
+}
+
+// ============================================================================
+// TWO-BONE ANALYTICAL ARM IK HELPER (ZERO PER-FRAME ALLOCATIONS!)
+// ============================================================================
+
+const IK_SHOULDER = new THREE.Vector3();
+const IK_TARGET = new THREE.Vector3();
+const IK_DIR = new THREE.Vector3();
+const IK_POLE = new THREE.Vector3();
+const IK_BEND = new THREE.Vector3();
+const IK_ELBOW = new THREE.Vector3();
+const IK_UP_DIR = new THREE.Vector3();
+const IK_DOWN_Y = new THREE.Vector3(0, -1, 0);
+const IK_INV_Q = new THREE.Quaternion();
+
+function solveTwoBoneArm(
+  upperArm: THREE.Object3D,
+  forearm: THREE.Object3D,
+  shoulderPos: THREE.Vector3,
+  targetPos: THREE.Vector3,
+  poleOffsetX: number,
+  upperLen: number,
+  foreLen: number,
+): void {
+  IK_SHOULDER.copy(shoulderPos);
+  IK_TARGET.copy(targetPos);
+  IK_DIR.subVectors(IK_TARGET, IK_SHOULDER);
+  const rawDist = IK_DIR.length();
+  const minDist = Math.abs(upperLen - foreLen) + 0.02;
+  const maxDist = upperLen + foreLen - 0.008;
+  const dist = rawDist < minDist ? minDist : rawDist > maxDist ? maxDist : rawDist;
+  if (rawDist > 1e-5) {
+    IK_DIR.multiplyScalar(1 / rawDist);
+  } else {
+    IK_DIR.set(0, -1, 0);
+  }
+
+  const cosAngle = Math.max(-1, Math.min(1, (upperLen * upperLen + dist * dist - foreLen * foreLen) / (2 * upperLen * dist)));
+  const sinAngle = Math.sqrt(Math.max(0, 1 - cosAngle * cosAngle));
+
+  IK_POLE.set(poleOffsetX, -0.78, 0.25).normalize();
+  const dotPole = IK_POLE.dot(IK_DIR);
+  IK_BEND.copy(IK_POLE).addScaledVector(IK_DIR, -dotPole);
+  const bendLen = IK_BEND.length();
+  if (bendLen > 1e-4) {
+    IK_BEND.multiplyScalar(1 / bendLen);
+  } else {
+    IK_BEND.set(poleOffsetX >= 0 ? 1 : -1, -0.5, 0).normalize();
+  }
+
+  IK_ELBOW.copy(IK_SHOULDER)
+    .addScaledVector(IK_DIR, upperLen * cosAngle)
+    .addScaledVector(IK_BEND, upperLen * sinAngle);
+
+  IK_UP_DIR.subVectors(IK_ELBOW, IK_SHOULDER).normalize();
+  upperArm.quaternion.setFromUnitVectors(IK_DOWN_Y, IK_UP_DIR);
+
+  IK_UP_DIR.subVectors(IK_TARGET, IK_ELBOW).normalize();
+  IK_INV_Q.copy(upperArm.quaternion).invert();
+  IK_UP_DIR.applyQuaternion(IK_INV_Q).normalize();
+  forearm.quaternion.setFromUnitVectors(IK_DOWN_Y, IK_UP_DIR);
+}
+
+// Scratch vectors for gun grip target computation
+const TMP_RH_TARGET = new THREE.Vector3();
+const TMP_LH_TARGET = new THREE.Vector3();
+const TMP_SHOULDER_L = new THREE.Vector3(-0.245, 0.445, -0.005);
+const TMP_SHOULDER_R = new THREE.Vector3(0.245, 0.445, -0.005);
+const TMP_GUN_QUAT = new THREE.Quaternion();
+const TMP_GUN_EULER = new THREE.Euler(0, 0, 0, 'YXZ');
+
+// ============================================================================
+// MAIN ARTICULATED TOURNAMENT PAINTBALL ATHLETE RIG FACTORY
+// ============================================================================
+
+export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRig {
+  const root = new THREE.Group();
+  const geoms = getSharedRigGeometries();
+
+  let currentColor: TeamColor = initialColor;
+  let currentMarker: MarkerId = 'autococker';
+  let aliveState = true;
+  let usingSingleAtlas = false;
+
+  // Shared 4-slot GPU wet paint-splat hit uniforms across torso, arms, mask & visor!
+  const hitUniforms: PaintHitUniforms = {
+    pos0: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    pos1: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    pos2: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    pos3: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    col0: uniform(new THREE.Vector4(1, 0, 0, 0)),
+    col1: uniform(new THREE.Vector4(1, 0, 0, 0)),
+    col2: uniform(new THREE.Vector4(1, 0, 0, 0)),
+    col3: uniform(new THREE.Vector4(1, 0, 0, 0)),
+  };
+  const hitPosArr = [hitUniforms.pos0, hitUniforms.pos1, hitUniforms.pos2, hitUniforms.pos3];
+  const hitColArr = [hitUniforms.col0, hitUniforms.col1, hitUniforms.col2, hitUniforms.col3];
+  let hitCursor = 0;
+
+  const initHex = TEAM_HEX[initialColor];
+
+  // Frame-1 instant procedural fallback textures (never blocks or fetches raw PNGs when single atlas exists!)
+  const fallbackNorms = getFallbackNormals();
+  const makeInitialKitFallback = (c: TeamColor): TeamKitTextures => {
+    const existing = teamKitCache.get(c);
+    if (existing) return existing.textures;
+    return {
+      jersey: makeProceduralJerseyTexture(c),
+      jerseyNormal: fallbackNorms.hex,
+      pants: makeProceduralPantsTexture(c),
+      pantsNormal: fallbackNorms.cordura,
+      mask: makeProceduralMaskTexture(c),
+      maskNormal: fallbackNorms.polymer,
+      lens: makeProceduralLensTexture(c),
+      gloves: makeProceduralGlovesTexture(c),
+      glovesNormal: fallbackNorms.kevlar,
+      shoes: makeProceduralShoesTexture(c),
+      shoesNormal: fallbackNorms.cordura,
+      streamed: false,
+    };
+  };
+
+  const initFallback = makeInitialKitFallback(initialColor);
+
+  // --- All 6 Kit Part TSL Physical Materials (100% single-atlas GPU-tinted + seamless fallback!) ---
+  const jerseySurface = createKitPartMaterial({
+    part: 'jersey',
+    initialAlbedo: initFallback.jersey,
+    initialNormal: initFallback.jerseyNormal,
+    normalScale: 0.72,
+    teamHex: initHex,
+    baseRoughness: 0.68,
+    baseMetalness: 0.05,
+    baseClearcoat: 0.14,
+    baseClearcoatRoughness: 0.42,
+    baseEmissive: 0.08,
+    rimStrength: 0.34,
+    localOffset: [0, 0, 0],
+    hits: hitUniforms,
+  });
+
+  const maskSurface = createKitPartMaterial({
+    part: 'mask',
+    initialAlbedo: initFallback.mask,
+    initialNormal: initFallback.maskNormal,
+    normalScale: 0.78,
+    teamHex: initHex,
+    baseRoughness: 0.38,
+    baseMetalness: 0.14,
+    baseClearcoat: 0.32,
+    baseClearcoatRoughness: 0.24,
+    baseEmissive: 0.06,
+    rimStrength: 0.38,
+    localOffset: [0, 0.59, 0],
+    hits: hitUniforms,
+  });
+
+  const visorSurface = createKitPartMaterial({
+    part: 'lens',
+    initialAlbedo: initFallback.lens,
+    initialNormal: null,
+    normalScale: 0,
+    teamHex: initHex,
+    baseRoughness: 0.08,
+    baseMetalness: 0.76,
+    baseClearcoat: 1.0,
+    baseClearcoatRoughness: 0.03,
+    baseEmissive: 0.16,
+    rimStrength: 0.52,
+    iridescence: 0.48,
+    minTeamTint: 0.58,
+    tintBoost: 1.32,
+    minAtlasMetalness: 0.72,
+    localOffset: [0, 0.59, 0],
+    hits: hitUniforms,
+  });
+
+  const pantsSurface = createKitPartMaterial({
+    part: 'pants',
+    initialAlbedo: initFallback.pants,
+    initialNormal: initFallback.pantsNormal,
+    normalScale: 0.75,
+    teamHex: initHex,
+    baseRoughness: 0.78,
+    baseMetalness: 0.06,
+    baseClearcoat: 0.06,
+    baseClearcoatRoughness: 0.6,
+    baseEmissive: 0.03,
+    rimStrength: 0.14,
+  });
+
+  const glovesSurface = createKitPartMaterial({
+    part: 'gloves',
+    initialAlbedo: initFallback.gloves,
+    initialNormal: initFallback.glovesNormal,
+    normalScale: 0.8,
+    teamHex: initHex,
+    baseRoughness: 0.64,
+    baseMetalness: 0.1,
+    baseClearcoat: 0.12,
+    baseClearcoatRoughness: 0.45,
+    baseEmissive: 0.02,
+    rimStrength: 0.12,
+  });
+
+  const shoesSurface = createKitPartMaterial({
+    part: 'shoes',
+    initialAlbedo: initFallback.shoes,
+    initialNormal: initFallback.shoesNormal,
+    normalScale: 0.7,
+    teamHex: initHex,
+    baseRoughness: 0.68,
+    baseMetalness: 0.08,
+    baseClearcoat: 0.1,
+    baseClearcoatRoughness: 0.5,
+    baseEmissive: 0.02,
+    rimStrength: 0.1,
+  });
+
+  const allKitSurfaces: KitPartMaterialHandle[] = [
+    jerseySurface,
+    maskSurface,
+    visorSurface,
+    pantsSurface,
+    glovesSurface,
+    shoesSurface,
+  ];
+
+  const applySharedAtlas = (atlas: SharedAthleteAtlas) => {
+    usingSingleAtlas = true;
+    for (let i = 0; i < allKitSurfaces.length; i++) {
+      const s = allKitSurfaces[i];
+      const r = atlas.parts[s.part];
+      s.albedoNode.value = atlas.albedoTex;
+      s.maskRoughNode.value = atlas.maskRoughTex;
+      if (s.normalTexNode) s.normalTexNode.value = atlas.normalTex;
+      s.uUvRect.value.set(r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0);
+      s.uAtlasMode.value = 1.0;
+    }
+  };
+
+  const applyLegacyFallbackKit = (kit: TeamKitTextures) => {
+    if (usingSingleAtlas) return;
+    jerseySurface.albedoNode.value = kit.jersey;
+    if (jerseySurface.normalTexNode) jerseySurface.normalTexNode.value = kit.jerseyNormal;
+    maskSurface.albedoNode.value = kit.mask;
+    if (maskSurface.normalTexNode) maskSurface.normalTexNode.value = kit.maskNormal;
+    visorSurface.albedoNode.value = kit.lens;
+    pantsSurface.albedoNode.value = kit.pants;
+    if (pantsSurface.normalTexNode) pantsSurface.normalTexNode.value = kit.pantsNormal;
+    glovesSurface.albedoNode.value = kit.gloves;
+    if (glovesSurface.normalTexNode) glovesSurface.normalTexNode.value = kit.glovesNormal;
+    shoesSurface.albedoNode.value = kit.shoes;
+    if (shoesSurface.normalTexNode) shoesSurface.normalTexNode.value = kit.shoesNormal;
+  };
+
+  // Bind single baked 270 KB atlas immediately if cached, or stream asynchronously (fallback to PNGs only if absent!)
+  if (resolvedSharedAtlas) {
+    applySharedAtlas(resolvedSharedAtlas);
+  } else {
+    void loadSharedAthleteAtlas().then((atlas) => {
+      if (atlas) {
+        applySharedAtlas(atlas);
+      } else {
+        const legacyKit = acquireTeamKitTextures(currentColor, (upgraded) => {
+          if (!usingSingleAtlas) applyLegacyFallbackKit(upgraded);
+        });
+        applyLegacyFallbackKit(legacyKit);
+      }
+    });
+  }
+
+  // --- Harness Belt, Pods, and Carried Flag Materials ---
+  const harnessMat = new THREE.MeshStandardMaterial({
+    color: 0x1a2029,
+    roughness: 0.82,
+    metalness: 0.08,
+  });
+
+  const podMat = new THREE.MeshPhysicalMaterial({
+    color: initHex,
+    emissive: initHex,
+    emissiveIntensity: 0.14,
+    roughness: 0.2,
+    metalness: 0.08,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.08,
+  });
+
+  const poleMat = new THREE.MeshStandardMaterial({
+    color: 0xd8e2ee,
+    metalness: 0.84,
+    roughness: 0.2,
+  });
+
+  // =========================================================================
+  // ARTICULATED SKELETAL HIERARCHY
+  // Origin `(0, 0, 0)` = Q2 player center; feet touch `y = -0.75m`; head crown `+0.98m`.
+  // =========================================================================
+
+  const pelvis = new THREE.Group();
+  pelvis.position.set(0, -0.02, 0);
+  root.add(pelvis);
+
+  const buildLeg = (side: -1 | 1) => {
+    const hip = new THREE.Group();
+    hip.position.set(side * 0.115, 0, 0);
+    pelvis.add(hip);
+
+    const thighMesh = new THREE.Mesh(geoms.thigh, pantsSurface.material);
+    thighMesh.receiveShadow = true;
+    hip.add(thighMesh);
+
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.36, 0);
+    hip.add(knee);
+
+    const shinMesh = new THREE.Mesh(geoms.shin, pantsSurface.material);
+    shinMesh.receiveShadow = true;
+    knee.add(shinMesh);
+
+    const ankle = new THREE.Group();
+    ankle.position.set(0, -0.31, 0);
+    knee.add(ankle);
+
+    const cleatMesh = new THREE.Mesh(geoms.cleat, shoesSurface.material);
+    cleatMesh.receiveShadow = true;
+    ankle.add(cleatMesh);
+
+    return { hip, knee, ankle };
+  };
+
+  const leftLeg = buildLeg(-1);
+  const rightLeg = buildLeg(1);
+
+  const upperBody = new THREE.Group();
+  upperBody.position.set(0, 0.02, 0);
+  pelvis.add(upperBody);
+
+  const torsoMesh = new THREE.Mesh(geoms.torso, jerseySurface.material);
+  torsoMesh.receiveShadow = true;
+  upperBody.add(torsoMesh);
+
+  const harnessMesh = new THREE.Mesh(geoms.harnessBelt, harnessMat);
+  upperBody.add(harnessMesh);
+
+  const podsMesh = new THREE.Mesh(geoms.pods, podMat);
+  upperBody.add(podsMesh);
+
+  const headGroup = new THREE.Group();
+  headGroup.position.set(0, 0.59, 0);
+  upperBody.add(headGroup);
+
+  const maskMesh = new THREE.Mesh(geoms.maskShell, maskSurface.material);
+  headGroup.add(maskMesh);
+
+  const visorMesh = new THREE.Mesh(geoms.visorLens, visorSurface.material);
+  headGroup.add(visorMesh);
+
+  const buildArm = (side: -1 | 1) => {
+    const shoulder = new THREE.Group();
+    shoulder.position.set(side * 0.245, 0.445, -0.005);
+    upperBody.add(shoulder);
+
+    const upperMesh = new THREE.Mesh(geoms.upperArm, jerseySurface.material);
+    shoulder.add(upperMesh);
+
+    const elbow = new THREE.Group();
+    elbow.position.set(0, -0.27, 0);
+    shoulder.add(elbow);
+
+    const foreMesh = new THREE.Mesh(geoms.forearmGlove, glovesSurface.material);
+    if (side < 0) foreMesh.scale.x = -1;
+    elbow.add(foreMesh);
+
+    return { shoulder, elbow };
+  };
+
+  const leftArm = buildArm(-1);
+  const rightArm = buildArm(1);
+
+  // --- Third-Person Active Marker Mount (procedural instant -> real 3-4.8K tri `g_<dir>/tris.md3`!) ---
+  const gunPivot = new THREE.Group();
+  gunPivot.position.set(0.185, 0.34, -0.19);
+  upperBody.add(gunPivot);
+
+  const markerSlots = new Map<MarkerId, THREE.Group>();
+  let activeMarkerObj: THREE.Group | null = null;
+  let markerReqToken = 0;
+
+  const attachMarker = (marker: MarkerId) => {
+    currentMarker = marker;
+    const token = ++markerReqToken;
+    let obj = markerSlots.get(marker);
+    if (!obj) {
+      obj = buildProceduralThirdPersonMarker(marker);
+      markerSlots.set(marker, obj);
+      gunPivot.add(obj);
+    }
+    if (activeMarkerObj && activeMarkerObj !== obj) {
+      activeMarkerObj.visible = false;
+    }
+    obj.visible = true;
+    activeMarkerObj = obj;
+
+    void loadThirdPersonMarkerMd3(marker).then((md3Group) => {
+      if (!md3Group) return;
+      const prev = markerSlots.get(marker);
+      if (prev && prev !== md3Group) {
+        gunPivot.remove(prev);
+      }
+      markerSlots.set(marker, md3Group);
+      gunPivot.add(md3Group);
+      md3Group.visible = currentMarker === marker && token === markerReqToken;
+      if (md3Group.visible) {
+        activeMarkerObj = md3Group;
+      }
+    });
+  };
+  attachMarker('autococker');
+
+  // --- Carried CTF Flag Banner on Lower-Back Harness (GPU TSL cloth wave!) ---
+  const carriedFlag = new THREE.Group();
+  const cPole = new THREE.Mesh(geoms.flagPole, poleMat);
+  cPole.position.set(0, 0.68, 0.25);
+  const cClothMat = createCarriedFlagClothMaterial(0xffffff);
+  const cCloth = new THREE.Mesh(geoms.flagCloth, cClothMat);
+  cCloth.rotation.y = -Math.PI / 2;
+  cCloth.position.set(0, 1.16, 0.58);
+  carriedFlag.add(cPole, cCloth);
+  carriedFlag.visible = false;
+  upperBody.add(carriedFlag);
+
+  // =========================================================================
+  // SMOOTH AUTOMATIC ANIMATION STATE (DERIVES VELOCITY/STRAFE/SLIDE/AIR!)
+  // =========================================================================
+  let hasPrevPos = false;
+  let prevX = 0;
+  let prevY = 0;
+  let prevZ = 0;
+  let lastPosePerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+
+  let smoothFwd = 0;
+  let smoothStrafe = 0;
+  let smoothVy = 0;
+  let duckBlend = 0;
+  let slideBlend = 0;
+  let airBlend = 0;
+  let recoilKick = 0;
+  let surrenderBlend = 0;
+  let idlePhase = Math.random() * Math.PI * 2;
+  let runCycle = 0;
+
+  const clearPaintHits = () => {
+    for (let i = 0; i < 4; i++) {
+      hitPosArr[i].value.set(0, 0, 0, 0);
+      hitColArr[i].value.set(1, 0, 0, 0);
+    }
+    hitCursor = 0;
+  };
+
+  const addPaintHit = (
+    localPos: THREE.Vector3 | [number, number, number],
+    color: TeamColor,
+    radius = 0.21,
+  ) => {
+    const slot = hitCursor & 3;
+    hitCursor++;
+    const lx = Array.isArray(localPos) ? localPos[0] : localPos.x;
+    const ly = Array.isArray(localPos) ? localPos[1] : localPos.y;
+    const lz = Array.isArray(localPos) ? localPos[2] : localPos.z;
+    const c = new THREE.Color(TEAM_HEX[color] ?? 0xff3b4d);
+    hitPosArr[slot].value.set(lx, ly, lz, Math.max(0.08, Math.min(0.4, radius)));
+    hitColArr[slot].value.set(c.r, c.g, c.b, 1.0);
+  };
+
+  return {
+    root,
+
+    setTeamColor(color: TeamColor) {
+      if (color === currentColor) return;
+      currentColor = color;
+      const hex = TEAM_HEX[color];
+      for (let i = 0; i < allKitSurfaces.length; i++) {
+        allKitSurfaces[i].uTeamColor.value.setHex(hex);
+      }
+      podMat.color.setHex(hex);
+      podMat.emissive.setHex(hex);
+
+      // In single-atlas mode, changing `uTeamColor` updates ALL 6 kit parts instantaneously (0 texture swaps!)
+      if (!usingSingleAtlas && resolvedSharedAtlas === null) {
+        const legacyKit = acquireTeamKitTextures(color, (upgraded) => {
+          if (currentColor === color && !usingSingleAtlas) applyLegacyFallbackKit(upgraded);
+        });
+        applyLegacyFallbackKit(legacyKit);
+      } else if (!usingSingleAtlas) {
+        applyLegacyFallbackKit(makeInitialKitFallback(color));
+      }
+    },
+
+    addPaintHit,
+    clearPaintHits,
+
+    setActiveMarker(marker: MarkerId) {
+      if (marker !== currentMarker) {
+        attachMarker(marker);
+      }
+    },
+
+    triggerRecoil(kick = 0.045) {
+      recoilKick = Math.min(1.0, recoilKick + kick * 12);
+    },
+
+    setAlive(alive: boolean) {
+      aliveState = alive;
+    },
+
+    setPose(
+      ducked: boolean,
+      stridePhase: number,
+      pitch: number,
+      carryingFlagColor: TeamColor | null,
+      extra?: ThirdPersonPoseExtra,
+    ) {
+      if (extra?.marker && extra.marker !== currentMarker) {
+        attachMarker(extra.marker);
+      }
+      if (extra?.alive !== undefined) {
+        aliveState = extra.alive;
+      }
+
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : lastPosePerfMs + 16;
+      const rawDt = extra?.dt ?? (nowMs - lastPosePerfMs) * 0.001;
+      lastPosePerfMs = nowMs;
+      const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) && rawDt > 0 ? rawDt : 0.016));
+
+      const cx = root.position.x;
+      const cy = root.position.y;
+      const cz = root.position.z;
+      let vx = 0;
+      let vy = 0;
+      let vz = 0;
+      if (extra?.velocity) {
+        vx = extra.velocity[0];
+        vy = extra.velocity[1];
+        vz = extra.velocity[2];
+        prevX = cx;
+        prevY = cy;
+        prevZ = cz;
+        hasPrevPos = true;
+      } else if (hasPrevPos) {
+        const dx = cx - prevX;
+        const dy = cy - prevY;
+        const dz = cz - prevZ;
+        const jumpDistSq = dx * dx + dy * dy + dz * dz;
+        if (jumpDistSq > 12.25) {
+          clearPaintHits();
+          smoothFwd = 0;
+          smoothStrafe = 0;
+          smoothVy = 0;
+        } else {
+          const invDt = 1 / dt;
+          vx = dx * invDt;
+          vy = dy * invDt;
+          vz = dz * invDt;
+        }
+        prevX = cx;
+        prevY = cy;
+        prevZ = cz;
+      } else {
+        prevX = cx;
+        prevY = cy;
+        prevZ = cz;
+        hasPrevPos = true;
+      }
+
+      const ry = root.rotation.y;
+      const sinY = Math.sin(ry);
+      const cosY = Math.cos(ry);
+      const fwdX = -sinY;
+      const fwdZ = -cosY;
+      const rightX = cosY;
+      const rightZ = -sinY;
+
+      const rawFwd = vx * fwdX + vz * fwdZ;
+      const rawStrafe = vx * rightX + vz * rightZ;
+      const velLerp = Math.min(1, dt * 14);
+      smoothFwd += (rawFwd - smoothFwd) * velLerp;
+      smoothStrafe += (rawStrafe - smoothStrafe) * velLerp;
+      smoothVy += (vy - smoothVy) * Math.min(1, dt * 16);
+
+      const horizSpeed = Math.hypot(smoothFwd, smoothStrafe);
+      const moveNorm = Math.min(1.25, horizSpeed / 8.8);
+
+      const blendRate = Math.min(1, dt * 13);
+      duckBlend += ((ducked ? 1 : 0) - duckBlend) * blendRate;
+      const wantSlide = ducked && horizSpeed > 4.6 ? 1 : 0;
+      slideBlend += (wantSlide - slideBlend) * Math.min(1, dt * 11);
+      const wantAir =
+        extra?.onGround !== undefined
+          ? extra.onGround
+            ? 0
+            : 1
+          : Math.abs(smoothVy) > 1.35
+            ? 1
+            : 0;
+      airBlend += (wantAir - airBlend) * Math.min(1, dt * 12);
+      surrenderBlend += ((aliveState ? 0 : 1) - surrenderBlend) * Math.min(1, dt * 10);
+      recoilKick = Math.max(0, recoilKick - dt * 9.5);
+
+      idlePhase += dt * 2.4;
+      if (horizSpeed > 0.45) {
+        runCycle += dt * Math.min(15, horizSpeed * 1.45);
+      }
+      const phase = stridePhase > 0.001 ? stridePhase : runCycle;
+      const moveWeight = Math.min(1, horizSpeed / 2.2) * (1 - slideBlend) * (1 - airBlend * 0.75);
+
+      const fwdSign = smoothFwd >= -0.4 ? 1 : -1;
+      const strafeRatio = horizSpeed > 0.5 ? Math.max(-1, Math.min(1, smoothStrafe / Math.max(1.5, horizSpeed))) : 0;
+      const pelvisStrafeYaw = -strafeRatio * 0.34 * fwdSign * moveWeight;
+
+      const runBounce = Math.abs(Math.sin(phase)) * 0.042 * moveWeight;
+      const breathY = Math.sin(idlePhase) * 0.008 * (1 - moveWeight);
+      const crouchDrop = duckBlend * (0.28 + slideBlend * 0.08);
+      pelvis.position.set(
+        slideBlend * (strafeRatio >= 0 ? 0.05 : -0.05),
+        -0.02 + runBounce + breathY - crouchDrop + airBlend * 0.07,
+        slideBlend * 0.06,
+      );
+
+      pelvis.rotation.set(
+        slideBlend * 0.28 + airBlend * -0.08,
+        pelvisStrafeYaw + slideBlend * (strafeRatio >= 0 ? -0.32 : 0.32),
+        -strafeRatio * 0.07 * moveWeight + slideBlend * (strafeRatio >= 0 ? -0.24 : 0.24),
+      );
+
+      const swingDir = fwdSign;
+      const sL = Math.sin(phase) * swingDir;
+      const sR = -sL;
+      const strideAmp = (0.64 + Math.min(0.28, moveNorm * 0.24)) * moveWeight;
+
+      let lHipX = sL * strideAmp;
+      let rHipX = sR * strideAmp;
+      let lKneeX = -Math.max(0.08, -sL * 0.94 * moveWeight + Math.max(0, sL) * 0.22 * moveWeight);
+      let rKneeX = -Math.max(0.08, -sR * 0.94 * moveWeight + Math.max(0, sR) * 0.22 * moveWeight);
+      let lAnkleX = -(lHipX * 0.35 + lKneeX * 0.45);
+      let rAnkleX = -(rHipX * 0.35 + rKneeX * 0.45);
+
+      const staticDuck = duckBlend * (1 - slideBlend);
+      if (staticDuck > 0.001) {
+        lHipX = lHipX * (1 - staticDuck) + 0.92 * staticDuck;
+        rHipX = rHipX * (1 - staticDuck) + 0.78 * staticDuck;
+        lKneeX = lKneeX * (1 - staticDuck) + -1.58 * staticDuck;
+        rKneeX = rKneeX * (1 - staticDuck) + -1.44 * staticDuck;
+        lAnkleX = lAnkleX * (1 - staticDuck) + 0.66 * staticDuck;
+        rAnkleX = rAnkleX * (1 - staticDuck) + 0.66 * staticDuck;
+      }
+
+      if (slideBlend > 0.001) {
+        lHipX = lHipX * (1 - slideBlend) + 1.18 * slideBlend;
+        lKneeX = lKneeX * (1 - slideBlend) + -0.24 * slideBlend;
+        lAnkleX = lAnkleX * (1 - slideBlend) + -0.32 * slideBlend;
+
+        rHipX = rHipX * (1 - slideBlend) + -0.36 * slideBlend;
+        rKneeX = rKneeX * (1 - slideBlend) + -1.62 * slideBlend;
+        rAnkleX = rAnkleX * (1 - slideBlend) + 0.45 * slideBlend;
+      }
+
+      if (airBlend > 0.001) {
+        lHipX = lHipX * (1 - airBlend) + 0.82 * airBlend;
+        lKneeX = lKneeX * (1 - airBlend) + -1.24 * airBlend;
+        lAnkleX = lAnkleX * (1 - airBlend) + -0.22 * airBlend;
+
+        rHipX = rHipX * (1 - airBlend) + 0.38 * airBlend;
+        rKneeX = rKneeX * (1 - airBlend) + -1.46 * airBlend;
+        rAnkleX = rAnkleX * (1 - airBlend) + -0.3 * airBlend;
+      }
+
+      leftLeg.hip.rotation.set(lHipX, 0, 0.03 + slideBlend * 0.14);
+      leftLeg.knee.rotation.set(lKneeX, 0, 0);
+      leftLeg.ankle.rotation.set(lAnkleX, 0, 0);
+
+      rightLeg.hip.rotation.set(rHipX, 0, -0.03 - slideBlend * 0.12);
+      rightLeg.knee.rotation.set(rKneeX, 0, 0);
+      rightLeg.ankle.rotation.set(rAnkleX, 0, 0);
+
+      const clampedPitch = Math.max(-1.15, Math.min(1.15, pitch));
+      const runLeanFwd = 0.09 * moveWeight + 0.2 * staticDuck + 0.12 * airBlend - 0.14 * slideBlend;
+      const spineTwistY = -pelvisStrafeYaw * 0.88 - slideBlend * (strafeRatio >= 0 ? -0.26 : 0.26);
+      const spinePitch = clampedPitch * 0.28 - runLeanFwd + recoilKick * 0.06;
+
+      upperBody.rotation.set(spinePitch, spineTwistY, -pelvis.rotation.z * 0.65);
+
+      headGroup.rotation.set(
+        clampedPitch * 0.52 + runLeanFwd * 0.45 - surrenderBlend * 0.15,
+        -spineTwistY * 0.25,
+        -upperBody.rotation.z * 0.5,
+      );
+
+      const gunPitch =
+        clampedPitch * 0.68 +
+        runLeanFwd * 0.45 +
+        recoilKick * 0.18 +
+        surrenderBlend * 0.95;
+      const gunYaw = -0.05 - slideBlend * 0.05;
+      gunPivot.position.set(
+        0.185 - duckBlend * 0.015,
+        0.34 - duckBlend * 0.015 + surrenderBlend * 0.18,
+        -0.19 + recoilKick * 0.045 - duckBlend * 0.02,
+      );
+      gunPivot.rotation.set(gunPitch, gunYaw, surrenderBlend * -0.25);
+
+      TMP_GUN_EULER.set(gunPivot.rotation.x, gunPivot.rotation.y, gunPivot.rotation.z, 'YXZ');
+      TMP_GUN_QUAT.setFromEuler(TMP_GUN_EULER);
+
+      TMP_RH_TARGET.set(0.012, -0.025, -0.02).applyQuaternion(TMP_GUN_QUAT).add(gunPivot.position);
+
+      TMP_LH_TARGET.set(-0.015, -0.035, currentMarker === 'pgp' ? -0.15 : -0.24)
+        .applyQuaternion(TMP_GUN_QUAT)
+        .add(gunPivot.position);
+      if (surrenderBlend > 0.01) {
+        TMP_LH_TARGET.x += (-0.34 - TMP_LH_TARGET.x) * surrenderBlend;
+        TMP_LH_TARGET.y += (0.86 - TMP_LH_TARGET.y) * surrenderBlend;
+        TMP_LH_TARGET.z += (-0.08 - TMP_LH_TARGET.z) * surrenderBlend;
+      }
+
+      solveTwoBoneArm(rightArm.shoulder, rightArm.elbow, TMP_SHOULDER_R, TMP_RH_TARGET, 1.0, 0.27, 0.25);
+      solveTwoBoneArm(leftArm.shoulder, leftArm.elbow, TMP_SHOULDER_L, TMP_LH_TARGET, -1.0, 0.27, 0.25);
+
+      if (carryingFlagColor) {
+        carriedFlag.visible = true;
+        const fHex = TEAM_HEX[carryingFlagColor];
+        cClothMat.color.setHex(fHex);
+        cClothMat.emissive.setHex(fHex);
+        cClothMat.emissiveIntensity = 0.42;
+      } else {
+        carriedFlag.visible = false;
+      }
+    },
+  };
+}
