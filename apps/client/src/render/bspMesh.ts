@@ -248,6 +248,9 @@ export function q2NormalToThree(n: Vec3): THREE.Vector3 {
 export interface BuiltBspScene {
   group: THREE.Group;
   streamingDone: Promise<void>;
+  /** Per-material texture streaming promises for granular loading-curtain progress tracking. */
+  streamingPromises?: readonly Promise<void>[];
+  streamingTextureCount?: number;
   drawCalls: number;
   triangles: number;
   uniqueVertices?: number;
@@ -1804,6 +1807,8 @@ export function buildBspSceneInstant(
   return {
     group,
     streamingDone: Promise.all(streamPromises).then(() => undefined),
+    streamingPromises: streamPromises,
+    streamingTextureCount: streamPromises.length,
     drawCalls,
     triangles: totalTris,
     uniqueVertices: totalUniqueVerts,

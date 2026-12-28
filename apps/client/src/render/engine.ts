@@ -1695,6 +1695,34 @@ export class Dp3WebGpuEngine {
     this.lastFrameDrawCalls = this.renderer.info?.render?.drawCalls ?? 0;
   }
 
+  /**
+   * Compiles all active WebGPU/WebGL2 material & lighting pipelines ahead of first visible frame.
+   * Gracefully skips if the active backend lacks `compileAsync` or throws on an unsupported pass.
+   */
+  async compileSceneShaders(): Promise<boolean> {
+    if (!this.rendererReady) return false;
+    const rendererWithCompile = this.renderer as unknown as {
+      compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<void>;
+    };
+    if (typeof rendererWithCompile.compileAsync !== 'function') return false;
+    try {
+      await rendererWithCompile.compileAsync(this.scene, this.camera);
+      return true;
+    } catch (err) {
+      console.warn('[DP3 Warmup compileAsync skipped]', err);
+      return false;
+    }
+  }
+
+  /**
+   * Renders one hidden warmup frame behind the loading curtain so GPU textures upload and
+   * render pipelines finish binding before the player sees Frame #1.
+   */
+  renderWarmupFrame(): void {
+    if (!this.rendererReady) return;
+    this.render();
+  }
+
   private onResize(): void {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();

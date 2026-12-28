@@ -52,7 +52,10 @@ import {
 import { FootstepSurface, SoundEngine } from './audio/soundEngine.js';
 import { Dp3NetClient } from './net/clientNet.js';
 import { BuiltBspScene, buildBspSceneInstant, Q2_TO_M, q2ToThreeInto } from './render/bspMesh.js';
+import { loadSharedAthleteAtlas } from './render/characterRig.js';
 import { Dp3WebGpuEngine, type FlagBaseState, QualityPreset } from './render/engine.js';
+import { loadPlayerIqm } from './render/iqmLoader.js';
+import { loadViewModelMaterials, loadViewModelMd3 } from './render/md3Loader.js';
 import {
   FirstPersonMarkerRig,
   ReactiveFlagMaterialHandle,
@@ -90,6 +93,12 @@ import {
   type ScoreboardInput,
   type TeamSwitchChoice,
 } from './ui/index.js';
+import {
+  LoadingBarrierController,
+  LoadingCurtainOverlay,
+  trackPromiseListProgress,
+  type LoadingCurtainMode,
+} from './ui/loadingCurtain.js';
 import type { LightmapAtlasLookup } from './visuals/bspDecalClipper.js';
 import {
   CameraFeelMode,
@@ -474,6 +483,8 @@ class Dp3WebApp {
   private loadedMapName = '';
   private mapLoadTarget = '';
   private mapLoadPromise: Promise<void> | null = null;
+  private readonly loadingBarrier = new LoadingBarrierController();
+  private readonly loadingCurtain: LoadingCurtainOverlay;
   private selectedMode: GameMode = 'ctf';
   private catalog: MapCatalogEntry[] = [];
   private rooms: RoomSummary[] = [];
@@ -775,6 +786,7 @@ class Dp3WebApp {
         this.handleTeamSwitchChoice(choice);
       },
     });
+    this.loadingCurtain = new LoadingCurtainOverlay(this.loadingBarrier);
 
     // Lane L: DP2 Demo Recorder (always-on <1MB rolling 20s highlight ring) & Scrubbable Replay Studio
     this.demoStudio = createDemoStudio({
@@ -808,7 +820,11 @@ class Dp3WebApp {
         if (header.mapName && header.mapName !== this.loadedMapName) {
           const cat = this.catalog.find((m) => m.name === header.mapName);
           const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
-          void this.ensureMapLoaded(header.mapName, source);
+          void this.ensureMapLoaded(header.mapName, source, {
+            curtainMode: 'full',
+            isDemo: true,
+            demoName: this.activeReplayTitle || header.mapName,
+          });
         }
       },
       onReplayStop: () => {
@@ -885,6 +901,7 @@ class Dp3WebApp {
       },
       disconnect: () => {
         if (this.demoStudio.isReplaying()) this.demoStudio.exitReplay();
+        this.loadingBarrier.cancelActive();
         this.joinedRoomId = null;
         this.playerId = null;
         this.latestSnap = null;
@@ -1138,7 +1155,11 @@ class Dp3WebApp {
           this.spectateBtn?.classList.remove('hidden');
           this.playBtn.textContent = 'RESUME MATCH';
           this.syncBrowserUrl(msg.roomId, msg.mapName, this.selectedMode);
-          void this.ensureMapLoaded(msg.mapName, msg.mapSource);
+          const curtainMode: LoadingCurtainMode = this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm';
+          void this.ensureMapLoaded(msg.mapName, msg.mapSource, {
+            curtainMode,
+            modeLabel: this.selectedMode.toUpperCase(),
+          });
         } else if (msg.type === 'meta') {
           this.rooms = msg.rooms;
           if (isGameMode(msg.mode)) {
@@ -1219,7 +1240,11 @@ class Dp3WebApp {
       if (targetMap) {
         const cat = this.catalog.find((m) => m.name === targetMap);
         const source = cat?.source ?? (targetMap === 'builtin_speedball' ? 'builtin' : 'bsp');
-        await this.ensureMapLoaded(targetMap, source);
+        await this.ensureMapLoaded(targetMap, source, {
+          curtainMode: 'full',
+          isDemo: true,
+          demoName: label,
+        });
       }
       this.showStudioToast(`WATCHING ${label}${targetMap ? ` · ${targetMap.toUpperCase()}` : ''}`, 2400);
     } catch (err) {
@@ -1247,7 +1272,11 @@ class Dp3WebApp {
       if (header.mapName) {
         const cat = this.catalog.find((m) => m.name === header.mapName);
         const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
-        await this.ensureMapLoaded(header.mapName, source);
+        await this.ensureMapLoaded(header.mapName, source, {
+          curtainMode: 'full',
+          isDemo: true,
+          demoName: file.name.replace(/\.(?:dm2|dp3demo)$/i, ''),
+        });
       }
       this.showStudioToast(`WATCHING ${file.name}`, 2400);
     } catch (err) {
@@ -1274,7 +1303,11 @@ class Dp3WebApp {
       if (header.mapName) {
         const cat = this.catalog.find((m) => m.name === header.mapName);
         const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
-        await this.ensureMapLoaded(header.mapName, source);
+        await this.ensureMapLoaded(header.mapName, source, {
+          curtainMode: 'full',
+          isDemo: true,
+          demoName: cleanLabel,
+        });
       }
       this.showStudioToast(
         `PLAYING ${cleanLabel.toUpperCase()}${header.mapName ? ` (${header.mapName})` : ''}`,
@@ -1290,7 +1323,7 @@ class Dp3WebApp {
       this.showStudioToast(`DEMO LINK FAILED: ${msg}`, 3200);
       const fallback = this.catalog[0];
       if (fallback) {
-        await this.ensureMapLoaded(fallback.name, fallback.source);
+        await this.ensureMapLoaded(fallback.name, fallback.source, { curtainMode: 'prewarm' });
       }
     }
   }
@@ -1695,6 +1728,7 @@ class Dp3WebApp {
 
   private applyQualityPreset(preset: QualityPreset): void {
     this.settings.preset = this.engine.setPreset(preset);
+    this.loadingBarrier.invalidateWarmCache();
     this.lowFpsAdvisor.reset();
     this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
     this.syncVisualQualityPresets(this.settings.preset);
@@ -1785,6 +1819,9 @@ class Dp3WebApp {
 
     const deepLink = this.pendingDemoDeepLink;
     this.pendingDemoDeepLink = null;
+    this.lastFramePerfMs = performance.now();
+    requestAnimationFrame((t) => this.frameLoop(t));
+
     if (deepLink) {
       await this.launchDemoDeepLink(deepLink);
     } else {
@@ -1793,11 +1830,14 @@ class Dp3WebApp {
         : undefined;
       const defaultMap = invitedEntry ?? this.catalog[0];
       if (defaultMap) {
-        await this.ensureMapLoaded(defaultMap.name, defaultMap.source);
+        // Silently pre-warm the default arena, athlete/weapon models & shaders behind the lobby menu
+        // so clicking PLAY NOW fades straight into a 100%-loaded, zero-stutter match!
+        void this.ensureMapLoaded(defaultMap.name, defaultMap.source, {
+          curtainMode: 'prewarm',
+          modeLabel: this.selectedMode.toUpperCase(),
+        });
       }
     }
-    this.lastFramePerfMs = performance.now();
-    requestAnimationFrame((t) => this.frameLoop(t));
   }
 
   private async refreshLobbyMeta(): Promise<void> {
@@ -2103,6 +2143,10 @@ class Dp3WebApp {
     this.syncInviteBanner();
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
+    // If default map is still mid-prewarm behind the lobby, seamlessly promote the curtain at its current %!
+    if (chosenMap && this.mapLoadTarget === chosenMap && this.mapLoadPromise) {
+      this.loadingBarrier.promotePrewarmToFull({ modeLabel: chosenMode.toUpperCase() });
+    }
     this.requestRawPointerLock();
   }
 
@@ -3136,15 +3180,36 @@ class Dp3WebApp {
     this.sound.playHitConfirm(true);
   }
 
-  private ensureMapLoaded(mapName: string, source: 'bsp' | 'builtin'): Promise<void> {
+  private ensureMapLoaded(
+    mapName: string,
+    source: 'bsp' | 'builtin',
+    opts?: {
+      curtainMode?: LoadingCurtainMode;
+      modeLabel?: string;
+      isDemo?: boolean;
+      demoName?: string;
+    },
+  ): Promise<void> {
+    const requestedMode: LoadingCurtainMode =
+      opts?.curtainMode ?? (this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm');
     if (this.loadedMapName === mapName && this.currentMap && !this.mapLoadPromise) {
       return Promise.resolve();
     }
     if (this.mapLoadTarget === mapName && this.mapLoadPromise) {
+      if (requestedMode === 'full') {
+        this.loadingBarrier.promotePrewarmToFull({
+          modeLabel: opts?.isDemo
+            ? (opts.demoName ? `DEMO · ${opts.demoName}` : 'REPLAY DEMO')
+            : opts?.modeLabel,
+        });
+      }
       return this.mapLoadPromise;
     }
     this.mapLoadTarget = mapName;
-    const p = this.loadMapInternal(mapName, source).finally(() => {
+    const p = this.loadMapInternal(mapName, source, {
+      ...opts,
+      curtainMode: requestedMode,
+    }).finally(() => {
       if (this.mapLoadPromise === p) {
         this.mapLoadPromise = null;
         this.mapLoadTarget = '';
@@ -3154,109 +3219,189 @@ class Dp3WebApp {
     return p;
   }
 
-  private async loadMapInternal(mapName: string, source: 'bsp' | 'builtin'): Promise<void> {
+  private async loadMapInternal(
+    mapName: string,
+    source: 'bsp' | 'builtin',
+    opts?: {
+      curtainMode?: LoadingCurtainMode;
+      modeLabel?: string;
+      isDemo?: boolean;
+      demoName?: string;
+    },
+  ): Promise<void> {
     if (this.loadedMapName === mapName && this.currentMap) return;
     this.loadedMapName = mapName;
     this.lowFpsAdvisor.reset();
     this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
     const tStart = performance.now();
-    this.statusLine.textContent = `Streaming ${mapName} into WebGPU PBR pipeline...`;
+    this.statusLine.textContent = `Loading ${mapName}...`;
 
-    let mapData: BspMapData;
-    let matLookup: Record<string, BspMaterialDef> = {};
-    const entry = this.catalog.find(c => c.name === mapName);
+    const entry = this.catalog.find((c) => c.name === mapName);
     const assets = entry?.assets;
-    let entText: string | undefined;
+    const curtainMode: LoadingCurtainMode =
+      opts?.curtainMode ?? (this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm');
 
-    if (source === 'bsp') {
-      try {
-        const [bspResp, globalMatResp, mapMatResp, entResp] = await Promise.all([
-          fetch(`/assets/pball/maps/${mapName}.bsp`),
-          assets?.globalMaterials !== false ? fetch('/assets/pball/materials/pball.mat') : null,
-          entry?.hasRemasteredMat ? fetch(`/assets/pball/maps/${mapName}.mat`) : null,
-          assets?.entityOverlay ? fetch(`/assets/pball/maps/ent/${mapName}.ent`) : null,
-        ]);
-        if (!bspResp.ok) throw new Error('BSP HTTP ' + bspResp.status);
-        const bspBytes = new Uint8Array(await bspResp.arrayBuffer());
-        entText = entResp?.ok ? await entResp.text() : undefined;
-        mapData = parseBsp(bspBytes, mapName, entText);
+    let mapData: BspMapData | null = null;
+    let built: BuiltBspScene | null = null;
 
-        if (globalMatResp?.ok) {
-          matLookup = { ...matLookup, ...parseMatFile(await globalMatResp.text()) };
-        }
-        if (mapMatResp?.ok) {
-          matLookup = { ...matLookup, ...parseMatFile(await mapMatResp.text()) };
-        }
-      } catch {
-        mapData = buildBuiltinSpeedballMap();
-      }
-    } else {
-      mapData = buildBuiltinSpeedballMap();
+    const warmupResult = await this.loadingBarrier.runWarmup(
+      {
+        mapName,
+        mapTitle: entry?.title || mapName,
+        modeLabel: opts?.modeLabel ?? this.selectedMode.toUpperCase(),
+        presetKey: this.engine.preset,
+        presetLabel: formatPresetLabel(this.engine.preset, this.engine.gtaoEnabled),
+        isDemo: opts?.isDemo,
+        demoName: opts?.demoName,
+      },
+      {
+        loadGeometry: async (report) => {
+          let parsedMap: BspMapData;
+          let matLookup: Record<string, BspMaterialDef> = {};
+          let entText: string | undefined;
+
+          if (source === 'bsp') {
+            report(0.15, `${mapName}.bsp`);
+            try {
+              const [bspResp, globalMatResp, mapMatResp, entResp] = await Promise.all([
+                fetch(`/assets/pball/maps/${mapName}.bsp`),
+                assets?.globalMaterials !== false ? fetch('/assets/pball/materials/pball.mat') : null,
+                entry?.hasRemasteredMat ? fetch(`/assets/pball/maps/${mapName}.mat`) : null,
+                assets?.entityOverlay ? fetch(`/assets/pball/maps/ent/${mapName}.ent`) : null,
+              ]);
+              if (!bspResp.ok) throw new Error('BSP HTTP ' + bspResp.status);
+              const bspBytes = new Uint8Array(await bspResp.arrayBuffer());
+              report(0.55, 'Parsing BSP');
+              entText = entResp?.ok ? await entResp.text() : undefined;
+              parsedMap = parseBsp(bspBytes, mapName, entText);
+
+              if (globalMatResp?.ok) {
+                matLookup = { ...matLookup, ...parseMatFile(await globalMatResp.text()) };
+              }
+              if (mapMatResp?.ok) {
+                matLookup = { ...matLookup, ...parseMatFile(await mapMatResp.text()) };
+              }
+            } catch {
+              parsedMap = buildBuiltinSpeedballMap();
+            }
+          } else {
+            parsedMap = buildBuiltinSpeedballMap();
+          }
+
+          if (this.loadedMapName !== mapName) return;
+          report(0.8, 'Building arena');
+
+          mapData = parsedMap;
+          this.currentMap = parsedMap;
+          this.currentCollider = new BspCollider(parsedMap);
+          this.mapSurface = inferSurfaceForMap(parsedMap.name);
+          this.predictedStep = 0;
+          this.clearLocalPredictedBalls();
+          this.visor.clear();
+          this.engine.setUnderwaterState(false);
+          this.cancelGrenadeCook();
+
+          if (this.mapGroup) {
+            this.engine.scene.remove(this.mapGroup);
+            this.mapGroup = null;
+          }
+          this.worldScene = null;
+          this.platTracks.length = 0;
+          this.interpPlats.length = 0;
+          this.vfx.clearSplats();
+          for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
+          this.flagMeshes.clear();
+
+          this.assetLoader.setRetailTextures(assets?.retailTextures);
+          built = buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
+          this.worldScene = built;
+          const builtAtlas = (built as { lightmapAtlas?: LightmapAtlasLookup | null }).lightmapAtlas ?? null;
+          this.vfx.setMap(parsedMap, builtAtlas);
+          this.vfx.setSmokeActorIrradiance(built.actorIrradiance ?? null);
+          this.pickups.setMap(parsedMap, this.currentCollider);
+          this.droppedGear.setMap(parsedMap, this.currentCollider);
+          this.worldEntities.bindBspScene(built, parsedMap);
+          this.engine.clearIntermissionCamera();
+          this.syncVisualQualityPresets(this.engine.preset);
+          this.lobbyDirector.reset();
+          this.mapGroup = built.group;
+          this.engine.scene.add(built.group);
+          this.engine.configureLightingForMap(parsedMap, null);
+          this.sound.setMapAmbience(parsedMap.name, entText);
+          report(1);
+        },
+        loadAssets: async (report) => {
+          if (!mapData || !built || this.loadedMapName !== mapName) return;
+          const targetMap = mapData;
+          const texPromises =
+            built.streamingPromises && built.streamingPromises.length > 0
+              ? [...built.streamingPromises]
+              : [built.streamingDone];
+
+          const skyCandidate = entry?.recommendedSky ?? targetMap.sky;
+          const skyPromise: Promise<void> =
+            targetMap.source === 'bsp'
+              ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
+                  if (this.loadedMapName === mapName && skyCube) {
+                    this.engine.configureLightingForMap(targetMap, skyCube);
+                  }
+                })
+              : Promise.resolve();
+
+          const propsPromise = this.worldEntities.loadMapProps(targetMap).then(() => undefined);
+          const allAssetTasks: Promise<void>[] = [...texPromises, skyPromise, propsPromise];
+          const texCount = texPromises.length;
+
+          await trackPromiseListProgress(allAssetTasks, (done, total, frac) => {
+            const label =
+              done < texCount
+                ? `${done}/${texCount} textures`
+                : done < total
+                  ? 'Sky & map props'
+                  : 'Textures & sky ready';
+            report(frac, label);
+          });
+        },
+        loadModels: async (report) => {
+          if (this.loadedMapName !== mapName) return;
+          const marker = this.activeMarker;
+          const tasks: Promise<unknown>[] = [
+            loadSharedAthleteAtlas().catch(() => null),
+            loadPlayerIqm().catch(() => null),
+            loadViewModelMd3(marker).catch(() => null),
+            loadViewModelMaterials(marker).catch(() => null),
+          ];
+          await trackPromiseListProgress(tasks, (_done, _total, frac) => {
+            report(frac);
+          });
+        },
+        compileShaders: async () => {
+          if (this.loadedMapName !== mapName) return;
+          await this.engine.compileSceneShaders();
+        },
+        bakeShadows: () => {
+          if (this.loadedMapName !== mapName) return;
+          this.engine.bakeStaticShadows();
+        },
+        renderWarmupFrame: () => {
+          if (this.loadedMapName !== mapName) return;
+          this.engine.renderWarmupFrame();
+        },
+      },
+      curtainMode,
+    );
+
+    if (this.loadedMapName !== mapName || !mapData || !built || warmupResult.status === 'cancelled') {
+      return;
     }
 
-    if (this.loadedMapName !== mapName) return;
-    this.currentMap = mapData;
-    this.currentCollider = new BspCollider(mapData);
-    this.mapSurface = inferSurfaceForMap(mapData.name);
-    this.predictedStep = 0;
-    this.clearLocalPredictedBalls();
-    this.visor.clear();
-    this.engine.setUnderwaterState(false);
-    this.cancelGrenadeCook();
-
-    if (this.mapGroup) {
-      this.engine.scene.remove(this.mapGroup);
-      this.mapGroup = null;
-    }
-    this.worldScene = null;
-    this.platTracks.length = 0;
-    this.interpPlats.length = 0;
-    this.vfx.clearSplats();
-    for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
-    this.flagMeshes.clear();
-
-    // Instant non-blocking BSP mesh attach + immediate static shadow bake!
-    this.assetLoader.setRetailTextures(assets?.retailTextures);
-    const built = buildBspSceneInstant(mapData, this.assetLoader, matLookup);
-    this.worldScene = built;
-    const builtAtlas = (built as { lightmapAtlas?: LightmapAtlasLookup | null }).lightmapAtlas ?? null;
-    this.vfx.setMap(mapData, builtAtlas);
-    this.vfx.setSmokeActorIrradiance(built.actorIrradiance ?? null);
-    this.pickups.setMap(mapData, this.currentCollider);
-    this.droppedGear.setMap(mapData, this.currentCollider);
-    this.worldEntities.bindBspScene(built, mapData);
-    void this.worldEntities.loadMapProps(mapData);
-    this.engine.clearIntermissionCamera();
-    this.syncVisualQualityPresets(this.engine.preset);
-    this.lobbyDirector.reset();
-    this.mapGroup = built.group;
-    this.engine.scene.add(built.group);
-    this.engine.configureLightingForMap(mapData, null);
-    this.engine.bakeStaticShadows();
-    this.sound.setMapAmbience(mapData.name, entText);
-
-    const firstFrameMs = Math.round(performance.now() - tStart);
+    const totalMs = Math.round(performance.now() - tStart);
+    this.lastFramePerfMs = performance.now();
     this.lowFpsAdvisor.reset();
     this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
-    this.statusLine.textContent = `${mapData.title} live in ${firstFrameMs}ms (${built.drawCalls} draw calls) — streaming HD PBR...`;
-
-    // Stream 6-face DP3 skybox & HD Worker PBR textures concurrently in background (0ms frame stall!)
-    const skyCandidate = entry?.recommendedSky ?? mapData.sky;
-    const skyPromise =
-      mapData.source === 'bsp'
-        ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
-            if (this.loadedMapName === mapName && skyCube) {
-              this.engine.configureLightingForMap(mapData, skyCube);
-            }
-          })
-        : Promise.resolve();
-
-    void Promise.all([built.streamingDone, skyPromise]).then(() => {
-      if (this.loadedMapName !== mapName) return;
-      const totalMs = Math.round(performance.now() - tStart);
-      this.engine.bakeStaticShadows();
-      this.statusLine.textContent = `${mapData.title} HD PBR ready (${totalMs}ms, ${built.drawCalls} world calls, ${mapData.brushes.length} brushes)`;
-    });
+    const loadedMap: BspMapData = mapData;
+    const loadedBuilt: BuiltBspScene = built;
+    this.statusLine.textContent = `${loadedMap.title} ready (${totalMs}ms, ${loadedBuilt.drawCalls} world calls, ${loadedMap.brushes.length} brushes)`;
   }
 
   private pushRemoteSample(
@@ -3302,7 +3447,10 @@ class Dp3WebApp {
 
     if (snap.mapName !== this.loadedMapName) {
       const cat = this.catalog.find((m) => m.name === snap.mapName);
-      void this.ensureMapLoaded(snap.mapName, cat?.source ?? 'builtin');
+      void this.ensureMapLoaded(snap.mapName, cat?.source ?? 'builtin', {
+        curtainMode: this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm',
+        modeLabel: snap.mode.toUpperCase(),
+      });
     }
 
     let mySnap: PlayerSnapshot | undefined;
@@ -4440,6 +4588,13 @@ class Dp3WebApp {
     const rawFrameMs = Math.max(0.5, nowPerfMs - this.lastFramePerfMs);
     const dtSec = Math.min(0.05, rawFrameMs / 1000);
     this.lastFramePerfMs = nowPerfMs;
+    const loadingState = this.loadingBarrier.getState();
+    const loadingOpaque = loadingState.visible && !loadingState.fading;
+    if (loadingOpaque) {
+      // Keep main thread & GPU clear for texture decode, compileAsync(), shadow bake, and explicit warmup frames.
+      requestAnimationFrame((t) => this.frameLoop(t));
+      return;
+    }
     this.updatePerfTelemetry(nowPerfMs, rawFrameMs);
     if (this.localRapidHeat > 0) {
       this.localRapidHeat = Math.max(0, this.localRapidHeat - dtSec * 0.55);
@@ -4478,7 +4633,14 @@ class Dp3WebApp {
       this.isLocalSpectating(this.latestSnap, me);
     let hiddenChaseTargetId: string | null = null;
 
-    if (this.joinedRoomId && this.currentCollider && me?.alive && !spectating && !lobbyOpen && !intermissionActive) {
+    if (
+      this.joinedRoomId &&
+      this.currentCollider &&
+      me?.alive &&
+      !spectating &&
+      !lobbyOpen &&
+      !intermissionActive
+    ) {
       this.dp2Console.crosshair.setVisible(true);
       this.freeCamActive = false;
       this.chaseCamInitialized = false;
