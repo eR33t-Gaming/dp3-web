@@ -2,7 +2,7 @@
 
 **Play Live:** [https://play.er33t.com/](https://play.er33t.com/) · **License:** [MIT](./LICENSE)
 
-A clean-room, browser-native **Three.js WebGPU** remake of **Digital Paint: Paintball 2** (originally created by jitspoe), engineered for **eR33t Gaming** to run at locked high refresh rates (144–360 Hz) with zero installs.
+A clean-room, browser-native **Three.js WebGPU** remake of **Digital Paint: Paintball 2** (originally created by Calrathan, jitspoe, etc), engineered for **eR33t Gaming** to run at locked high refresh rates (144–360 Hz) with zero installs.
 
 ---
 
