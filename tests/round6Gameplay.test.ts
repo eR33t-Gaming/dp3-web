@@ -1149,6 +1149,10 @@ describe('Round 6 #6 — Duel & Instagib Modes', () => {
         for (let t = 0; t < waitTicks && w.roundState === 'intermission'; t++) w.step();
         expect(w.roundState).toBe('active');
         expect(w.roundNumber).toBe(round + 1);
+        // Wave 2 pre-round freeze countdown on fresh Elim/Duel rounds (roundNumber > 1)
+        expect(w.roundCountdownMs).toBeGreaterThan(0);
+        for (let t = 0; t < 256 && w.roundCountdownMs > 0; t++) w.step();
+        expect(w.roundCountdownMs).toBe(0);
       } else {
         // BO9: 5th round win ends match and opens map vote!
         expect(w.matchOver).toBe(true);

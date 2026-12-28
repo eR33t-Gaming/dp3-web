@@ -1,3 +1,5 @@
+import type { Co2BottleSize, Co2SpareInventory } from './protocol.js';
+
 export type MarkerId =
   | 'pgp'
   | 'trracer'
@@ -232,6 +234,113 @@ export function normalizeAmmoAmount(raw: string | undefined): number {
   if (k === 'large' || k === '200') return 200;
   const n = Number(k);
   return Number.isFinite(n) && n > 0 ? Math.min(300, Math.round(n)) : 100;
+}
+
+export interface Co2BottleProfile {
+  size: Co2BottleSize;
+  label: string;
+  capacity: number;
+  rank: number;
+  pickupSubtypes: readonly string[];
+}
+
+/**
+ * Authentic Digital Paint: Paintball 2 CO2 bottle profiles (12g -> 7oz -> 12oz -> 20oz).
+ */
+export const CO2_BOTTLE_PROFILES: Readonly<Record<Co2BottleSize, Co2BottleProfile>> = Object.freeze({
+  '12g': Object.freeze({
+    size: '12g',
+    label: '12g CO2',
+    capacity: 25,
+    rank: 1,
+    pickupSubtypes: Object.freeze(['12g', 'small', 'low']),
+  }),
+  '7oz': Object.freeze({
+    size: '7oz',
+    label: '7oz CO2',
+    capacity: 80,
+    rank: 2,
+    pickupSubtypes: Object.freeze(['7oz', '7']),
+  }),
+  '12oz': Object.freeze({
+    size: '12oz',
+    label: '12oz CO2',
+    capacity: 140,
+    rank: 3,
+    pickupSubtypes: Object.freeze(['12oz', 'medium', '12']),
+  }),
+  '20oz': Object.freeze({
+    size: '20oz',
+    label: '20oz CO2',
+    capacity: 220,
+    rank: 4,
+    pickupSubtypes: Object.freeze(['20oz', 'large', 'high', '20']),
+  }),
+});
+
+export function normalizeCo2BottleSize(raw: string | undefined): Co2BottleSize {
+  if (!raw) return '12oz';
+  const k = raw
+    .toLowerCase()
+    .trim()
+    .replace(/^(?:item_)?(?:pball)?co2_?/, '');
+  if (!k) return '12oz';
+  if (
+    k === '12g' ||
+    k === 'g12' ||
+    k === '12gram' ||
+    k === '12grams' ||
+    k === 'small' ||
+    k === 'low' ||
+    k.includes('12g')
+  ) {
+    return '12g';
+  }
+  if (k === '7oz' || k === 'oz7' || k === '7' || k.includes('7oz')) {
+    return '7oz';
+  }
+  if (k === '20oz' || k === 'oz20' || k === '20' || k === 'large' || k === 'high' || k.includes('20oz')) {
+    return '20oz';
+  }
+  if (k === '12oz' || k === 'oz12' || k === '12' || k === 'medium' || k.includes('12oz')) {
+    return '12oz';
+  }
+  const n = Number(k.replace(/[^0-9.]/g, ''));
+  if (Number.isFinite(n) && n > 0) {
+    if (n >= 20) return '20oz';
+    if (n >= 12) return '12oz';
+    if (n >= 7) return '7oz';
+    return '12g';
+  }
+  return '12oz';
+}
+
+export function co2SizeToSpareKey(size: Co2BottleSize): keyof Co2SpareInventory {
+  switch (size) {
+    case '12g':
+      return 'g12';
+    case '7oz':
+      return 'oz7';
+    case '12oz':
+      return 'oz12';
+    case '20oz':
+      return 'oz20';
+  }
+}
+
+export function createDefaultCo2Spares(): Co2SpareInventory {
+  return { g12: 1, oz7: 1, oz12: 0, oz20: 0 };
+}
+
+/**
+ * Low-CO2 velocity droop multiplier:
+ *  - >= 15% CO2: full 1.0x velocity
+ *  - below 15%: smooth linear droop down to 0.82x at 0%
+ */
+export function computeLowCo2VelocityMult(co2Percent: number): number {
+  if (!Number.isFinite(co2Percent) || co2Percent >= 15) return 1.0;
+  if (co2Percent <= 0) return 0.82;
+  return 0.82 + 0.18 * (co2Percent / 15);
 }
 
 export function normalizeCo2Capacity(raw: string | undefined): number {

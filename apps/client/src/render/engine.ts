@@ -21,8 +21,8 @@ import {
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
-import { BspMapData } from '@dp3/bsp';
-import { Q2_TO_M, q2NormalToThree } from './bspMesh.js';
+import { BspMapData, Vec3 } from '@dp3/bsp';
+import { Q2_TO_M, q2NormalToThree, q2ToThreeInto } from './bspMesh.js';
 import { setWorldShaderQuality } from './worldMaterials.js';
 import {
   GLOBAL_COLOR_GRADE_UNIFORMS,
@@ -72,9 +72,91 @@ import {
   type FlagBaseState,
   type FlagBeaconStats,
 } from '../visuals/wave2/flagBeacons.js';
+import type { WorldEntitiesVfxSystem } from '../visuals/worldEntitiesVfx.js';
 
 export type QualityPreset = 'esports' | 'ultra' | 'raw';
 export type { FlagBaseState, FlagBeaconStats, UnderwaterState, UnderwaterSwayOffsets };
+
+export interface EngineBackendCapabilities {
+  backend: 'WebGPU' | 'WebGL2';
+  isWebGL2: boolean;
+  preset: QualityPreset;
+  pixelRatioCap: number;
+  effectivePixelRatio: number;
+  computeFroxelsSupported: boolean;
+}
+
+export interface IntermissionViewpoint {
+  originQ2: Vec3;
+  anglesDeg: Vec3;
+}
+
+export interface IntermissionCameraState {
+  active: boolean;
+  originQ2: Vec3;
+  anglesDeg: Vec3;
+  positionThree: THREE.Vector3;
+  quaternion: THREE.Quaternion;
+}
+
+/**
+ * Pure helper extracting all DP2 `info_player_intermission` scenic victory camera
+ * viewpoints from a parsed BSP map (e.g. `midnight2`'s 3 scenic viewpoints!).
+ */
+export function extractIntermissionViewpoints(map: BspMapData | null | undefined): IntermissionViewpoint[] {
+  const out: IntermissionViewpoint[] = [];
+  if (!map) return out;
+
+  const seen = new Set<string>();
+  const pushUnique = (originQ2: Vec3, anglesDeg: Vec3) => {
+    const key = `${Math.round(originQ2[0])},${Math.round(originQ2[1])},${Math.round(originQ2[2])}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      originQ2: [originQ2[0], originQ2[1], originQ2[2]],
+      anglesDeg: [anglesDeg[0], anglesDeg[1], anglesDeg[2]],
+    });
+  };
+
+  if (map.intermission?.origin) {
+    pushUnique(
+      map.intermission.origin,
+      map.intermission.angles ?? [0, 0, 0],
+    );
+  }
+
+  if (!Array.isArray(map.entities)) return out;
+
+  for (let i = 0; i < map.entities.length; i++) {
+    const ent = map.entities[i];
+    if (!ent || !ent.classname) continue;
+    if (ent.classname.toLowerCase() !== 'info_player_intermission') continue;
+
+    let originQ2: Vec3 | null = ent.origin ? [ent.origin[0], ent.origin[1], ent.origin[2]] : null;
+    if (!originQ2 && ent.properties?.origin) {
+      const parts = ent.properties.origin.trim().split(/\s+/).map(Number);
+      if (parts.length >= 3 && parts.every(Number.isFinite)) {
+        originQ2 = [parts[0], parts[1], parts[2]];
+      }
+    }
+    if (!originQ2) continue;
+
+    let anglesDeg: Vec3 = [0, 0, 0];
+    if (ent.properties?.angles) {
+      const parts = ent.properties.angles.trim().split(/\s+/).map(Number);
+      if (parts.length >= 3 && parts.every(Number.isFinite)) {
+        anglesDeg = [parts[0], parts[1], parts[2]];
+      }
+    } else {
+      const yaw = ent.angle ?? Number.parseFloat(ent.properties?.angle ?? '0');
+      anglesDeg = [0, Number.isFinite(yaw) ? yaw : 0, 0];
+    }
+
+    pushUnique(originQ2, anglesDeg);
+  }
+
+  return out;
+}
 
 function estimateMapFloorY(map: BspMapData): number {
   if (map.spawns.length > 0) {
@@ -179,8 +261,13 @@ export class Dp3WebGpuEngine {
 
   private postProcessing: PostProcessing | null = null;
   private cachedBloomPP: PostProcessing | null = null;
+  private cachedBloomPass: ReturnType<typeof pass> | null = null;
   private cachedGtaoPP: PostProcessing | null = null;
+  private cachedGtaoPass: ReturnType<typeof pass> | null = null;
   private cachedGtaoUsesFroxels = false;
+  private ultraWarmGen = 0;
+  private ultraPrewarming = false;
+  private readonly ultraWarmedKeys = new Set<string>();
   private skyDome: THREE.Mesh;
   private readonly hillaireSkyDome: THREE.Mesh;
   private readonly uHillaireSunTint = uniform(new THREE.Color(1.0, 1.0, 1.0));
@@ -205,6 +292,7 @@ export class Dp3WebGpuEngine {
   private readonly volumetricBeams: VolumetricBeamSystem;
   private readonly underwaterFx: UnderwaterFxSystem;
   private readonly flagBeacons: FlagBaseBeaconSystem;
+  private worldEntities: WorldEntitiesVfxSystem | null = null;
   private computeFroxelsHealthy = true;
   private underwaterActive = false;
   private underwaterInWater = false;
@@ -212,6 +300,9 @@ export class Dp3WebGpuEngine {
   private lastUnderwaterNowMs = 0;
   private hasActiveFlagBeacons = false;
   private lastBeaconNowMs = 0;
+  private lastWorldEntNowMs = 0;
+  private intermissionCamera: IntermissionCameraState | null = null;
+  private readonly tmpIntermissionEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   // Map identity & zero-alloc hot-loop trackers
   private currentMapRef: BspMapData | null = null;
@@ -222,6 +313,8 @@ export class Dp3WebGpuEngine {
   private readonly reflectiveMeshes = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
   private readonly activeDynamicShadowMeshes = new Set<THREE.Object3D>();
   private ultraScanFrame = 0;
+  private staticShadowBaked = false;
+  private pendingReflectorEnableFrames = 0;
 
   // Preallocated scratch objects (zero per-frame heap allocations at 180-360Hz!)
   private readonly tmpCenter = new THREE.Vector3();
@@ -246,8 +339,12 @@ export class Dp3WebGpuEngine {
       antialias: true,
       powerPreference: 'high-performance',
     });
+    if ((this.renderer.backend as { isWebGLBackend?: boolean } | undefined)?.isWebGLBackend === true) {
+      this.backendLabel = 'WebGL2';
+      this.computeFroxelsHealthy = false;
+    }
     this.renderer.setClearColor(LOOK_PACKS.default.clearColor, 1);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
+    this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     applyToneMappingForPreset(
       this.renderer,
@@ -303,28 +400,32 @@ export class Dp3WebGpuEngine {
     this.scene.add(this.skyDome);
 
     // Wave 2: Split Static (2K) + Dynamic 32m Actor (1K, layer-2) PCSS Shadow System
-    // Strictly gated so ESPORTS uses 1-tap static shadows (0 dynamic pass) & RAW uses 0 shadow taps!
+    // Strictly gated so ESPORTS uses 4-tap bilinear static shadows (0 dynamic pass) & RAW uses 0 shadow taps!
+    // On WebGL2 (`allowBlockerSearch: false`), emits pure GLSL ES 3.00 hardware PCF with 0 `texelFetch` calls.
     this.splitShadows = new SplitActorShadowSystem(this.scene, this.sunLight, {
       bubbleRadiusM: DEFAULT_DYNAMIC_BUBBLE_RADIUS_M,
       staticMapSize: STATIC_SHADOW_MAP_SIZE,
       dynamicMapSize: DYNAMIC_SHADOW_MAP_SIZE,
       enablePcss: true,
       pcssPreset: 'esports',
+      allowBlockerSearch: !this.isWebGL2Backend(),
     });
     this.splitShadows.dynamicCaster.userData.dp3NoDynamicShadow = true;
     this.splitShadows.dynamicCaster.target.userData.dp3NoDynamicShadow = true;
     this.splitShadows.setPreset(this.preset);
     this.splitShadows.setDynamicEnabled(false);
 
-    // Wave 2: Shared Half-Res Planar Ice / Water Reflections (strictly ULTRA / ULTRA+GTAO; 0.00ms in ESPORTS/RAW!)
+    // Wave 2: Shared Planar Ice / Water Reflections (strictly ULTRA / ULTRA+GTAO; 0.00ms in ESPORTS/RAW!)
+    // Uses 0.375x resolution + half-rate cadence (90Hz @ 180Hz) to keep ULTRA silky with minimal pass/mipmap overhead.
     this.planarReflections = new PlanarIceWaterSystem({
-      resolution: 0.5,
+      resolution: 0.375,
       generateMipmaps: true,
       bounces: false,
       depth: true,
       autoLoadWaterNormals: true,
       enableScreenSpaceRefraction: false,
     });
+    this.planarReflections.setUpdateInterval(2);
 
     // Wave 2: Hillaire Atmospheric Sky LUT + Sky-Locked Aerial Perspective FogNode + live TSL Sky Dome
     this.hillaireSky = new HillaireSkySystem('default');
@@ -364,17 +465,71 @@ export class Dp3WebGpuEngine {
     window.addEventListener('resize', () => this.onResize());
   }
 
+  private isWebGL2Backend(): boolean {
+    const backend = this.renderer.backend as
+      | { isWebGLBackend?: boolean; isWebGPUBackend?: boolean }
+      | undefined;
+    if (backend?.isWebGLBackend === true) return true;
+    return this.backendLabel === 'WebGL2';
+  }
+
+  /**
+   * Returns the maximum allowed devicePixelRatio for the active backend & preset.
+   * - WebGL2 fallback (Safari/Firefox/older GPUs): strictly capped at `1.0` across ALL presets
+   *   (`raw`, `esports`, `ultra`) to protect fill-rate on Retina/4K laptops.
+   * - Native WebGPU: `1.0` (`raw`), `1.25` (`esports`), `1.5` (`ultra`).
+   */
+  getEffectivePixelRatioCap(): number {
+    if (this.isWebGL2Backend()) return 1.0;
+    if (this.preset === 'raw') return 1.0;
+    return this.preset === 'ultra' ? 1.5 : 1.25;
+  }
+
+  private computeEffectivePixelRatio(): number {
+    const rawDpr =
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? Math.max(1, window.devicePixelRatio)
+        : 1;
+    return Math.min(rawDpr, this.getEffectivePixelRatioCap());
+  }
+
+  /** Read-only snapshot of active backend capabilities (WebGPU vs WebGL2 fallback). */
+  getBackendCapabilities(): EngineBackendCapabilities {
+    const isWebGL2 = this.isWebGL2Backend();
+    const pixelRatioCap = this.getEffectivePixelRatioCap();
+    return {
+      backend: isWebGL2 ? 'WebGL2' : 'WebGPU',
+      isWebGL2,
+      preset: this.preset,
+      pixelRatioCap,
+      effectivePixelRatio: this.computeEffectivePixelRatio(),
+      computeFroxelsSupported: !isWebGL2 && this.computeFroxelsHealthy,
+    };
+  }
+
   async init(): Promise<'WebGPU' | 'WebGL2'> {
     try {
       await this.renderer.init();
       this.rendererReady = true;
       const backend = this.renderer.backend as
-        | { isWebGPUBackend?: boolean; device?: GPUDevice }
+        | { isWebGPUBackend?: boolean; isWebGLBackend?: boolean; device?: GPUDevice }
         | undefined;
-      this.backendLabel = backend?.isWebGPUBackend ? 'WebGPU' : 'WebGL2';
+      const isWebGL2 =
+        backend?.isWebGLBackend === true || backend?.isWebGPUBackend !== true;
+      this.backendLabel = isWebGL2 ? 'WebGL2' : 'WebGPU';
+      // Configure shadow blocker search BEFORE the first frame compiles shaders so WebGL2
+      // NEVER emits `texelFetch(sampler2DShadow)` into GLSL ES 3.00 world/athlete shaders!
+      this.splitShadows.setBlockerSearchAllowed(!isWebGL2);
+
+      if (isWebGL2) {
+        // WebGL2 fallback has no compute shaders: cleanly disable compute froxels & cap DPR to 1.0
+        this.computeFroxelsHealthy = false;
+        this.cachedGtaoPP = null;
+        this.cachedGtaoUsesFroxels = false;
+      }
 
       // Surface any WebGPU validation error immediately instead of silent black frames!
-      if (backend?.device && typeof backend.device.addEventListener === 'function') {
+      if (!isWebGL2 && backend?.device && typeof backend.device.addEventListener === 'function') {
         backend.device.addEventListener('uncapturederror', (ev: Event) => {
           const gpuErr = (ev as unknown as { error?: { message?: string } }).error;
           console.error('[DP3 WebGPU uncapturederror]', gpuErr?.message ?? ev);
@@ -383,6 +538,10 @@ export class Dp3WebGpuEngine {
     } catch (err) {
       console.warn('[DP3 WebGPU init fallback]', err);
       this.backendLabel = 'WebGL2';
+      this.splitShadows.setBlockerSearchAllowed(false);
+      this.computeFroxelsHealthy = false;
+      this.cachedGtaoPP = null;
+      this.cachedGtaoUsesFroxels = false;
     }
     this.rebuildPostProcessing();
     return this.backendLabel;
@@ -439,6 +598,67 @@ export class Dp3WebGpuEngine {
 
   getFlagBeaconStats(): FlagBeaconStats {
     return this.flagBeacons.getStats();
+  }
+
+  /**
+   * Optionally mounts a `WorldEntitiesVfxSystem` (sliding doors, shattering breakables,
+   * static `func_model` props) onto `engine.scene`, syncing quality presets and advancing
+   * shatter shard physics ONLY while shards are alive (`0.00ms` idle!).
+   */
+  attachWorldEntities(system: WorldEntitiesVfxSystem | null): void {
+    if (this.worldEntities && this.worldEntities !== system) {
+      this.worldEntities.group.removeFromParent();
+    }
+    this.worldEntities = system;
+    this.lastWorldEntNowMs = 0;
+    if (system) {
+      system.setPreset(this.preset);
+      if (system.group.parent !== this.scene) {
+        this.scene.add(system.group);
+      }
+    }
+  }
+
+  /**
+   * Positions the camera at a DP2 `info_player_intermission` scenic victory viewpoint
+   * (converting Q2 Z-up `originQ2` & `[pitchDeg, yawDeg, rollDeg]` cleanly to Three.js Y-up).
+   */
+  setIntermissionCamera(originQ2: Vec3, anglesDeg: Vec3 = [0, 0, 0]): IntermissionCameraState {
+    const posThree = q2ToThreeInto(originQ2, new THREE.Vector3());
+    const pitchDeg = Number.isFinite(anglesDeg[0]) ? anglesDeg[0] : 0;
+    const yawDeg = Number.isFinite(anglesDeg[1]) ? anglesDeg[1] : 0;
+    const rollDeg = Number.isFinite(anglesDeg[2]) ? anglesDeg[2] : 0;
+
+    // Q2 yaw=0 faces +X, yaw=90 faces +Y (= Three.js -Z); Q2 positive pitch looks downward
+    this.tmpIntermissionEuler.set(
+      -pitchDeg * DEG_TO_RAD,
+      (yawDeg - 90) * DEG_TO_RAD,
+      rollDeg * DEG_TO_RAD,
+      'YXZ',
+    );
+    const quat = new THREE.Quaternion().setFromEuler(this.tmpIntermissionEuler);
+
+    this.intermissionCamera = {
+      active: true,
+      originQ2: [originQ2[0], originQ2[1], originQ2[2]],
+      anglesDeg: [pitchDeg, yawDeg, rollDeg],
+      positionThree: posThree,
+      quaternion: quat,
+    };
+
+    this.camera.position.copy(posThree);
+    this.camera.quaternion.copy(quat);
+    return this.intermissionCamera;
+  }
+
+  /** Releases scenic intermission camera lock cleanly back to normal gameplay control. */
+  clearIntermissionCamera(): void {
+    this.intermissionCamera = null;
+  }
+
+  /** Returns active DP2 `info_player_intermission` camera pose, or `null` when inactive. */
+  getIntermissionCamera(): Readonly<IntermissionCameraState> | null {
+    return this.intermissionCamera;
   }
 
   private isDescendantOfCamera(obj: THREE.Object3D): boolean {
@@ -506,6 +726,7 @@ export class Dp3WebGpuEngine {
       return;
     }
 
+    obj.userData.dp3NoReflection = true;
     obj.traverse((child) => {
       if (!this.isEligibleDynamicShadowMesh(child, false)) {
         child.layers.disable(DYNAMIC_SHADOW_LAYER);
@@ -546,7 +767,8 @@ export class Dp3WebGpuEngine {
         mesh === this.skyDome ||
         mesh === this.hillaireSkyDome ||
         mesh === this.volumetricBeams.coneMesh ||
-        mesh === this.flagBeacons.mesh
+        mesh === this.flagBeacons.mesh ||
+        (this.worldEntities && mesh === this.worldEntities.shardMesh)
       ) {
         return;
       }
@@ -589,18 +811,7 @@ export class Dp3WebGpuEngine {
       mesh.receiveShadow = true;
       mesh.castShadow = false;
       // Gate planar reflection override strictly to ULTRA / ULTRA+GTAO (0 draw calls in ESPORTS/RAW!)
-      // Advance flag base beacon pulse/shimmer clock in ESPORTS/ULTRA (1 float uniform write; 0 in RAW or when 0 beacons!)
-    if (this.hasActiveFlagBeacons && this.preset !== 'raw') {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const dtSec =
-        this.lastBeaconNowMs > 0
-          ? Math.max(0, Math.min(0.1, (nowMs - this.lastBeaconNowMs) * 0.001))
-          : 1 / 120;
-      this.lastBeaconNowMs = nowMs;
-      this.flagBeacons.update(dtSec);
-    }
-
-    if (this.preset === 'ultra') {
+      if (this.preset === 'ultra') {
         mesh.material = targetMat;
       }
       upgraded++;
@@ -615,6 +826,7 @@ export class Dp3WebGpuEngine {
   bakeStaticShadows(): void {
     if (this.renderer.shadowMap.enabled && this.sunLight.castShadow) {
       this.splitShadows.bakeStaticCache();
+      this.staticShadowBaked = true;
     }
   }
 
@@ -640,9 +852,21 @@ export class Dp3WebGpuEngine {
     fogScene.fogNode = this.aerialFog.fogNode;
   }
 
-  private syncReflectivePreset(): void {
+  private syncReflectivePreset(staggerEnable = false): void {
     // Gate ReflectorNode 2nd-scene render pass strictly to ULTRA / ULTRA+GTAO (0 draw calls in ESPORTS/RAW!)
-    const enablePlanar = this.preset === 'ultra' && this.planarReflections.plane !== null;
+    const wantsPlanar =
+      this.preset === 'ultra' &&
+      !this.ultraPrewarming &&
+      this.planarReflections.plane !== null;
+    if (wantsPlanar && staggerEnable && !this.planarReflections.getStats().enabled) {
+      // Stagger reflector pass activation by 2 frames after [F2] -> ULTRA so main PostProcessing
+      // pipelines and static reflector pipelines never pile onto the same Dawn compile wave!
+      this.pendingReflectorEnableFrames = 2;
+      return;
+    }
+    this.pendingReflectorEnableFrames = 0;
+
+    const enablePlanar = wantsPlanar;
     const presetAware = this.planarReflections as unknown as {
       setPreset?: (preset: QualityPreset) => void;
     };
@@ -679,7 +903,7 @@ export class Dp3WebGpuEngine {
   private getOrBuildUltraPost(withGtao: boolean): PostProcessing | null {
     const canUseComputeFroxels =
       withGtao &&
-      this.backendLabel === 'WebGPU' &&
+      !this.isWebGL2Backend() &&
       this.computeFroxelsHealthy &&
       this.volumetricBeams.integratedTexture !== null;
 
@@ -713,6 +937,7 @@ export class Dp3WebGpuEngine {
           GLOBAL_COLOR_GRADE_UNIFORMS,
         );
         this.cachedGtaoPP = pp;
+        this.cachedGtaoPass = scenePass;
         this.cachedGtaoUsesFroxels = canUseComputeFroxels;
       } else {
         const scenePass = pass(this.scene, this.camera);
@@ -725,6 +950,7 @@ export class Dp3WebGpuEngine {
           GLOBAL_COLOR_GRADE_UNIFORMS,
         );
         this.cachedBloomPP = pp;
+        this.cachedBloomPass = scenePass;
       }
       return pp;
     } catch (err) {
@@ -733,16 +959,205 @@ export class Dp3WebGpuEngine {
     }
   }
 
+  /**
+   * Asynchronously pre-compiles all ULTRA PostProcessing (rgba16float + Hillaire fogNode) and
+   * static ReflectorNode pipelines via `WebGPURenderer.compileAsync` -> `device.createRenderPipelineAsync`
+   * on Dawn's multi-threaded worker pool while keeping the live screen smoothly at 180 FPS!
+   * Eliminates the 4–5 second synchronous DXC compile freeze (`1 FPS` stall) when toggling `[F2]` -> `ULTRA`.
+   */
+  private prewarmUltraPipelinesAsync(
+    pp: PostProcessing,
+    scenePass: ReturnType<typeof pass> | null,
+    warmKey: string,
+    gen: number,
+  ): void {
+    const renderer = this.renderer as unknown as {
+      compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<void>;
+      getColorBufferType?: () => THREE.TextureDataType;
+      samples?: number;
+      getSize: (t: THREE.Vector2) => THREE.Vector2;
+      getPixelRatio: () => number;
+      getRenderTarget: () => THREE.RenderTarget | null;
+      setRenderTarget: (rt: THREE.RenderTarget | null) => void;
+      toneMapping: THREE.ToneMapping;
+      outputColorSpace: THREE.ColorSpace;
+    };
+    const passRuntime = scenePass as unknown as {
+      renderTarget?: THREE.RenderTarget;
+      options?: { samples?: number };
+      _pixelRatio?: number;
+      setSize?: (w: number, h: number) => void;
+    } | null;
+
+    if (
+      typeof renderer.compileAsync !== 'function' ||
+      !passRuntime?.renderTarget ||
+      this.isWebGL2Backend()
+    ) {
+      this.ultraPrewarming = false;
+      this.ultraWarmedKeys.add(warmKey);
+      this.syncFogForPreset();
+      applyToneMappingForPreset(
+        this.renderer,
+        'ultra',
+        this.activeLookPack.exposure,
+        GLOBAL_COLOR_GRADE_UNIFORMS,
+      );
+      this.postProcessing = pp;
+      this.syncReflectivePreset(false);
+      return;
+    }
+
+    this.ultraPrewarming = true;
+
+    // Ensure PassNode's RenderTarget has the exact format, MSAA sample count & dimensions `PassNode.setup()` uses
+    // so `compileAsync` produces a 100% RenderPipeline cache hit when `PostProcessing.render()` activates!
+    const size = renderer.getSize(new THREE.Vector2());
+    const pr = renderer.getPixelRatio();
+    passRuntime.renderTarget.samples =
+      passRuntime.options?.samples === undefined ? (renderer.samples ?? 4) : passRuntime.options.samples;
+    if (typeof renderer.getColorBufferType === 'function') {
+      passRuntime.renderTarget.texture.type = renderer.getColorBufferType();
+    }
+    passRuntime._pixelRatio = pr;
+    passRuntime.setSize?.(size.width, size.height);
+
+    const fogScene = this.scene as SceneWithFogNode;
+    const savedRt = renderer.getRenderTarget();
+    const savedTm = renderer.toneMapping;
+    const savedCs = renderer.outputColorSpace;
+    const savedFog = this.scene.fog;
+    const savedFogNode = fogScene.fogNode;
+    const savedStaticShadowNeedsUpdate = this.sunLight.shadow.needsUpdate;
+    const savedDynShadowNeedsUpdate = this.splitShadows.dynamicCaster.shadow.needsUpdate;
+    const savedDynShadowAutoUpdate = this.splitShadows.dynamicCaster.shadow.autoUpdate;
+
+    const promises: Promise<unknown>[] = [];
+
+    try {
+      // Prevent ShadowNode.updateBefore from triggering nested shadow-map passes while
+      // `compileAsync` has `_compilationPromises` active (avoids unresolved shadow pipelines!)
+      this.sunLight.shadow.needsUpdate = false;
+      this.splitShadows.dynamicCaster.shadow.needsUpdate = false;
+      this.splitShadows.dynamicCaster.shadow.autoUpdate = false;
+
+      // 1. Async-compile main ULTRA PassNode pipelines (`rgba16float` + `NoToneMapping` + `aerialFog.fogNode`)
+      renderer.setRenderTarget(passRuntime.renderTarget);
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+      this.scene.fog = null;
+      fogScene.fogNode = this.aerialFog.fogNode;
+
+      // Temporarily bind planar ice/water material so it async-compiles in the same parallel wave
+      const activePlanarMat = this.planarReflections.material;
+      if (activePlanarMat && this.reflectiveMeshes.size > 0) {
+        for (const [mesh] of this.reflectiveMeshes.entries()) {
+          mesh.material = activePlanarMat;
+        }
+      }
+
+      promises.push(renderer.compileAsync(this.scene, this.camera));
+
+      // 2. Also async-compile static BSP ReflectorNode pipelines (`samples: 0, UnsignedByteType`)
+      const reflBase = (this.planarReflections.reflectorNode as unknown as {
+        reflector?: {
+          getVirtualCamera?: (c: THREE.Camera) => THREE.Camera;
+          getRenderTarget?: (c: THREE.Camera) => THREE.RenderTarget;
+          resolution?: number;
+        };
+      } | null)?.reflector;
+      if (
+        this.planarReflections.plane !== null &&
+        reflBase &&
+        typeof reflBase.getVirtualCamera === 'function' &&
+        typeof reflBase.getRenderTarget === 'function'
+      ) {
+        const vCam = reflBase.getVirtualCamera(this.camera);
+        const reflRt = reflBase.getRenderTarget(vCam);
+        if (reflRt) {
+          const drawW = Math.max(2, Math.round(size.width * pr * (reflBase.resolution ?? 0.375)));
+          const drawH = Math.max(2, Math.round(size.height * pr * (reflBase.resolution ?? 0.375)));
+          if (reflRt.width !== drawW || reflRt.height !== drawH) {
+            reflRt.setSize(drawW, drawH);
+          }
+          // Temporarily hide dp3NoReflection subtrees so ONLY static architecture + sky compile for reflector!
+          const hiddenTemp: THREE.Object3D[] = [];
+          for (let i = 0; i < this.scene.children.length; i++) {
+            const ch = this.scene.children[i];
+            if (ch.visible && (ch === this.camera || ch.userData?.dp3NoReflection === true)) {
+              ch.visible = false;
+              hiddenTemp.push(ch);
+            }
+          }
+          // Restore original world materials briefly while compiling reflector pass (matches reflector hiding its own plane!)
+          for (const [mesh, origMat] of this.reflectiveMeshes.entries()) {
+            mesh.material = origMat;
+          }
+          try {
+            renderer.setRenderTarget(reflRt);
+            promises.push(renderer.compileAsync(this.scene, vCam));
+          } finally {
+            for (let i = 0; i < hiddenTemp.length; i++) {
+              hiddenTemp[i].visible = true;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[DP3 Ultra async prewarm fallback]', err);
+    } finally {
+      // Immediately restore ESPORTS render state BEFORE returning so rAF keeps running at 180 FPS!
+      for (const [mesh, origMat] of this.reflectiveMeshes.entries()) {
+        mesh.material = origMat;
+      }
+      this.sunLight.shadow.needsUpdate = savedStaticShadowNeedsUpdate;
+      this.splitShadows.dynamicCaster.shadow.needsUpdate = savedDynShadowNeedsUpdate;
+      this.splitShadows.dynamicCaster.shadow.autoUpdate = savedDynShadowAutoUpdate;
+      renderer.setRenderTarget(savedRt);
+      renderer.toneMapping = savedTm;
+      renderer.outputColorSpace = savedCs;
+      this.scene.fog = savedFog;
+      fogScene.fogNode = savedFogNode;
+    }
+
+    void Promise.allSettled(promises).then(() => {
+      if (this.ultraWarmGen !== gen) return;
+      this.ultraPrewarming = false;
+      if (this.preset !== 'ultra') return;
+      this.ultraWarmedKeys.add(warmKey);
+      this.splitShadows.setPreset('ultra');
+      this.scanUltraSceneHooks();
+      this.splitShadows.setDynamicEnabled(this.activeDynamicShadowMeshes.size > 0);
+      this.volumetricBeams.setPreset('ultra');
+      this.syncVolumetricConeInstances();
+      this.syncFogForPreset();
+      applyToneMappingForPreset(
+        this.renderer,
+        'ultra',
+        this.activeLookPack.exposure,
+        GLOBAL_COLOR_GRADE_UNIFORMS,
+      );
+      this.postProcessing = pp;
+      this.syncReflectivePreset(false);
+    });
+  }
+
   rebuildPostProcessing(): void {
+    this.ultraWarmGen++;
+    this.ultraPrewarming = false;
     this.postProcessing = null;
+    if (this.isWebGL2Backend()) {
+      this.backendLabel = 'WebGL2';
+      this.splitShadows.setBlockerSearchAllowed(false);
+      this.computeFroxelsHealthy = false;
+      if (this.cachedGtaoUsesFroxels) {
+        this.cachedGtaoPP = null;
+        this.cachedGtaoPass = null;
+        this.cachedGtaoUsesFroxels = false;
+      }
+    }
     setWorldShaderQuality(this.preset);
     setLookPackShaderQuality(this.preset);
-    applyToneMappingForPreset(
-      this.renderer,
-      this.preset,
-      this.activeLookPack.exposure,
-      GLOBAL_COLOR_GRADE_UNIFORMS,
-    );
     updateColorGradeUniforms(
       this.activeLookPack.cdl,
       this.activeLookPack.exposure,
@@ -753,19 +1168,8 @@ export class Dp3WebGpuEngine {
     this.volumetricBeams.setPreset(this.preset);
     this.underwaterFx.setPreset(this.preset);
     this.flagBeacons.setPreset(this.preset);
+    this.worldEntities?.setPreset(this.preset);
     this.syncVolumetricConeInstances();
-    this.syncFogForPreset();
-
-    // Advance flag base beacon pulse/shimmer clock in ESPORTS/ULTRA (1 float uniform write; 0 in RAW or when 0 beacons!)
-    if (this.hasActiveFlagBeacons && this.preset !== 'raw') {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const dtSec =
-        this.lastBeaconNowMs > 0
-          ? Math.max(0, Math.min(0.1, (nowMs - this.lastBeaconNowMs) * 0.001))
-          : 1 / 120;
-      this.lastBeaconNowMs = nowMs;
-      this.flagBeacons.update(dtSec);
-    }
 
     if (this.preset === 'ultra') {
       this.scanUltraSceneHooks();
@@ -773,11 +1177,18 @@ export class Dp3WebGpuEngine {
     this.splitShadows.setDynamicEnabled(
       this.preset === 'ultra' && this.activeDynamicShadowMeshes.size > 0,
     );
-    this.syncReflectivePreset();
 
     if (this.preset === 'raw') {
       // 360Hz RAW competitive mode: pixelRatio 1.0, zero shadow sampling, zero fog/reflections/post
-      this.renderer.setPixelRatio(1);
+      applyToneMappingForPreset(
+        this.renderer,
+        this.preset,
+        this.activeLookPack.exposure,
+        GLOBAL_COLOR_GRADE_UNIFORMS,
+      );
+      this.syncFogForPreset();
+      this.syncReflectivePreset(false);
+      this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
       this.renderer.shadowMap.enabled = false;
       return;
     }
@@ -786,16 +1197,65 @@ export class Dp3WebGpuEngine {
     this.sunLight.castShadow = true;
 
     if (this.preset === 'esports') {
-      // 180Hz+ ESPORTS WebGPU: Neutral PBR, direct MSAA, static-baked 2K 1-tap shadows, 0 extra passes!
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
-      this.bakeStaticShadows();
+      // 180Hz+ ESPORTS WebGPU (capped to 1.0 DPR on WebGL2): Neutral PBR, direct MSAA, static 2K shadows!
+      applyToneMappingForPreset(
+        this.renderer,
+        this.preset,
+        this.activeLookPack.exposure,
+        GLOBAL_COLOR_GRADE_UNIFORMS,
+      );
+      this.syncFogForPreset();
+      this.syncReflectivePreset(false);
+      this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
+      if (!this.staticShadowBaked) this.bakeStaticShadows();
       return;
     }
 
-    // ULTRA WebGPU SoTA: 1.5x DPR + fused AgX-Punchy CDL + TSL Bloom + optional half-res GTAO & froxels!
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-    this.bakeStaticShadows();
-    this.postProcessing = this.getOrBuildUltraPost(this.gtaoEnabled);
+    // ULTRA WebGPU SoTA (1.5x DPR on WebGPU, capped to 1.0 DPR + no compute froxels on WebGL2)!
+    this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
+    if (!this.staticShadowBaked) this.bakeStaticShadows();
+    const pp = this.getOrBuildUltraPost(this.gtaoEnabled);
+    const scenePass = this.gtaoEnabled ? this.cachedGtaoPass : this.cachedBloomPass;
+    const warmKey = `${this.currentMapName}:${this.gtaoEnabled ? 'gtao' : 'bloom'}`;
+
+    if (
+      pp &&
+      this.rendererReady &&
+      !this.isWebGL2Backend() &&
+      !this.ultraWarmedKeys.has(warmKey)
+    ) {
+      // Keep the already-compiled ESPORTS direct render path active at 180 FPS (including
+      // shadows & cones untouched) while Dawn async-compiles all ULTRA PostProcessing +
+      // ReflectorNode pipelines in parallel across worker threads!
+      this.splitShadows.setPreset('esports');
+      this.splitShadows.setDynamicEnabled(false);
+      this.volumetricBeams.coneMesh.visible = false;
+      applyToneMappingForPreset(
+        this.renderer,
+        'esports',
+        this.activeLookPack.exposure,
+        GLOBAL_COLOR_GRADE_UNIFORMS,
+      );
+      const fogScene = this.scene as SceneWithFogNode;
+      fogScene.fogNode = null;
+      this.esportsFog.color.setHex(this.activeLookPack.fogColor);
+      this.esportsFog.density = this.activeLookPack.fogDensity;
+      this.scene.fog = this.esportsFog;
+      this.ultraPrewarming = true;
+      this.syncReflectivePreset(false);
+      this.prewarmUltraPipelinesAsync(pp, scenePass, warmKey, this.ultraWarmGen);
+      return;
+    }
+
+    applyToneMappingForPreset(
+      this.renderer,
+      this.preset,
+      this.activeLookPack.exposure,
+      GLOBAL_COLOR_GRADE_UNIFORMS,
+    );
+    this.syncFogForPreset();
+    this.postProcessing = pp;
+    this.syncReflectivePreset(false);
   }
 
   setPreset(next: QualityPreset): QualityPreset {
@@ -935,6 +1395,11 @@ export class Dp3WebGpuEngine {
       });
 
       // 4. Deterministic Planar Ice/Water Reflection lifecycle (disposes previous map's half-res RT cleanly!)
+      this.staticShadowBaked = false;
+      this.pendingReflectorEnableFrames = 0;
+      this.ultraWarmGen++;
+      this.ultraPrewarming = false;
+      this.ultraWarmedKeys.clear();
       this.reflectiveMeshes.clear();
       this.scannedReflectiveRoots = new WeakSet<THREE.Object3D>();
       this.activeDynamicShadowMeshes.clear();
@@ -972,21 +1437,11 @@ export class Dp3WebGpuEngine {
       const beaconCount = this.flagBeacons.setMap(map);
       this.hasActiveFlagBeacons = beaconCount > 0;
       this.lastBeaconNowMs = 0;
+      this.intermissionCamera = null;
 
       // Refresh auto-tag scanner for the newly loaded map's scene children
       this.scannedDynamicRoots = new WeakSet<THREE.Object3D>();
-      // Advance flag base beacon pulse/shimmer clock in ESPORTS/ULTRA (1 float uniform write; 0 in RAW or when 0 beacons!)
-    if (this.hasActiveFlagBeacons && this.preset !== 'raw') {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const dtSec =
-        this.lastBeaconNowMs > 0
-          ? Math.max(0, Math.min(0.1, (nowMs - this.lastBeaconNowMs) * 0.001))
-          : 1 / 120;
-      this.lastBeaconNowMs = nowMs;
-      this.flagBeacons.update(dtSec);
-    }
-
-    if (this.preset === 'ultra') {
+      if (this.preset === 'ultra') {
         this.scanUltraSceneHooks();
       }
       this.splitShadows.setDynamicEnabled(
@@ -1015,8 +1470,12 @@ export class Dp3WebGpuEngine {
       this.skyDome.visible = false;
       this.hillaireSkyDome.visible = true;
       if (this.rendererReady) {
-        this.scene.environment = this.hillaireSky.buildPmremEnvironment(this.renderer);
-        this.scene.environmentIntensity = pack.skyCubeEnvIntensity;
+        try {
+          this.scene.environment = this.hillaireSky.buildPmremEnvironment(this.renderer);
+          this.scene.environmentIntensity = pack.skyCubeEnvIntensity;
+        } catch (err) {
+          console.warn('[DP3 PMREM environment fallback]', err);
+        }
       }
     } else {
       this.skyDome.visible = false;
@@ -1055,6 +1514,7 @@ export class Dp3WebGpuEngine {
           child !== this.hillaireSkyDome &&
           child !== this.volumetricBeams.coneMesh &&
           child !== this.flagBeacons.group &&
+          child !== this.worldEntities?.group &&
           !(child as THREE.Light).isLight
         ) {
           this.attachReflectiveSurfaces(child);
@@ -1064,17 +1524,28 @@ export class Dp3WebGpuEngine {
       if (this.scannedDynamicRoots.has(child)) continue;
       this.scannedDynamicRoots.add(child);
 
-      // Skip lights, camera/fpRig, skyDomes, static BSP groups (`map_*`), and excluded roots
+      // Skip lights, camera/fpRig, skyDomes, and static BSP architecture (`map_*`)
       if (
         child === this.camera ||
         child === this.skyDome ||
         child === this.hillaireSkyDome ||
-        child === this.volumetricBeams.coneMesh ||
-        child === this.flagBeacons.group ||
         child === this.planarReflections.target ||
         (child as THREE.Light).isLight ||
         child.name.startsWith('map_') ||
-        child.userData?.dp3StaticBsp === true ||
+        child.userData?.dp3StaticBsp === true
+      ) {
+        continue;
+      }
+
+      // Exclude non-architectural dynamic/VFX/actor subtrees (per-bot SkinnedMesh clearcoat shaders,
+      // paintball splats, decals, tracers, pickups) from the blurred planar ice/water reflection pass
+      // so ReflectorNode reflects crisp static BSP + sky WITHOUT compiling 2x duplicate DXC pipelines!
+      child.userData.dp3NoReflection = true;
+
+      if (
+        child === this.volumetricBeams.coneMesh ||
+        child === this.flagBeacons.group ||
+        child === this.worldEntities?.group ||
         child.userData?.dp3NoDynamicShadow === true
       ) {
         continue;
@@ -1108,6 +1579,11 @@ export class Dp3WebGpuEngine {
    * - `ULTRA` / `ULTRA+GTAO`: throttled actor scan + dynamic shadows + reflections + Bloom/GTAO/froxels.
    */
   render(): void {
+    if (this.intermissionCamera?.active) {
+      this.camera.position.copy(this.intermissionCamera.positionThree);
+      this.camera.quaternion.copy(this.intermissionCamera.quaternion);
+    }
+
     this.skyDome.position.copy(this.camera.position);
     this.hillaireSkyDome.position.copy(this.camera.position);
 
@@ -1155,9 +1631,29 @@ export class Dp3WebGpuEngine {
       this.flagBeacons.update(dtSec);
     }
 
-    if (this.preset === 'ultra') {
+    // Advance shatter shard physics ONLY while shards are alive (single boolean check -> 0.00ms idle!)
+    if (this.worldEntities?.hasActiveShards()) {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const dtSec =
+        this.lastWorldEntNowMs > 0
+          ? Math.max(0, Math.min(0.05, (nowMs - this.lastWorldEntNowMs) * 0.001))
+          : 1 / 120;
+      this.lastWorldEntNowMs = nowMs;
+      this.worldEntities.update(dtSec);
+    } else if (this.lastWorldEntNowMs !== 0) {
+      this.lastWorldEntNowMs = 0;
+    }
+
+    if (this.preset === 'ultra' && !this.ultraPrewarming) {
       if ((this.ultraScanFrame++ & 15) === 0) {
         this.scanUltraSceneHooks();
+      }
+      if (this.pendingReflectorEnableFrames > 0) {
+        this.pendingReflectorEnableFrames--;
+        if (this.pendingReflectorEnableFrames === 0) {
+          this.scanUltraSceneHooks();
+          this.syncReflectivePreset(false);
+        }
       }
 
       // Update 32m texel-snapped real-time actor shadow bubble around player camera
@@ -1171,7 +1667,7 @@ export class Dp3WebGpuEngine {
         this.postProcessing !== null &&
         this.cachedGtaoUsesFroxels &&
         this.rendererReady &&
-        this.backendLabel === 'WebGPU' &&
+        !this.isWebGL2Backend() &&
         this.computeFroxelsHealthy
       ) {
         try {
@@ -1202,6 +1698,7 @@ export class Dp3WebGpuEngine {
   private onResize(): void {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(this.computeEffectivePixelRatio());
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
   }
 }

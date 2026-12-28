@@ -262,7 +262,25 @@ export interface BuiltBspScene {
   dirLightmapTexture?: THREE.DataTexture | null;
   actorIrradiance?: ActorIrradianceGrid;
   platMeshes: Map<number, THREE.Group>;
+  doorMeshes: Map<number, THREE.Group>;
+  breakableMeshes: Map<number, THREE.Group>;
   updatePlats(plats: readonly PlatSnapshot[] | undefined): void;
+}
+
+export interface BspLightmapAtlasLike {
+  texture: THREE.DataTexture;
+  size: number;
+  slots: ReadonlyMap<BspFace, { x: number; y: number; w: number; h: number }>;
+}
+
+export type DynamicSubmodelKind = 'plat' | 'door' | 'breakable';
+
+export interface BuildBspSubmodelOptions {
+  kind?: DynamicSubmodelKind;
+  entity?: BspEntity;
+  facesOverride?: readonly BspFace[];
+  fallbackTexture?: string;
+  castShadow?: boolean;
 }
 
 const DEFAULT_PLAT_LIP = 8;
@@ -304,24 +322,69 @@ function findSubModel(map: BspMapData, modelIndex: number): BspSubModel | undefi
   return undefined;
 }
 
-/**
- * Pure helper extracting all valid positive `func_plat` submodel indices (`> 0`),
- * strictly excluding `worldspawn` (`0`) and all non-plat entities.
- */
-export function extractFuncPlatModelIndices(map: BspMapData): Set<number> {
+function extractSubModelIndicesByClassnames(
+  map: BspMapData,
+  classnames: ReadonlySet<string>,
+): Set<number> {
   const result = new Set<number>();
   if (!map || !Array.isArray(map.entities)) return result;
   const hasSubmodels = Array.isArray(map.submodels) && map.submodels.length > 0;
   for (let i = 0; i < map.entities.length; i++) {
     const ent = map.entities[i];
     if (!ent || !ent.classname) continue;
-    if (ent.classname.toLowerCase() !== 'func_plat') continue;
+    if (!classnames.has(ent.classname.toLowerCase())) continue;
     const modelIndex = resolveEntityModelIndex(ent);
     if (modelIndex === undefined || modelIndex <= 0) continue;
     if (hasSubmodels && !findSubModel(map, modelIndex)) continue;
     result.add(modelIndex);
   }
   return result;
+}
+
+const FUNC_PLAT_CLASSES = new Set(['func_plat']);
+const FUNC_DOOR_CLASSES = new Set(['func_door', 'func_door_rotating']);
+const FUNC_BREAKABLE_CLASSES = new Set(['func_breakable', 'func_explosive']);
+
+/**
+ * Pure helper extracting all valid positive `func_plat` submodel indices (`> 0`),
+ * strictly excluding `worldspawn` (`0`) and all non-plat entities.
+ */
+export function extractFuncPlatModelIndices(map: BspMapData): Set<number> {
+  return extractSubModelIndicesByClassnames(map, FUNC_PLAT_CLASSES);
+}
+
+/**
+ * Pure helper extracting all valid positive `func_door` / `func_door_rotating` submodel indices (`> 0`).
+ */
+export function extractFuncDoorModelIndices(map: BspMapData): Set<number> {
+  const indices = extractSubModelIndicesByClassnames(map, FUNC_DOOR_CLASSES);
+  if (Array.isArray(map?.doors)) {
+    const hasSubmodels = Array.isArray(map.submodels) && map.submodels.length > 0;
+    for (let i = 0; i < map.doors.length; i++) {
+      const mIdx = map.doors[i]?.modelIndex;
+      if (typeof mIdx === 'number' && Number.isInteger(mIdx) && mIdx > 0) {
+        if (!hasSubmodels || findSubModel(map, mIdx)) indices.add(mIdx);
+      }
+    }
+  }
+  return indices;
+}
+
+/**
+ * Pure helper extracting all valid positive `func_breakable` / `func_explosive` submodel indices (`> 0`).
+ */
+export function extractFuncBreakableModelIndices(map: BspMapData): Set<number> {
+  const indices = extractSubModelIndicesByClassnames(map, FUNC_BREAKABLE_CLASSES);
+  if (Array.isArray(map?.breakables)) {
+    const hasSubmodels = Array.isArray(map.submodels) && map.submodels.length > 0;
+    for (let i = 0; i < map.breakables.length; i++) {
+      const mIdx = map.breakables[i]?.modelIndex;
+      if (typeof mIdx === 'number' && Number.isInteger(mIdx) && mIdx > 0) {
+        if (!hasSubmodels || findSubModel(map, mIdx)) indices.add(mIdx);
+      }
+    }
+  }
+  return indices;
 }
 
 function faceInsideSubModelAabb(face: BspFace | undefined, sm: BspSubModel): boolean {
@@ -381,14 +444,14 @@ function faceInsideSubModelAabb(face: BspFace | undefined, sm: BspSubModel): boo
  *     empty arrays per plat so caller synthesizes exact-AABB PBR elevator meshes without stealing
  *     any static world faces).
  */
-function resolveFuncPlatFaceIndices(
+function resolveDynamicSubmodelFaceIndices(
   map: BspMapData,
-  platModelIndices: Set<number>,
-): { platFacesByModel: Map<number, number[]>; excludedFaceIndices: Set<number> } {
-  const platFacesByModel = new Map<number, number[]>();
+  targetModelIndices: Set<number>,
+): { facesByModel: Map<number, number[]>; excludedFaceIndices: Set<number> } {
+  const facesByModel = new Map<number, number[]>();
   const excludedFaceIndices = new Set<number>();
-  if (platModelIndices.size === 0 || !Array.isArray(map.faces) || map.faces.length === 0) {
-    return { platFacesByModel, excludedFaceIndices };
+  if (targetModelIndices.size === 0 || !Array.isArray(map.faces) || map.faces.length === 0) {
+    return { facesByModel, excludedFaceIndices };
   }
 
   // Tier 1: Exact contiguous tail walk matching `parseBsp`'s solidModelIndices order
@@ -402,8 +465,11 @@ function resolveFuncPlatFaceIndices(
       if (
         cn !== 'func_wall' &&
         cn !== 'func_explosive' &&
+        cn !== 'func_breakable' &&
         cn !== 'func_object' &&
         cn !== 'func_plat' &&
+        cn !== 'func_door' &&
+        cn !== 'func_door_rotating' &&
         cn !== 'func_rotating'
       ) {
         continue;
@@ -419,46 +485,45 @@ function resolveFuncPlatFaceIndices(
 
   if (nonWorldSolidModels.length > 0) {
     let cursor = map.faces.length;
-    let exactTailOk = true;
-    const tailRanges: { mIdx: number; start: number; end: number }[] = [];
 
-    for (let k = nonWorldSolidModels.length - 1; k >= 0; k--) {
+    // Walk backwards over solid submodel candidates, cleanly skipping any submodel
+    // omitted from `map.faces` (e.g. `func_door`/`func_plat` skipped by `parseBsp`)
+    // without invalidating earlier valid matches like `func_explosive`!
+    for (let k = nonWorldSolidModels.length - 1; k >= 0 && cursor > 0; k--) {
       const mIdx = nonWorldSolidModels[k];
       const sm = findSubModel(map, mIdx)!;
-      const start = cursor - sm.numFaces;
-      if (start < 0) {
-        exactTailOk = false;
-        break;
-      }
-      for (let fi = start; fi < cursor; fi++) {
-        if (!faceInsideSubModelAabb(map.faces[fi], sm)) {
-          exactTailOk = false;
-          break;
-        }
-      }
-      if (!exactTailOk) break;
-      if (platModelIndices.has(mIdx)) {
-        tailRanges.push({ mIdx, start, end: cursor });
-      }
-      cursor = start;
-    }
 
-    if (exactTailOk && tailRanges.length > 0) {
-      for (let r = 0; r < tailRanges.length; r++) {
-        const { mIdx, start, end } = tailRanges[r];
+      // Exact full-count contiguous match at tail
+      const exactStart = cursor - sm.numFaces;
+      let matchedStart = -1;
+      if (exactStart >= 0) {
+        let exactOk = true;
+        for (let fi = exactStart; fi < cursor; fi++) {
+          if (!faceInsideSubModelAabb(map.faces[fi], sm)) {
+            exactOk = false;
+            break;
+          }
+        }
+        if (exactOk) matchedStart = exactStart;
+      }
+
+      if (matchedStart < 0) continue;
+
+      if (targetModelIndices.has(mIdx)) {
         const list: number[] = [];
-        for (let fi = start; fi < end; fi++) {
+        for (let fi = matchedStart; fi < cursor; fi++) {
           list.push(fi);
           excludedFaceIndices.add(fi);
         }
-        platFacesByModel.set(mIdx, list);
+        facesByModel.set(mIdx, list);
       }
-      return { platFacesByModel, excludedFaceIndices };
+      cursor = matchedStart;
     }
   }
 
   // Tier 2: Direct `[sm.firstFace, sm.firstFace + sm.numFaces)` range check (synthetic maps / unstripped BSPs)
-  for (const mIdx of platModelIndices) {
+  for (const mIdx of targetModelIndices) {
+    if (facesByModel.has(mIdx)) continue;
     const sm = findSubModel(map, mIdx);
     if (!sm || sm.numFaces <= 0) continue;
     const start = sm.firstFace;
@@ -479,29 +544,46 @@ function resolveFuncPlatFaceIndices(
       list.push(fi);
       excludedFaceIndices.add(fi);
     }
-    platFacesByModel.set(mIdx, list);
+    facesByModel.set(mIdx, list);
   }
 
-  return { platFacesByModel, excludedFaceIndices };
+  return { facesByModel, excludedFaceIndices };
 }
 
-function selectPlatFallbackTexture(map: BspMapData): string {
-  let metalCand: string | null = null;
-  let concreteCand: string | null = null;
+function selectDynamicSubmodelFallbackTexture(
+  map: BspMapData,
+  kind: DynamicSubmodelKind,
+  ent?: BspEntity,
+): string {
+  const matHint = `${getEntityProp(ent?.properties, 'material') ?? ''} ${getEntityProp(ent?.properties, 'type') ?? ''}`.toLowerCase();
+  const preferredRe =
+    kind === 'door'
+      ? /(door|gate|metal|steel|iron|wood|plank)/i
+      : kind === 'breakable'
+        ? matHint.includes('glass')
+          ? /(glass|window)/i
+          : matHint.includes('wood') || matHint.includes('crate')
+            ? /(crate|wood|box|plank|barrel)/i
+            : /(glass|crate|wood|box|metal|stone)/i
+        : /(metal|steel|iron|plat|lift|elev|tread)/i;
+
+  let preferredCand: string | null = null;
+  let fallbackCand: string | null = null;
   for (let i = 0; i < map.faces.length; i++) {
     const tex = map.faces[i]?.texture;
     if (!tex) continue;
     const norm = tex.replace(/\\/g, '/').toLowerCase();
-    if (/(sky|clip|trigger|water|lava|slime|glass|ice|light|lit|_lt)/i.test(norm)) continue;
-    if (!metalCand && /(metal|steel|iron|plat|lift|elev|tread)/i.test(norm)) {
-      metalCand = tex;
+    if (/(sky|clip|trigger|water|lava|slime|light|lit|_lt)/i.test(norm)) continue;
+    if (kind !== 'breakable' && /(glass|ice)/i.test(norm)) continue;
+    if (!preferredCand && preferredRe.test(norm)) {
+      preferredCand = tex;
       break;
     }
-    if (!concreteCand && /(concr|cement|stone|floor|wall)/i.test(norm)) {
-      concreteCand = tex;
+    if (!fallbackCand && /(concr|cement|stone|brick|wood|metal|wall|floor)/i.test(norm)) {
+      fallbackCand = tex;
     }
   }
-  return metalCand ?? concreteCand ?? 'default';
+  return preferredCand ?? fallbackCand ?? 'default';
 }
 
 function synthesizePlatBoxFaces(
@@ -817,6 +899,318 @@ function buildLightmapAtlas(map: BspMapData): PackedLightmapAtlas | null {
 }
 
 /**
+ * Reusable BSP submodel builder for `func_door`, `func_breakable`, and `func_plat` brush entities:
+ * builds compact indexed geometry inheriting the map's exact Lump 7 + Directional Lightmap +
+ * Look Pack PBR world materials (using exact BSP submodel faces when present, or a clean
+ * exact-AABB brush fallback when omitted from `map.faces`).
+ */
+export function buildBspSubmodelGroup(
+  map: BspMapData,
+  modelIndex: number,
+  loader: PballAssetLoader,
+  matLookup: Record<string, BspMaterialDef>,
+  lightmapAtlas?: BspLightmapAtlasLike | null,
+  dirLightmapTexture?: THREE.DataTexture | null,
+  options?: BuildBspSubmodelOptions,
+): THREE.Group {
+  const kind: DynamicSubmodelKind = options?.kind ?? 'door';
+  const sub = findSubModel(map, modelIndex);
+  let ent = options?.entity;
+  if (!ent && Array.isArray(map.entities)) {
+    for (let i = 0; i < map.entities.length; i++) {
+      const cand = map.entities[i];
+      if (cand && resolveEntityModelIndex(cand) === modelIndex) {
+        ent = cand;
+        break;
+      }
+    }
+  }
+
+  const subGroup = new THREE.Group();
+  subGroup.name = `func_${kind}_${modelIndex}`;
+  subGroup.matrixAutoUpdate = true;
+  subGroup.userData.dp3ModelIndex = modelIndex;
+  subGroup.userData.dp3NoReflectiveOverride = true;
+  if (kind === 'plat') subGroup.userData.dp3FuncPlat = true;
+  else if (kind === 'door') subGroup.userData.dp3FuncDoor = true;
+  else subGroup.userData.dp3FuncBreakable = true;
+  if (ent) subGroup.userData.dp3Entity = ent;
+  if (sub) {
+    subGroup.userData.dp3SubModel = sub;
+    subGroup.userData.dp3BoundsQ2 = {
+      mins: [sub.mins[0], sub.mins[1], sub.mins[2]] as Vec3,
+      maxs: [sub.maxs[0], sub.maxs[1], sub.maxs[2]] as Vec3,
+    };
+  }
+
+  let faces: readonly BspFace[] = options?.facesOverride ?? [];
+  if (faces.length === 0) {
+    const resolved = resolveDynamicSubmodelFaceIndices(map, new Set([modelIndex]));
+    const fIndices = resolved.facesByModel.get(modelIndex);
+    if (fIndices && fIndices.length > 0) {
+      faces = fIndices.map((fi) => map.faces[fi]);
+    } else if (sub) {
+      const fbTex =
+        options?.fallbackTexture ?? selectDynamicSubmodelFallbackTexture(map, kind, ent);
+      faces = synthesizePlatBoxFaces(sub, ent, fbTex);
+    }
+  }
+
+  if (faces.length === 0) return subGroup;
+
+  const invAtlasSize = lightmapAtlas && lightmapAtlas.size > 0 ? 1 / lightmapAtlas.size : 1;
+  const fallbackLmCoord = lightmapAtlas && lightmapAtlas.size > 0 ? 2 * invAtlasSize : 0.5;
+  const usePball = map.source === 'bsp';
+  const castShadow = options?.castShadow ?? (kind === 'plat');
+
+  let sunX = 0.56;
+  let sunY = 0.72;
+  let sunZ = 0.41;
+  if (map.sunDir) {
+    const sLen = Math.hypot(map.sunDir[0], map.sunDir[2], -map.sunDir[1]) || 1;
+    sunX = map.sunDir[0] / sLen;
+    sunY = Math.max(0.35, map.sunDir[2] / sLen);
+    sunZ = -map.sunDir[1] / sLen;
+  }
+
+  const byTex = new Map<string, BspFace[]>();
+  for (let i = 0; i < faces.length; i++) {
+    const f = faces[i];
+    const texName = f.texture || 'default';
+    let list = byTex.get(texName);
+    if (!list) {
+      list = [];
+      byTex.set(texName, list);
+    }
+    list.push(f);
+  }
+
+  for (const [texName, texFaces] of byTex.entries()) {
+    const loaded = loader.getStreamingMaterial(texName, matLookup, usePball);
+    if (lightmapAtlas) {
+      updateWorldMaterialMaps(loaded.material, {
+        lightMap: lightmapAtlas.texture,
+        lightMapIntensity: 1.0,
+        dirLightMap: dirLightmapTexture ?? null,
+      });
+    }
+
+    const invW = 1 / Math.max(16, loaded.texWidth);
+    const invH = 1 / Math.max(16, loaded.texHeight);
+
+    let triCount = 0;
+    let maxVerts = 0;
+    for (let fi = 0; fi < texFaces.length; fi++) {
+      const n = texFaces[fi].vertices.length;
+      if (n >= 3) {
+        triCount += n - 2;
+        maxVerts += n;
+      }
+    }
+    if (triCount === 0) continue;
+
+    const posBuf = new Float32Array(maxVerts * 3);
+    const normBuf = new Float32Array(maxVerts * 3);
+    const uvBuf = new Float32Array(maxVerts * 2);
+    const uv2Buf = new Float32Array(maxVerts * 2);
+    const colBuf = new Float32Array(maxVerts * 3);
+    const indexList = new Uint32Array(triCount * 3);
+    const vertMap = new Map<string, number>();
+
+    let uniqueCount = 0;
+    let idxOff = 0;
+
+    const addVert = (
+      vx: number,
+      vy: number,
+      vz: number,
+      nx: number,
+      ny: number,
+      nz: number,
+      u: number,
+      v: number,
+      lmU: number,
+      lmV: number,
+      hasBakedLm: boolean,
+    ): number => {
+      const sunDot = nx * sunX + ny * sunY + nz * sunZ;
+      const hemi = hasBakedLm ? 0.94 + 0.06 * (ny * 0.5 + 0.5) : 0.86 + 0.14 * (ny * 0.5 + 0.5);
+      const dirBoost = hasBakedLm
+        ? 0.97 + 0.04 * (sunDot * 0.5 + 0.5)
+        : 0.94 + 0.09 * (sunDot * 0.5 + 0.5);
+      const luma = Math.max(0.84, Math.min(1.03, hemi * dirBoost));
+
+      const key =
+        `${Math.round(vx * 512)},${Math.round(vy * 512)},${Math.round(vz * 512)}|` +
+        `${Math.round(nx * 127)},${Math.round(ny * 127)},${Math.round(nz * 127)}|` +
+        `${Math.round(u * 2048)},${Math.round(v * 2048)}|` +
+        `${Math.round(lmU * 8192)},${Math.round(lmV * 8192)}`;
+      const existing = vertMap.get(key);
+      if (existing !== undefined) return existing;
+
+      const id = uniqueCount++;
+      vertMap.set(key, id);
+      const p3 = id * 3;
+      const p2 = id * 2;
+      posBuf[p3] = vx;
+      posBuf[p3 + 1] = vy;
+      posBuf[p3 + 2] = vz;
+      normBuf[p3] = nx;
+      normBuf[p3 + 1] = ny;
+      normBuf[p3 + 2] = nz;
+      uvBuf[p2] = u;
+      uvBuf[p2 + 1] = v;
+      uv2Buf[p2] = lmU;
+      uv2Buf[p2 + 1] = lmV;
+      colBuf[p3] = luma;
+      colBuf[p3 + 1] = luma;
+      colBuf[p3 + 2] = luma;
+      return id;
+    };
+
+    for (let fi = 0; fi < texFaces.length; fi++) {
+      const face = texFaces[fi];
+      const verts = face.vertices;
+      const fUvs = face.uvs;
+      const nVerts = verts.length;
+      if (nVerts < 3) continue;
+
+      const lmSlot = lightmapAtlas?.slots.get(face);
+      const lmMin = face.lightmapMin;
+      const hasBakedLm = Boolean(lmSlot && lmMin);
+      const computeLmUv = (rawU: number, rawV: number): [number, number] => {
+        if (!lmSlot || !lmMin) return [fallbackLmCoord, fallbackLmCoord];
+        const localS = Math.max(0.5, Math.min(lmSlot.w - 0.5, (rawU - lmMin[0] * 16) / 16 + 0.5));
+        const localT = Math.max(0.5, Math.min(lmSlot.h - 0.5, (rawV - lmMin[1] * 16) / 16 + 0.5));
+        return [(lmSlot.x + 1 + localS) * invAtlasSize, (lmSlot.y + 1 + localT) * invAtlasSize];
+      };
+
+      const nLen = Math.hypot(face.normal[0], face.normal[2], -face.normal[1]) || 1;
+      const nx = face.normal[0] / nLen;
+      const ny = face.normal[2] / nLen;
+      const nz = -face.normal[1] / nLen;
+
+      const v0x = verts[0][0] * Q2_TO_M;
+      const v0y = verts[0][2] * Q2_TO_M;
+      const v0z = -verts[0][1] * Q2_TO_M;
+      const [lm0U, lm0V] = computeLmUv(fUvs[0][0], fUvs[0][1]);
+      const i0 = addVert(
+        v0x,
+        v0y,
+        v0z,
+        nx,
+        ny,
+        nz,
+        fUvs[0][0] * invW,
+        1 - fUvs[0][1] * invH,
+        lm0U,
+        lm0V,
+        hasBakedLm,
+      );
+
+      const [lm1U, lm1V] = computeLmUv(fUvs[1][0], fUvs[1][1]);
+      let prevIdx = addVert(
+        verts[1][0] * Q2_TO_M,
+        verts[1][2] * Q2_TO_M,
+        -verts[1][1] * Q2_TO_M,
+        nx,
+        ny,
+        nz,
+        fUvs[1][0] * invW,
+        1 - fUvs[1][1] * invH,
+        lm1U,
+        lm1V,
+        hasBakedLm,
+      );
+      let prevX = verts[1][0] * Q2_TO_M;
+      let prevY = verts[1][2] * Q2_TO_M;
+      let prevZ = -verts[1][1] * Q2_TO_M;
+
+      for (let i = 1; i < nVerts - 1; i++) {
+        const v2x = verts[i + 1][0] * Q2_TO_M;
+        const v2y = verts[i + 1][2] * Q2_TO_M;
+        const v2z = -verts[i + 1][1] * Q2_TO_M;
+        const [lm2U, lm2V] = computeLmUv(fUvs[i + 1][0], fUvs[i + 1][1]);
+        const i2 = addVert(
+          v2x,
+          v2y,
+          v2z,
+          nx,
+          ny,
+          nz,
+          fUvs[i + 1][0] * invW,
+          1 - fUvs[i + 1][1] * invH,
+          lm2U,
+          lm2V,
+          hasBakedLm,
+        );
+
+        const e1x = prevX - v0x;
+        const e1y = prevY - v0y;
+        const e1z = prevZ - v0z;
+        const e2x = v2x - v0x;
+        const e2y = v2y - v0y;
+        const e2z = v2z - v0z;
+        const cx = e1y * e2z - e1z * e2y;
+        const cy = e1z * e2x - e1x * e2z;
+        const cz = e1x * e2y - e1y * e2x;
+        const flip = cx * nx + cy * ny + cz * nz < 0;
+
+        indexList[idxOff] = i0;
+        if (!flip) {
+          indexList[idxOff + 1] = prevIdx;
+          indexList[idxOff + 2] = i2;
+        } else {
+          indexList[idxOff + 1] = i2;
+          indexList[idxOff + 2] = prevIdx;
+        }
+        idxOff += 3;
+
+        prevIdx = i2;
+        prevX = v2x;
+        prevY = v2y;
+        prevZ = v2z;
+      }
+    }
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(posBuf.slice(0, uniqueCount * 3), 3));
+    geom.setAttribute('normal', new THREE.BufferAttribute(normBuf.slice(0, uniqueCount * 3), 3));
+    geom.setAttribute('uv', new THREE.BufferAttribute(uvBuf.slice(0, uniqueCount * 2), 2));
+    const lmUvAttr = new THREE.BufferAttribute(uv2Buf.slice(0, uniqueCount * 2), 2);
+    geom.setAttribute('uv1', lmUvAttr);
+    geom.setAttribute('uv2', lmUvAttr);
+    geom.setAttribute('color', new THREE.BufferAttribute(colBuf.slice(0, uniqueCount * 3), 3));
+
+    if (uniqueCount <= 65535) {
+      const idx16 = new Uint16Array(idxOff);
+      for (let i = 0; i < idxOff; i++) idx16[i] = indexList[i];
+      geom.setIndex(new THREE.BufferAttribute(idx16, 1));
+    } else {
+      geom.setIndex(new THREE.BufferAttribute(indexList.slice(0, idxOff), 1));
+    }
+    geom.computeBoundingBox();
+    geom.computeBoundingSphere();
+
+    const normTex = texName.replace(/\\/g, '/').toLowerCase();
+    const mesh = new THREE.Mesh(geom, loaded.material);
+    mesh.name = texName;
+    mesh.userData.dp3TexName = normTex;
+    mesh.userData.dp3NoReflectiveOverride = true;
+    if (kind === 'plat') mesh.userData.dp3FuncPlat = true;
+    else if (kind === 'door') mesh.userData.dp3FuncDoor = true;
+    else mesh.userData.dp3FuncBreakable = true;
+    mesh.castShadow = castShadow;
+    mesh.receiveShadow = true;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    subGroup.add(mesh);
+  }
+
+  return subGroup;
+}
+
+/**
  * Compact Indexed BSP Geometry Compiler with Real IBSP v38 Lump 7 Lightmap Atlas,
  * Architectural Vertex AO Fallback, and Progressive TSL PBR Streaming!
  *
@@ -824,6 +1218,8 @@ function buildLightmapAtlas(map: BspMapData): PackedLightmapAtlas | null {
  *   with 1px clamped gutters and emits `uv1` + `uv2` lightmap UVs per vertex.
  * - Deduplicates vertices per material into compact indexed `Uint16Array`/`Uint32Array`
  *   BufferGeometries while preserving seam-free per-face lightmap UVs.
+ * - Partitions dynamic `func_plat`, `func_door`, and `func_breakable`/`func_explosive`
+ *   submodels cleanly into animated groups inheriting identical PBR + Lump 7 materials!
  * - Freezes `matrixAutoUpdate = false` on every static mesh (0 scene-graph overhead at 180-360Hz).
  */
 export function buildBspSceneInstant(
@@ -861,21 +1257,37 @@ export function buildBspSceneInstant(
   const reflectiveFaceSet = reflectivePlane ? new Set<number>(reflectivePlane.faceIndices) : null;
   const reflectiveTexSet = reflectivePlane ? new Set<string>(reflectivePlane.textures) : null;
 
-  // Round 6: Identify `func_plat` submodels & exclude their faces from static worldspawn batches
-  // so moving elevators never leave a frozen ghost duplicate at their top Q2 modeled position.
+  // Round 6 & Wave 2 Team 3: Identify `func_plat`, `func_door`, and `func_breakable`/`func_explosive`
+  // submodels & exclude their faces from static worldspawn batches so moving/shattering brushes
+  // never leave frozen ghost duplicates!
   const platModelIndices = extractFuncPlatModelIndices(map);
-  const { platFacesByModel, excludedFaceIndices } = resolveFuncPlatFaceIndices(
-    map,
-    platModelIndices,
-  );
+  const doorModelIndices = extractFuncDoorModelIndices(map);
+  const breakableModelIndices = extractFuncBreakableModelIndices(map);
+
+  const allDynamicModelIndices = new Set<number>();
+  for (const idx of platModelIndices) allDynamicModelIndices.add(idx);
+  for (const idx of doorModelIndices) allDynamicModelIndices.add(idx);
+  for (const idx of breakableModelIndices) allDynamicModelIndices.add(idx);
+
+  const { facesByModel: dynamicFacesByModel, excludedFaceIndices } =
+    resolveDynamicSubmodelFaceIndices(map, allDynamicModelIndices);
+
   const platEntityByModel = new Map<number, BspEntity>();
-  if (platModelIndices.size > 0 && Array.isArray(map.entities)) {
+  const doorEntityByModel = new Map<number, BspEntity>();
+  const breakableEntityByModel = new Map<number, BspEntity>();
+  if (allDynamicModelIndices.size > 0 && Array.isArray(map.entities)) {
     for (let i = 0; i < map.entities.length; i++) {
       const ent = map.entities[i];
-      if (!ent || ent.classname?.toLowerCase() !== 'func_plat') continue;
+      if (!ent || !ent.classname) continue;
+      const cn = ent.classname.toLowerCase();
       const mIdx = resolveEntityModelIndex(ent);
-      if (mIdx !== undefined && platModelIndices.has(mIdx) && !platEntityByModel.has(mIdx)) {
+      if (mIdx === undefined || !allDynamicModelIndices.has(mIdx)) continue;
+      if (FUNC_PLAT_CLASSES.has(cn) && !platEntityByModel.has(mIdx)) {
         platEntityByModel.set(mIdx, ent);
+      } else if (FUNC_DOOR_CLASSES.has(cn) && !doorEntityByModel.has(mIdx)) {
+        doorEntityByModel.set(mIdx, ent);
+      } else if (FUNC_BREAKABLE_CLASSES.has(cn) && !breakableEntityByModel.has(mIdx)) {
+        breakableEntityByModel.set(mIdx, ent);
       }
     }
   }
@@ -937,6 +1349,7 @@ export function buildBspSceneInstant(
     bucket: FaceBucket,
     targetParent: THREE.Group,
     isStaticWorld: boolean,
+    dynamicKind: DynamicSubmodelKind = 'plat',
   ): void => {
     const { texName, faces, isReflectivePlane } = bucket;
     const loaded = loader.getStreamingMaterial(texName, matLookup, usePball);
@@ -1222,10 +1635,13 @@ export function buildBspSceneInstant(
         mesh.userData.dp3NoReflectiveOverride = true;
       }
     } else {
-      mesh.userData.dp3FuncPlat = true;
+      if (dynamicKind === 'plat') mesh.userData.dp3FuncPlat = true;
+      else if (dynamicKind === 'door') mesh.userData.dp3FuncDoor = true;
+      else mesh.userData.dp3FuncBreakable = true;
       mesh.userData.dp3NoReflectiveOverride = true;
     }
-    mesh.castShadow = true;
+    // Dynamic doors/breakables skip static shadow casting so baked 2K shadows never freeze closed!
+    mesh.castShadow = isStaticWorld || dynamicKind === 'plat';
     mesh.receiveShadow = true;
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
@@ -1241,51 +1657,78 @@ export function buildBspSceneInstant(
     buildBucketMesh(bucket, group, true);
   }
 
-  // Build moving `func_plat` elevator groups with identical PBR materials + Lump 7 lightmaps
-  const platMeshes = new Map<number, THREE.Group>();
-  let cachedFallbackPlatTex: string | null = null;
-  for (const modelIndex of platModelIndices) {
-    const platGroup = new THREE.Group();
-    platGroup.name = `func_plat_${modelIndex}`;
-    platGroup.matrixAutoUpdate = true;
-    platGroup.userData.dp3FuncPlat = true;
-    platGroup.userData.dp3NoReflectiveOverride = true;
+  // Helper for assembling a dynamic brush submodel group (`func_plat`, `func_door`, `func_breakable`)
+  const fallbackTexCache = new Map<DynamicSubmodelKind, string>();
+  const buildDynamicGroup = (
+    modelIndex: number,
+    kind: DynamicSubmodelKind,
+    ent: BspEntity | undefined,
+    explicitTexture?: string,
+  ): THREE.Group => {
+    const dynGroup = new THREE.Group();
+    dynGroup.name = `func_${kind}_${modelIndex}`;
+    dynGroup.matrixAutoUpdate = true;
+    dynGroup.userData.dp3ModelIndex = modelIndex;
+    dynGroup.userData.dp3NoReflectiveOverride = true;
+    if (kind === 'plat') dynGroup.userData.dp3FuncPlat = true;
+    else if (kind === 'door') dynGroup.userData.dp3FuncDoor = true;
+    else dynGroup.userData.dp3FuncBreakable = true;
+    if (ent) dynGroup.userData.dp3Entity = ent;
 
     const sub = findSubModel(map, modelIndex);
-    const ent = platEntityByModel.get(modelIndex);
-    const faceIndices = platFacesByModel.get(modelIndex);
-
-    let platFaces: BspFace[] = [];
-    if (faceIndices && faceIndices.length > 0) {
-      platFaces = new Array<BspFace>(faceIndices.length);
-      for (let i = 0; i < faceIndices.length; i++) {
-        platFaces[i] = map.faces[faceIndices[i]];
-      }
-    } else if (sub) {
-      // When `parseBsp` omits `func_plat` faces from `map.faces` to avoid static ghost collision,
-      // synthesize a crisp PBR-textured platform brush matching `sub.mins .. sub.maxs` exactly!
-      if (cachedFallbackPlatTex === null) {
-        cachedFallbackPlatTex = selectPlatFallbackTexture(map);
-      }
-      platFaces = synthesizePlatBoxFaces(sub, ent, cachedFallbackPlatTex);
+    if (sub) {
+      dynGroup.userData.dp3SubModel = sub;
+      dynGroup.userData.dp3BoundsQ2 = {
+        mins: [sub.mins[0], sub.mins[1], sub.mins[2]] as Vec3,
+        maxs: [sub.maxs[0], sub.maxs[1], sub.maxs[2]] as Vec3,
+      };
     }
 
-    if (platFaces.length > 0) {
-      const platBuckets = new Map<string, FaceBucket>();
-      for (let i = 0; i < platFaces.length; i++) {
-        const f = platFaces[i];
+    const faceIndices = dynamicFacesByModel.get(modelIndex);
+    let dynFaces: BspFace[] = [];
+    if (faceIndices && faceIndices.length > 0) {
+      dynFaces = new Array<BspFace>(faceIndices.length);
+      for (let i = 0; i < faceIndices.length; i++) {
+        dynFaces[i] = map.faces[faceIndices[i]];
+      }
+    } else if (sub) {
+      let fbTex = explicitTexture && explicitTexture.trim() ? explicitTexture.trim() : undefined;
+      if (!fbTex) {
+        fbTex = fallbackTexCache.get(kind);
+        if (fbTex === undefined) {
+          fbTex = selectDynamicSubmodelFallbackTexture(map, kind, ent);
+          fallbackTexCache.set(kind, fbTex);
+        }
+      }
+      dynFaces = synthesizePlatBoxFaces(sub, ent, fbTex);
+    }
+
+    if (dynFaces.length > 0) {
+      const dynBuckets = new Map<string, FaceBucket>();
+      for (let i = 0; i < dynFaces.length; i++) {
+        const f = dynFaces[i];
         const texName = f.texture || 'default';
-        let b = platBuckets.get(texName);
+        let b = dynBuckets.get(texName);
         if (!b) {
           b = { texName, faces: [], isReflectivePlane: false };
-          platBuckets.set(texName, b);
+          dynBuckets.set(texName, b);
         }
         b.faces.push(f);
       }
-      for (const b of platBuckets.values()) {
-        buildBucketMesh(b, platGroup, false);
+      for (const b of dynBuckets.values()) {
+        buildBucketMesh(b, dynGroup, false, kind);
       }
     }
+
+    return dynGroup;
+  };
+
+  // Build moving `func_plat` elevator groups with identical PBR materials + Lump 7 lightmaps
+  const platMeshes = new Map<number, THREE.Group>();
+  for (const modelIndex of platModelIndices) {
+    const sub = findSubModel(map, modelIndex);
+    const ent = platEntityByModel.get(modelIndex);
+    const platGroup = buildDynamicGroup(modelIndex, 'plat', ent);
 
     // Place each `func_plat` at its Q2 default bottom resting position before first snapshot arrives
     const defaultHeight = computePlatDefaultHeight(ent, sub);
@@ -1293,6 +1736,56 @@ export function buildBspSceneInstant(
     platGroup.updateMatrix();
     group.add(platGroup);
     platMeshes.set(modelIndex, platGroup);
+  }
+
+  // Build sliding `func_door` submodel groups (driven smoothly by `WorldEntitiesVfxSystem.syncDoors`)
+  const doorMetaByModel = new Map<number, NonNullable<BspMapData['doors']>[number]>();
+  if (Array.isArray(map.doors)) {
+    for (let i = 0; i < map.doors.length; i++) {
+      doorMetaByModel.set(map.doors[i].modelIndex, map.doors[i]);
+    }
+  }
+  const doorMeshes = new Map<number, THREE.Group>();
+  for (const modelIndex of doorModelIndices) {
+    if (platMeshes.has(modelIndex)) continue;
+    const ent = doorEntityByModel.get(modelIndex);
+    const doorGroup = buildDynamicGroup(modelIndex, 'door', ent);
+    const meta = doorMetaByModel.get(modelIndex);
+    if (meta) {
+      doorGroup.userData.dp3DoorMeta = meta;
+      doorGroup.userData.dp3BoundsQ2 = {
+        mins: [meta.mins[0], meta.mins[1], meta.mins[2]] as Vec3,
+        maxs: [meta.maxs[0], meta.maxs[1], meta.maxs[2]] as Vec3,
+      };
+    }
+    doorGroup.updateMatrix();
+    group.add(doorGroup);
+    doorMeshes.set(modelIndex, doorGroup);
+  }
+
+  // Build shattering `func_breakable` / `func_explosive` submodel groups
+  const breakMetaByModel = new Map<number, NonNullable<BspMapData['breakables']>[number]>();
+  if (Array.isArray(map.breakables)) {
+    for (let i = 0; i < map.breakables.length; i++) {
+      breakMetaByModel.set(map.breakables[i].modelIndex, map.breakables[i]);
+    }
+  }
+  const breakableMeshes = new Map<number, THREE.Group>();
+  for (const modelIndex of breakableModelIndices) {
+    if (platMeshes.has(modelIndex) || doorMeshes.has(modelIndex)) continue;
+    const ent = breakableEntityByModel.get(modelIndex);
+    const meta = breakMetaByModel.get(modelIndex);
+    const breakGroup = buildDynamicGroup(modelIndex, 'breakable', ent, meta?.texture);
+    if (meta) {
+      breakGroup.userData.dp3BreakableMeta = meta;
+      breakGroup.userData.dp3BoundsQ2 = {
+        mins: [meta.mins[0], meta.mins[1], meta.mins[2]] as Vec3,
+        maxs: [meta.maxs[0], meta.maxs[1], meta.maxs[2]] as Vec3,
+      };
+    }
+    breakGroup.updateMatrix();
+    group.add(breakGroup);
+    breakableMeshes.set(modelIndex, breakGroup);
   }
 
   const updatePlats = (plats: readonly PlatSnapshot[] | undefined): void => {
@@ -1327,6 +1820,8 @@ export function buildBspSceneInstant(
     dirLightmapTexture,
     actorIrradiance,
     platMeshes,
+    doorMeshes,
+    breakableMeshes,
     updatePlats,
   };
 }

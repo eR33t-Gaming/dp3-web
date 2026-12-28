@@ -1,11 +1,19 @@
 import {
   SURF_TRANS33,
   SURF_TRANS66,
+  type BreakableMaterial,
   type BspEntity,
   type BspMapData,
+  type TeamColor,
   type Vec3,
 } from '@dp3/bsp';
 import { PLAYER_DUCK_MAXS, PLAYER_MINS, PLAYER_STAND_MAXS, PM_GRAVITY } from './pmove.js';
+import type {
+  BreakableShatterEvent,
+  BreakableSnapshot,
+  DoorSnapshot,
+  DoorState,
+} from './protocol.js';
 
 export type SplatSurface =
   | 'default'
@@ -35,6 +43,47 @@ export interface PlatColliderBox {
   mins: Vec3;
   maxs: Vec3;
   velocityZ: number;
+  velocityX?: number;
+  velocityY?: number;
+}
+
+export interface SimFuncDoor {
+  id: string;
+  modelIndex: number;
+  closedMins: Vec3;
+  closedMaxs: Vec3;
+  trigMins: Vec3;
+  trigMaxs: Vec3;
+  moveDir: Vec3;
+  travelDist: number;
+  speed: number;
+  waitMs: number;
+  startOpen: boolean;
+  travelPos: number;
+  velX: number;
+  velY: number;
+  velZ: number;
+  state: DoorState;
+  waitUntilMs: number;
+}
+
+export interface SimBreakable {
+  id: string;
+  modelIndex: number;
+  mins: Vec3;
+  maxs: Vec3;
+  origin: Vec3;
+  health: number;
+  maxHealth: number;
+  broken: boolean;
+  material: BreakableMaterial;
+}
+
+export interface BreakableRaycastHit {
+  breakableId: string;
+  fraction: number;
+  hitPos: Vec3;
+  normal: Vec3;
 }
 
 export type PlatState = 'bottom' | 'up' | 'top' | 'down';
@@ -75,7 +124,14 @@ const DEFAULT_HURT_DMG = 5; // Q2 g_trigger.c SP_trigger_hurt default
 const DEFAULT_PLAT_SPEED = 200; // Q2 g_func.c SP_func_plat (20 * 10Hz = 200 u/s)
 const DEFAULT_PLAT_LIP = 8; // Q2 g_func.c SP_func_plat st.lip default
 const DEFAULT_PLAT_WAIT_MS = 3000; // Q2 g_func.c plat_hit_top (3 * BASE_FRAMERATE)
+const DEFAULT_DOOR_SPEED = 100; // Q2 g_func.c SP_func_door default
+const DEFAULT_DOOR_LIP = 8; // Q2 g_func.c SP_func_door st.lip default
+const DEFAULT_DOOR_WAIT_MS = 3000; // Q2 g_func.c SP_func_door default wait (3s)
+const DOOR_TRIGGER_PAD_XY = 56; // 56u proximity trigger around closed door bounds
+const DOOR_TRIGGER_PAD_Z = 24;
+const DOOR_BLOCK_EPS = 0.5;
 const MIN_PLAT_HEIGHT = 16;
+const MIN_DOOR_TRAVEL = 8;
 const PLAT_STAND_EPS = 0.0625; // > DIST_EPSILON (0.03125) so riders never snag startsolid
 
 const FACE_INDEX_PAD = 8;
@@ -547,7 +603,7 @@ function resolveEntityAabb(
  * Q2 convention: `-1` => `[0,0,1]` (UP), `-2` => `[0,0,-1]` (DOWN),
  * `angles = "pitch yaw roll"` uses Q2 `AngleVectors` (`forward.z = -sin(pitch)`).
  */
-function resolveMoveDir(entity: BspEntity): Vec3 {
+function resolveMoveDir(entity: BspEntity, defaultDir: Vec3 = [0, 0, 1]): Vec3 {
   const angles = parseAnglesVec3(getProp(entity.properties, 'angles'));
   if (angles) {
     if (angles[0] === 0 && angles[1] === -1 && angles[2] === 0) return [0, 0, 1];
@@ -569,7 +625,46 @@ function resolveMoveDir(entity: BspEntity): Vec3 {
     return [Math.cos(rad), Math.sin(rad), 0];
   }
 
-  return [0, 0, 1];
+  return defaultDir;
+}
+
+function inferBreakableMaterial(texture: string, materialHint?: string): BreakableMaterial {
+  const s = `${texture} ${materialHint ?? ''}`.toLowerCase();
+  if (/glass|window/.test(s)) return 'glass';
+  if (/crate|box/.test(s)) return 'crate';
+  if (/wood|plank|barrel/.test(s)) return 'wood';
+  if (/metal|steel|iron|vent/.test(s)) return 'metal';
+  if (/stone|brick|rock|concrete/.test(s)) return 'stone';
+  return 'default';
+}
+
+function defaultBreakableHealth(material: BreakableMaterial): number {
+  if (material === 'glass') return 1;
+  if (material === 'crate' || material === 'wood') return 2;
+  return 3;
+}
+
+function playerOverlapsCoords(
+  player: DynamicPlayerRef,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): boolean {
+  const ox = player.origin[0];
+  const oy = player.origin[1];
+  const oz = player.origin[2];
+  const pMaxZ = player.ducked ? PLAYER_DUCK_MAXS[2] : PLAYER_STAND_MAXS[2];
+  return (
+    ox + PLAYER_STAND_MAXS[0] > minX &&
+    ox + PLAYER_MINS[0] < maxX &&
+    oy + PLAYER_STAND_MAXS[1] > minY &&
+    oy + PLAYER_MINS[1] < maxY &&
+    oz + pMaxZ > minZ &&
+    oz + PLAYER_MINS[2] < maxZ
+  );
 }
 
 function clampAxis(v: number, limit: number): number {
@@ -597,6 +692,10 @@ function playerOverlapsAabb(player: DynamicPlayerRef, mins: Vec3, maxs: Vec3): b
  *  - `trigger_hurt` hazard volumes
  *  - `func_plat` vertical elevators (bottom -> up -> top wait -> down -> bottom,
  *    smooth rider carry, descending block reversal, pooled collider & snapshot views)
+ *  - `func_door` proximity sliding doors (closed -> opening -> open -> closing,
+ *    wait extension while nearby, block reversal, pooled collider & snapshot views)
+ *  - `func_breakable` / `func_explosive` destructible brush barriers (intact collider,
+ *    zero-alloc slab raycast, health/shatter events, radius damage, round reset)
  */
 export class MapDynamicsController {
   readonly hasDynamicEntities: boolean;
@@ -606,7 +705,22 @@ export class MapDynamicsController {
   private readonly plats: PlatEntityState[] = [];
   private readonly platBoxes: PlatColliderBox[] = [];
   private readonly platSnapshots: PlatSnapshot[] = [];
+  private readonly doors: SimFuncDoor[] = [];
+  private readonly doorBoxes: PlatColliderBox[] = [];
+  private readonly doorSnapshots: DoorSnapshot[] = [];
+  private readonly breakables: SimBreakable[] = [];
+  private readonly breakableById = new Map<string, number>();
+  private readonly breakableBoxes: PlatColliderBox[] = [];
+  private readonly breakableSnapshots: BreakableSnapshot[] = [];
+  private readonly activeSolidBoxes: PlatColliderBox[] = [];
+  private solidBoxesDirty = true;
   private readonly playerScratch: DynamicPlayerRef[] = [];
+  private readonly rayHitScratch: BreakableRaycastHit = {
+    breakableId: '',
+    fraction: 1,
+    hitPos: [0, 0, 0],
+    normal: [0, 0, 1],
+  };
 
   constructor(map: BspMapData) {
     // Index targetname -> origin for Q3/DP2 targeted jump pads (e.g. bombsaway, discovery)
@@ -767,8 +881,295 @@ export class MapDynamicsController {
       }
     }
 
+    const hasParsedDoors = Boolean(map.doors && map.doors.length > 0);
+    const hasParsedBreakables = Boolean(map.breakables && map.breakables.length > 0);
+
+    if (hasParsedDoors && map.doors) {
+      for (let i = 0; i < map.doors.length; i++) {
+        const d = map.doors[i];
+        const dx = d.moveDir[0];
+        const dy = d.moveDir[1];
+        const dz = d.moveDir[2];
+        const dLen = Math.hypot(dx, dy, dz);
+        const moveDir: Vec3 = dLen > 1e-5 ? [dx / dLen, dy / dLen, dz / dLen] : [1, 0, 0];
+        const closedMins: Vec3 = [d.mins[0], d.mins[1], d.mins[2]];
+        const closedMaxs: Vec3 = [d.maxs[0], d.maxs[1], d.maxs[2]];
+        const travelDist = Math.max(
+          MIN_DOOR_TRAVEL,
+          Number.isFinite(d.travelDist) && d.travelDist > 0 ? d.travelDist : 64,
+        );
+        const speed = Number.isFinite(d.speed) && d.speed > 0 ? d.speed : DEFAULT_DOOR_SPEED;
+        const waitMs = Number.isFinite(d.waitMs) ? d.waitMs : DEFAULT_DOOR_WAIT_MS;
+        this.registerDoor(
+          d.id,
+          d.modelIndex,
+          closedMins,
+          closedMaxs,
+          moveDir,
+          travelDist,
+          speed,
+          waitMs,
+          Boolean(d.startOpen),
+        );
+      }
+    }
+
+    if (hasParsedBreakables && map.breakables) {
+      for (let i = 0; i < map.breakables.length; i++) {
+        const b = map.breakables[i];
+        const mins: Vec3 = [b.mins[0], b.mins[1], b.mins[2]];
+        const maxs: Vec3 = [b.maxs[0], b.maxs[1], b.maxs[2]];
+        const origin: Vec3 = [b.origin[0], b.origin[1], b.origin[2]];
+        const maxHealth = Math.max(
+          1,
+          Number.isFinite(b.health) && b.health > 0 ? b.health : defaultBreakableHealth(b.material),
+        );
+        this.registerBreakable(b.id, b.modelIndex, mins, maxs, origin, maxHealth, b.material);
+      }
+    }
+
+    if (!hasParsedDoors || !hasParsedBreakables) {
+      let doorSeq = 0;
+      let breakableSeq = 0;
+      for (let i = 0; i < map.entities.length; i++) {
+        const ent = map.entities[i];
+        const cn = ent.classname.toLowerCase();
+
+        if (!hasParsedDoors && cn === 'func_door') {
+          const modelIndex = resolveModelIndex(ent);
+          if (modelIndex === undefined) continue;
+          const aabb = resolveEntityAabb(map, ent, false);
+          if (!aabb) continue;
+
+          const spawnflags = Math.trunc(parseFiniteNum(getProp(ent.properties, 'spawnflags')) ?? 0);
+          const rawDir = resolveMoveDir(ent, [1, 0, 0]);
+          const dLen = Math.hypot(rawDir[0], rawDir[1], rawDir[2]);
+          const moveDir: Vec3 =
+            dLen > 1e-5 ? [rawDir[0] / dLen, rawDir[1] / dLen, rawDir[2] / dLen] : [1, 0, 0];
+          const lip = parseFiniteNum(getProp(ent.properties, 'lip')) ?? DEFAULT_DOOR_LIP;
+          const sizeX = aabb.maxs[0] - aabb.mins[0];
+          const sizeY = aabb.maxs[1] - aabb.mins[1];
+          const sizeZ = aabb.maxs[2] - aabb.mins[2];
+          const travelDist = Math.max(
+            MIN_DOOR_TRAVEL,
+            Math.abs(sizeX * moveDir[0]) +
+              Math.abs(sizeY * moveDir[1]) +
+              Math.abs(sizeZ * moveDir[2]) -
+              lip,
+          );
+          const rawSpeed = parseFiniteNum(getProp(ent.properties, 'speed'));
+          const speed = rawSpeed !== undefined && rawSpeed > 0 ? rawSpeed : DEFAULT_DOOR_SPEED;
+          const rawWait = parseFiniteNum(getProp(ent.properties, 'wait'));
+          const waitMs =
+            rawWait !== undefined ? (rawWait < 0 ? -1 : rawWait * 1000) : DEFAULT_DOOR_WAIT_MS;
+          const startOpen = (spawnflags & 1) !== 0;
+
+          this.registerDoor(
+            `door_${doorSeq++}`,
+            modelIndex,
+            aabb.mins,
+            aabb.maxs,
+            moveDir,
+            travelDist,
+            speed,
+            waitMs,
+            startOpen,
+          );
+        } else if (!hasParsedBreakables && (cn === 'func_breakable' || cn === 'func_explosive')) {
+          const modelIndex = resolveModelIndex(ent);
+          if (modelIndex === undefined) continue;
+          const aabb = resolveEntityAabb(map, ent, false);
+          if (!aabb) continue;
+
+          const sub = findSubModel(map, modelIndex);
+          const primaryTex =
+            sub && sub.numFaces > 0 && map.faces[sub.firstFace]
+              ? map.faces[sub.firstFace].texture
+              : '';
+          const material = inferBreakableMaterial(primaryTex, getProp(ent.properties, 'material'));
+          const rawHealth = parseFiniteNum(getProp(ent.properties, 'health'));
+          const maxHealth =
+            rawHealth !== undefined && rawHealth > 0 ? rawHealth : defaultBreakableHealth(material);
+          const origin: Vec3 = [
+            (aabb.mins[0] + aabb.maxs[0]) * 0.5,
+            (aabb.mins[1] + aabb.maxs[1]) * 0.5,
+            (aabb.mins[2] + aabb.maxs[2]) * 0.5,
+          ];
+          this.registerBreakable(
+            `breakable_${breakableSeq++}`,
+            modelIndex,
+            aabb.mins,
+            aabb.maxs,
+            origin,
+            maxHealth,
+            material,
+          );
+        }
+      }
+    }
+
+    this.rebuildSolidBoxes();
+
     this.hasDynamicEntities =
-      this.plats.length > 0 || this.pushTriggers.length > 0 || this.hurtTriggers.length > 0;
+      this.plats.length > 0 ||
+      this.doors.length > 0 ||
+      this.breakables.length > 0 ||
+      this.pushTriggers.length > 0 ||
+      this.hurtTriggers.length > 0;
+  }
+
+  private registerDoor(
+    id: string,
+    modelIndex: number,
+    closedMins: Vec3,
+    closedMaxs: Vec3,
+    moveDir: Vec3,
+    travelDist: number,
+    speed: number,
+    waitMs: number,
+    startOpen: boolean,
+  ): void {
+    const door: SimFuncDoor = {
+      id,
+      modelIndex,
+      closedMins,
+      closedMaxs,
+      trigMins: [
+        closedMins[0] - DOOR_TRIGGER_PAD_XY,
+        closedMins[1] - DOOR_TRIGGER_PAD_XY,
+        closedMins[2] - DOOR_TRIGGER_PAD_Z,
+      ],
+      trigMaxs: [
+        closedMaxs[0] + DOOR_TRIGGER_PAD_XY,
+        closedMaxs[1] + DOOR_TRIGGER_PAD_XY,
+        closedMaxs[2] + DOOR_TRIGGER_PAD_Z,
+      ],
+      moveDir,
+      travelDist,
+      speed,
+      waitMs,
+      startOpen,
+      travelPos: startOpen ? travelDist : 0,
+      velX: 0,
+      velY: 0,
+      velZ: 0,
+      state: startOpen ? 'open' : 'closed',
+      waitUntilMs: startOpen ? (waitMs < 0 ? Infinity : -1) : 0,
+    };
+    this.doors.push(door);
+
+    const box: PlatColliderBox = {
+      id,
+      mins: [0, 0, 0],
+      maxs: [0, 0, 0],
+      velocityX: 0,
+      velocityY: 0,
+      velocityZ: 0,
+    };
+    const snap: DoorSnapshot = {
+      id,
+      modelIndex,
+      originOffset: [0, 0, 0],
+      mins: [0, 0, 0],
+      maxs: [0, 0, 0],
+      state: door.state,
+    };
+    this.doorBoxes.push(box);
+    this.doorSnapshots.push(snap);
+    this.syncDoorOutputs(door, box, snap);
+  }
+
+  private registerBreakable(
+    id: string,
+    modelIndex: number,
+    mins: Vec3,
+    maxs: Vec3,
+    origin: Vec3,
+    maxHealth: number,
+    material: BreakableMaterial,
+  ): void {
+    const idx = this.breakables.length;
+    const brk: SimBreakable = {
+      id,
+      modelIndex,
+      mins,
+      maxs,
+      origin,
+      health: maxHealth,
+      maxHealth,
+      broken: false,
+      material,
+    };
+    this.breakables.push(brk);
+    this.breakableById.set(id, idx);
+
+    this.breakableBoxes.push({
+      id,
+      mins: [mins[0], mins[1], mins[2]],
+      maxs: [maxs[0], maxs[1], maxs[2]],
+      velocityZ: 0,
+    });
+    this.breakableSnapshots.push({
+      id,
+      modelIndex,
+      mins: [mins[0], mins[1], mins[2]],
+      maxs: [maxs[0], maxs[1], maxs[2]],
+      broken: false,
+      health: maxHealth,
+      maxHealth,
+      material,
+    });
+  }
+
+  private syncDoorOutputs(door: SimFuncDoor, box: PlatColliderBox, snap: DoorSnapshot): void {
+    const ox = door.moveDir[0] * door.travelPos;
+    const oy = door.moveDir[1] * door.travelPos;
+    const oz = door.moveDir[2] * door.travelPos;
+    const minX = door.closedMins[0] + ox;
+    const minY = door.closedMins[1] + oy;
+    const minZ = door.closedMins[2] + oz;
+    const maxX = door.closedMaxs[0] + ox;
+    const maxY = door.closedMaxs[1] + oy;
+    const maxZ = door.closedMaxs[2] + oz;
+
+    box.mins[0] = minX;
+    box.mins[1] = minY;
+    box.mins[2] = minZ;
+    box.maxs[0] = maxX;
+    box.maxs[1] = maxY;
+    box.maxs[2] = maxZ;
+    box.velocityX = door.velX;
+    box.velocityY = door.velY;
+    box.velocityZ = door.velZ;
+
+    snap.originOffset[0] = ox;
+    snap.originOffset[1] = oy;
+    snap.originOffset[2] = oz;
+    snap.mins[0] = minX;
+    snap.mins[1] = minY;
+    snap.mins[2] = minZ;
+    snap.maxs[0] = maxX;
+    snap.maxs[1] = maxY;
+    snap.maxs[2] = maxZ;
+    snap.state = door.state;
+  }
+
+  private rebuildSolidBoxes(): void {
+    const out = this.activeSolidBoxes;
+    let w = 0;
+    for (let i = 0; i < this.platBoxes.length; i++) {
+      out[w++] = this.platBoxes[i];
+    }
+    for (let i = 0; i < this.doorBoxes.length; i++) {
+      out[w++] = this.doorBoxes[i];
+    }
+    for (let i = 0; i < this.breakables.length; i++) {
+      if (!this.breakables[i].broken) {
+        out[w++] = this.breakableBoxes[i];
+      }
+    }
+    out.length = w;
+    this.solidBoxesDirty = false;
   }
 
   private syncPlatOutputs(plat: PlatEntityState, box: PlatColliderBox, snap: PlatSnapshot): void {
@@ -815,6 +1216,25 @@ export class MapDynamicsController {
       plat.waitUntilMs = 0;
       this.syncPlatOutputs(plat, this.platBoxes[i], this.platSnapshots[i]);
     }
+    for (let i = 0; i < this.doors.length; i++) {
+      const door = this.doors[i];
+      door.travelPos = door.startOpen ? door.travelDist : 0;
+      door.velX = 0;
+      door.velY = 0;
+      door.velZ = 0;
+      door.state = door.startOpen ? 'open' : 'closed';
+      door.waitUntilMs = door.startOpen ? (door.waitMs < 0 ? Infinity : -1) : 0;
+      this.syncDoorOutputs(door, this.doorBoxes[i], this.doorSnapshots[i]);
+    }
+    for (let i = 0; i < this.breakables.length; i++) {
+      const brk = this.breakables[i];
+      brk.health = brk.maxHealth;
+      brk.broken = false;
+      const snap = this.breakableSnapshots[i];
+      snap.health = brk.maxHealth;
+      snap.broken = false;
+    }
+    this.rebuildSolidBoxes();
   }
 
   stepPlats(dtSec: number, players: Iterable<DynamicPlayerRef>, nowMs: number): void {
@@ -1074,11 +1494,444 @@ export class MapDynamicsController {
     return { pushed, hurt, hurtDmg };
   }
 
+  stepDoors(dtSec: number, players: Iterable<DynamicPlayerRef>, nowMs: number): void {
+    const doorCount = this.doors.length;
+    if (doorCount === 0 || dtSec <= 0) return;
+
+    const alivePlayers = this.playerScratch;
+    let playerCount = 0;
+    for (const p of players) {
+      if (p.alive) {
+        alivePlayers[playerCount++] = p;
+      }
+    }
+
+    for (let i = 0; i < doorCount; i++) {
+      const door = this.doors[i];
+      const oldPos = door.travelPos;
+      const mdx = door.moveDir[0];
+      const mdy = door.moveDir[1];
+      const mdz = door.moveDir[2];
+      const stepDist = door.speed * dtSec;
+
+      let nearDoor = false;
+      for (let pi = 0; pi < playerCount; pi++) {
+        if (playerOverlapsAabb(alivePlayers[pi], door.trigMins, door.trigMaxs)) {
+          nearDoor = true;
+          break;
+        }
+      }
+
+      // 1. State transition checks from resting states
+      if (door.state === 'closed') {
+        if (nearDoor) {
+          door.state = 'opening';
+          door.velX = mdx * door.speed;
+          door.velY = mdy * door.speed;
+          door.velZ = mdz * door.speed;
+        } else {
+          door.velX = 0;
+          door.velY = 0;
+          door.velZ = 0;
+        }
+      } else if (door.state === 'open') {
+        door.velX = 0;
+        door.velY = 0;
+        door.velZ = 0;
+        if (door.waitMs >= 0) {
+          if (door.waitUntilMs < 0) {
+            door.waitUntilMs = nowMs + door.waitMs;
+          }
+          if (nearDoor) {
+            const extended = nowMs + Math.min(door.waitMs, 1000);
+            if (extended > door.waitUntilMs) {
+              door.waitUntilMs = extended;
+            }
+          } else if (nowMs >= door.waitUntilMs) {
+            door.state = 'closing';
+            door.velX = -mdx * door.speed;
+            door.velY = -mdy * door.speed;
+            door.velZ = -mdz * door.speed;
+          }
+        }
+      }
+
+      // 2. Active motion states
+      if (door.state === 'opening') {
+        const nextPos = oldPos + stepDist;
+        let newPos: number;
+        if (nextPos >= door.travelDist) {
+          newPos = door.travelDist;
+          door.state = 'open';
+          door.velX = 0;
+          door.velY = 0;
+          door.velZ = 0;
+          door.waitUntilMs = door.waitMs < 0 ? Infinity : nowMs + door.waitMs;
+        } else {
+          newPos = nextPos;
+          door.velX = mdx * door.speed;
+          door.velY = mdy * door.speed;
+          door.velZ = mdz * door.speed;
+        }
+
+        const delta = newPos - oldPos;
+        if (delta > 0) {
+          const oldOx = mdx * oldPos;
+          const oldOy = mdy * oldPos;
+          const oldOz = mdz * oldPos;
+          const newOx = mdx * newPos;
+          const newOy = mdy * newPos;
+          const newOz = mdz * newPos;
+          const oldMaxZ = door.closedMaxs[2] + oldOz;
+          const newMinX = door.closedMins[0] + newOx;
+          const newMinY = door.closedMins[1] + newOy;
+          const newMinZ = door.closedMins[2] + newOz;
+          const newMaxX = door.closedMaxs[0] + newOx;
+          const newMaxY = door.closedMaxs[1] + newOy;
+          const newMaxZ = door.closedMaxs[2] + newOz;
+          const dx = newOx - oldOx;
+          const dy = newOy - oldOy;
+          const dz = newOz - oldOz;
+
+          for (let pi = 0; pi < playerCount; pi++) {
+            const p = alivePlayers[pi];
+            // Lift riders standing atop an upward-moving door cleanly
+            if (dz > 0) {
+              const ox = p.origin[0];
+              const oy = p.origin[1];
+              if (
+                ox + PLAYER_STAND_MAXS[0] > newMinX &&
+                ox + PLAYER_MINS[0] < newMaxX &&
+                oy + PLAYER_STAND_MAXS[1] > newMinY &&
+                oy + PLAYER_MINS[1] < newMaxY
+              ) {
+                const feetZ = p.origin[2] + PLAYER_MINS[2];
+                const minRiderZ = newMaxZ - PLAYER_MINS[2] + PLAT_STAND_EPS;
+                if (feetZ >= oldMaxZ - 4 && feetZ <= oldMaxZ + 4) {
+                  p.origin[2] += dz;
+                  if (p.origin[2] < minRiderZ) p.origin[2] = minRiderZ;
+                  continue;
+                }
+              }
+            }
+            // Gently push out any player overlapped by the sliding panel so it never traps them
+            if (playerOverlapsCoords(p, newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ)) {
+              p.origin[0] += dx;
+              p.origin[1] += dy;
+              p.origin[2] += dz;
+            }
+          }
+        }
+        door.travelPos = newPos;
+      } else if (door.state === 'closing') {
+        const nextPos = oldPos - stepDist <= 0 ? 0 : oldPos - stepDist;
+        const nextOx = mdx * nextPos;
+        const nextOy = mdy * nextPos;
+        const nextOz = mdz * nextPos;
+        const nextMinX = door.closedMins[0] + nextOx - DOOR_BLOCK_EPS;
+        const nextMinY = door.closedMins[1] + nextOy - DOOR_BLOCK_EPS;
+        const nextMinZ = door.closedMins[2] + nextOz - DOOR_BLOCK_EPS;
+        const nextMaxX = door.closedMaxs[0] + nextOx + DOOR_BLOCK_EPS;
+        const nextMaxY = door.closedMaxs[1] + nextOy + DOOR_BLOCK_EPS;
+        const nextMaxZ = door.closedMaxs[2] + nextOz + DOOR_BLOCK_EPS;
+
+        let blocked = nearDoor;
+        if (!blocked) {
+          for (let pi = 0; pi < playerCount; pi++) {
+            const p = alivePlayers[pi];
+            if (
+              playerOverlapsCoords(
+                p,
+                nextMinX,
+                nextMinY,
+                nextMinZ,
+                nextMaxX,
+                nextMaxY,
+                nextMaxZ,
+              )
+            ) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+
+        if (blocked) {
+          door.state = 'opening';
+          door.velX = mdx * door.speed;
+          door.velY = mdy * door.speed;
+          door.velZ = mdz * door.speed;
+        } else {
+          door.travelPos = nextPos;
+          if (nextPos <= 0) {
+            door.state = 'closed';
+            door.velX = 0;
+            door.velY = 0;
+            door.velZ = 0;
+          } else {
+            door.velX = -mdx * door.speed;
+            door.velY = -mdy * door.speed;
+            door.velZ = -mdz * door.speed;
+          }
+        }
+      }
+
+      this.syncDoorOutputs(door, this.doorBoxes[i], this.doorSnapshots[i]);
+    }
+
+    alivePlayers.length = 0;
+  }
+
+  raycastIntactBreakable(start: Vec3, end: Vec3): BreakableRaycastHit | null {
+    const count = this.breakables.length;
+    if (count === 0) return null;
+
+    const sx = start[0];
+    const sy = start[1];
+    const sz = start[2];
+    const dx = end[0] - sx;
+    const dy = end[1] - sy;
+    const dz = end[2] - sz;
+
+    let bestFrac = 2;
+    let bestId = '';
+    let bestNX = 0;
+    let bestNY = 0;
+    let bestNZ = 1;
+
+    for (let i = 0; i < count; i++) {
+      const b = this.breakables[i];
+      if (b.broken) continue;
+
+      let tEnter = -Infinity;
+      let tExit = Infinity;
+      let hitAxis = -1;
+      let hitSign = 0;
+
+      // X slab
+      if (Math.abs(dx) < 1e-8) {
+        if (sx < b.mins[0] || sx > b.maxs[0]) continue;
+      } else {
+        const inv = 1 / dx;
+        let t1 = (b.mins[0] - sx) * inv;
+        let t2 = (b.maxs[0] - sx) * inv;
+        let sign = -1;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+          sign = 1;
+        }
+        if (t1 > tEnter) {
+          tEnter = t1;
+          hitAxis = 0;
+          hitSign = sign;
+        }
+        if (t2 < tExit) tExit = t2;
+        if (tEnter > tExit) continue;
+      }
+
+      // Y slab
+      if (Math.abs(dy) < 1e-8) {
+        if (sy < b.mins[1] || sy > b.maxs[1]) continue;
+      } else {
+        const inv = 1 / dy;
+        let t1 = (b.mins[1] - sy) * inv;
+        let t2 = (b.maxs[1] - sy) * inv;
+        let sign = -1;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+          sign = 1;
+        }
+        if (t1 > tEnter) {
+          tEnter = t1;
+          hitAxis = 1;
+          hitSign = sign;
+        }
+        if (t2 < tExit) tExit = t2;
+        if (tEnter > tExit) continue;
+      }
+
+      // Z slab
+      if (Math.abs(dz) < 1e-8) {
+        if (sz < b.mins[2] || sz > b.maxs[2]) continue;
+      } else {
+        const inv = 1 / dz;
+        let t1 = (b.mins[2] - sz) * inv;
+        let t2 = (b.maxs[2] - sz) * inv;
+        let sign = -1;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+          sign = 1;
+        }
+        if (t1 > tEnter) {
+          tEnter = t1;
+          hitAxis = 2;
+          hitSign = sign;
+        }
+        if (t2 < tExit) tExit = t2;
+        if (tEnter > tExit) continue;
+      }
+
+      if (tExit < 0 || tEnter > 1) continue;
+      const frac = tEnter < 0 ? 0 : tEnter;
+      if (frac >= bestFrac) continue;
+
+      bestFrac = frac;
+      bestId = b.id;
+      if (tEnter >= 0 && hitAxis >= 0) {
+        bestNX = hitAxis === 0 ? hitSign : 0;
+        bestNY = hitAxis === 1 ? hitSign : 0;
+        bestNZ = hitAxis === 2 ? hitSign : 0;
+      } else {
+        // Ray started inside AABB: return outward normal opposing dominant travel axis
+        const ax = Math.abs(dx);
+        const ay = Math.abs(dy);
+        const az = Math.abs(dz);
+        if (ax >= ay && ax >= az && ax > 1e-8) {
+          bestNX = dx > 0 ? -1 : 1;
+          bestNY = 0;
+          bestNZ = 0;
+        } else if (ay >= az && ay > 1e-8) {
+          bestNX = 0;
+          bestNY = dy > 0 ? -1 : 1;
+          bestNZ = 0;
+        } else if (az > 1e-8) {
+          bestNX = 0;
+          bestNY = 0;
+          bestNZ = dz > 0 ? -1 : 1;
+        } else {
+          bestNX = 0;
+          bestNY = 0;
+          bestNZ = 1;
+        }
+      }
+    }
+
+    if (bestFrac > 1) return null;
+    const hit = this.rayHitScratch;
+    hit.breakableId = bestId;
+    hit.fraction = bestFrac;
+    hit.hitPos[0] = sx + dx * bestFrac;
+    hit.hitPos[1] = sy + dy * bestFrac;
+    hit.hitPos[2] = sz + dz * bestFrac;
+    hit.normal[0] = bestNX;
+    hit.normal[1] = bestNY;
+    hit.normal[2] = bestNZ;
+    return hit;
+  }
+
+  damageBreakable(
+    breakableId: string,
+    damage: number,
+    nextEventId: number,
+    shooterId?: string,
+    color?: TeamColor,
+  ): BreakableShatterEvent | null {
+    const idx = this.breakableById.get(breakableId);
+    if (idx === undefined || damage <= 0) return null;
+    const b = this.breakables[idx];
+    if (b.broken) return null;
+
+    b.health = Math.max(0, b.health - damage);
+    const snap = this.breakableSnapshots[idx];
+    snap.health = b.health;
+    if (b.health > 0) return null;
+
+    b.broken = true;
+    snap.broken = true;
+    this.solidBoxesDirty = true;
+
+    const ev: BreakableShatterEvent = {
+      id: nextEventId,
+      breakableId: b.id,
+      modelIndex: b.modelIndex,
+      origin: [b.origin[0], b.origin[1], b.origin[2]],
+      mins: [b.mins[0], b.mins[1], b.mins[2]],
+      maxs: [b.maxs[0], b.maxs[1], b.maxs[2]],
+      material: b.material,
+    };
+    if (shooterId !== undefined) ev.shooterId = shooterId;
+    if (color !== undefined) ev.color = color;
+    return ev;
+  }
+
+  damageBreakablesInRadius(
+    origin: Vec3,
+    radius: number,
+    damage: number,
+    allocId: () => number,
+    shooterId?: string,
+    color?: TeamColor,
+    out?: BreakableShatterEvent[],
+  ): void {
+    const count = this.breakables.length;
+    if (count === 0 || radius <= 0 || damage <= 0) return;
+
+    const ox = origin[0];
+    const oy = origin[1];
+    const oz = origin[2];
+    const radiusSq = radius * radius;
+
+    for (let i = 0; i < count; i++) {
+      const b = this.breakables[i];
+      if (b.broken) continue;
+
+      const cx = ox < b.mins[0] ? b.mins[0] : ox > b.maxs[0] ? b.maxs[0] : ox;
+      const cy = oy < b.mins[1] ? b.mins[1] : oy > b.maxs[1] ? b.maxs[1] : oy;
+      const cz = oz < b.mins[2] ? b.mins[2] : oz > b.maxs[2] ? b.maxs[2] : oz;
+      const dx = ox - cx;
+      const dy = oy - cy;
+      const dz = oz - cz;
+      if (dx * dx + dy * dy + dz * dz > radiusSq) continue;
+
+      b.health = Math.max(0, b.health - damage);
+      const snap = this.breakableSnapshots[i];
+      snap.health = b.health;
+      if (b.health <= 0) {
+        b.broken = true;
+        snap.broken = true;
+        this.solidBoxesDirty = true;
+        const ev: BreakableShatterEvent = {
+          id: allocId(),
+          breakableId: b.id,
+          modelIndex: b.modelIndex,
+          origin: [b.origin[0], b.origin[1], b.origin[2]],
+          mins: [b.mins[0], b.mins[1], b.mins[2]],
+          maxs: [b.maxs[0], b.maxs[1], b.maxs[2]],
+          material: b.material,
+        };
+        if (shooterId !== undefined) ev.shooterId = shooterId;
+        if (color !== undefined) ev.color = color;
+        if (out) out.push(ev);
+      }
+    }
+  }
+
   getActivePlatBoxes(): readonly PlatColliderBox[] {
     return this.platBoxes;
   }
 
+  getActiveSolidBoxes(): readonly PlatColliderBox[] {
+    if (this.solidBoxesDirty) {
+      this.rebuildSolidBoxes();
+    }
+    return this.activeSolidBoxes;
+  }
+
   getPlatSnapshots(): PlatSnapshot[] {
     return this.platSnapshots;
+  }
+
+  getDoorSnapshots(): DoorSnapshot[] {
+    return this.doorSnapshots;
+  }
+
+  getBreakableSnapshots(): BreakableSnapshot[] {
+    return this.breakableSnapshots;
   }
 }

@@ -18,9 +18,9 @@
     <div id="hud" class="hidden">
       <div class="hud-top-left">
         <div class="hud-chip" id="perf-chip">WebGPU • -- FPS • 1%L -- • p99 --.-ms</div>
-        <div id="frametime-wrap" class="frametime-wrap">
+        <div id="frametime-wrap" class="frametime-wrap hidden">
           <div class="frametime-head">
-            <span id="frametime-mode">180Hz ESPORTS</span>
+            <span id="frametime-mode">BALANCED</span>
             <span id="frametime-meta" class="frametime-meta">[F4] GRAPH</span>
           </div>
           <canvas id="frametime-graph" class="frametime-graph" width="248" height="56"></canvas>
@@ -33,15 +33,40 @@
       </div>
 
       <div class="hud-top-center">
-        <div class="score-pill">
-          <span class="team-badge" id="t1-label">PURPLE</span>
-          <strong class="score-num" id="t1-score">0</strong>
-          <span class="score-divider">•</span>
-          <span class="mode-badge" id="mode-badge">CTF</span>
-          <span class="score-divider">•</span>
-          <strong class="score-num" id="t2-score">0</strong>
-          <span class="team-badge" id="t2-label">BLUE</span>
+        <div class="score-hud-row">
+          <div id="team-goggle-badge" class="team-goggle-badge hidden" title="Your Team Mask">
+            <span class="goggle-visor" aria-hidden="true"></span>
+            <span id="team-goggle-label" class="goggle-label">RED</span>
+          </div>
+          <div id="score-pill" class="score-pill">
+            <span id="t1-group" class="team-score-group">
+              <span class="team-badge" id="t1-label">PURPLE</span>
+              <strong class="score-num" id="t1-score">0</strong>
+            </span>
+            <span class="score-divider">•</span>
+            <span class="score-center-meta">
+              <span class="mode-badge" id="mode-badge">CTF</span>
+              <span id="match-clock" class="match-clock">10:00</span>
+            </span>
+            <span class="score-divider">•</span>
+            <span id="t2-group" class="team-score-group">
+              <strong class="score-num" id="t2-score">0</strong>
+              <span class="team-badge" id="t2-label">BLUE</span>
+            </span>
+            <span id="t3-group" class="team-score-group hidden">
+              <span class="score-divider">•</span>
+              <span class="team-badge" id="t3-label">YELLOW</span>
+              <strong class="score-num" id="t3-score">0</strong>
+            </span>
+            <span id="t4-group" class="team-score-group hidden">
+              <span class="score-divider">•</span>
+              <span class="team-badge" id="t4-label">RED</span>
+              <strong class="score-num" id="t4-score">0</strong>
+            </span>
+          </div>
         </div>
+        <div id="alive-counters" class="alive-counters hidden" aria-label="Players alive per team"></div>
+        <div id="preround-countdown" class="preround-countdown hidden" role="status" aria-live="polite"></div>
         <div id="flag-banner" class="flag-banner hidden"></div>
         <div id="announce-banner" class="announce-banner hidden"></div>
         <div id="callvote-banner" class="callvote-banner hidden" role="status" aria-live="polite">
@@ -94,9 +119,9 @@
 
       <div class="hud-bottom-left">
         <div class="controls-hint">
-          <kbd>WASD</kbd> Move · <kbd>SPC/RMB/WHL↓</kbd> Jump · <kbd>CTRL</kbd> Slide ·
-          <kbd>1-4</kbd> Marker · <kbd>G</kbd> Gren · <kbd>H</kbd> Smoke · <kbd>R</kbd> Wipe ·
-          <kbd>F2-F4</kbd> GFX · <kbd>F8-F10</kbd> Clip/HUD · <kbd>TAB</kbd> Board · <kbd>M</kbd> Menu
+          <kbd>WASD</kbd> Move · <kbd>SPC/RMB</kbd> Jump · <kbd>CTRL</kbd> Slide ·
+          <kbd>1-4</kbd> Marker · <kbd>G/H</kbd> Gren/Smoke · <kbd>Y/U</kbd> Chat ·
+          <kbd>F2-F4</kbd> GFX · <kbd>F8-F10</kbd> Clip · <kbd>TAB</kbd> Board · <kbd>M</kbd> Menu
         </div>
       </div>
 
@@ -111,9 +136,13 @@
               <span class="stat-label">HOPPER</span>
               <span id="ammo-val" class="stat-value">200/200</span>
             </div>
-            <div class="stat-block">
-              <span class="stat-label">CO2</span>
+            <div class="stat-block co2-stat-block" id="co2-stat">
+              <span class="stat-label co2-label-row">
+                CO2
+                <span id="co2-no-air" class="co2-no-air hidden">NO AIR</span>
+              </span>
               <span id="co2-val" class="stat-value co2">100%</span>
+              <div id="co2-spares" class="co2-spares" aria-label="Spare CO2 tanks"></div>
             </div>
             <div class="stat-block">
               <span class="stat-label">GREN [G]</span>
@@ -130,11 +159,12 @@
             <button type="button" data-marker="carbine" class="slot">3 Carbine</button>
             <button type="button" data-marker="pgp" class="slot">4 PGP</button>
           </div>
+          <div id="gear-drop-hint" class="gear-drop-hint">~ dropgun · dropflag · emptyco2</div>
         </div>
       </div>
     </div>
 
-    <!-- TAB Scoreboard -->
+    <!-- TAB Scoreboard (2-Team & 4-Team Ready) -->
     <div id="scoreboard" class="scoreboard hidden">
       <div class="sb-header">
         <div>
@@ -143,19 +173,29 @@
         </div>
         <div id="sb-meta" class="sb-meta">64Hz Authoritative</div>
       </div>
-      <div class="sb-columns">
-        <div class="sb-team">
+      <div id="sb-columns" class="sb-columns">
+        <div id="sb-t1-col" class="sb-team">
           <div class="sb-team-head" id="sb-t1-head">TEAM 1</div>
           <div id="sb-t1-rows" class="sb-rows"></div>
         </div>
-        <div class="sb-team">
+        <div id="sb-t2-col" class="sb-team">
           <div class="sb-team-head" id="sb-t2-head">TEAM 2</div>
           <div id="sb-t2-rows" class="sb-rows"></div>
         </div>
+        <div id="sb-t3-col" class="sb-team hidden">
+          <div class="sb-team-head" id="sb-t3-head">TEAM 3</div>
+          <div id="sb-t3-rows" class="sb-rows"></div>
+        </div>
+        <div id="sb-t4-col" class="sb-team hidden">
+          <div class="sb-team-head" id="sb-t4-head">TEAM 4</div>
+          <div id="sb-t4-rows" class="sb-rows"></div>
+        </div>
       </div>
+      <div id="sb-spectators" class="sb-spectators hidden"></div>
+      <div id="sb-team-switch-bar" class="team-switch-bar sb-team-switch-bar"></div>
     </div>
 
-    <!-- Match Intermission Map-Vote Overlay -->
+    <!-- Match Intermission Map-Vote & Post-Match Boxscore Overlay -->
     <div
       id="intermission-vote-overlay"
       class="intermission-vote-overlay hidden"
@@ -171,6 +211,7 @@
           </div>
           <div id="vote-countdown" class="vote-countdown">NEXT MAP IN 15s</div>
         </div>
+        <div id="postmatch-boxscore" class="postmatch-boxscore hidden"></div>
         <div id="vote-candidates" class="vote-candidates"></div>
         <div class="vote-footer">
           <span>Press <kbd>1</kbd>–<kbd>4</kbd> or click a map card to vote</span>
@@ -179,25 +220,141 @@
       </div>
     </div>
 
-    <!-- Instant Drop-In Lobby / Pause / Map Switcher Overlay -->
+    <!-- Streamlined 2-Click Web Menu / In-Game Pause Overlay -->
     <div id="lobby-overlay" class="lobby-overlay">
       <div class="lobby-card">
-        <div class="lobby-brand">
-          <span class="kicker">eR33t GAMING · WEBGPU ENGINE · 64HZ AUTHORITATIVE</span>
-          <h1>DP3: <span class="accent">REPAINTED</span></h1>
-          <p class="subtitle">
-            Authentic Digital Paint: Paintball 2 movement, real IBSP maps &amp; remastered PBR textures,
-            wet paint splatters, and live bot-backfill servers — instant in your browser.
-          </p>
+        <div class="lobby-header">
+          <div class="lobby-brand">
+            <h1>DP3: <span class="accent">REPAINTED</span></h1>
+            <p class="subtitle">
+              Fast classic paintball in your browser — jump straight into live arenas with friends or bots.
+            </p>
+          </div>
+
+          <div id="pause-quick-bar" class="pause-quick-bar hidden" aria-label="Match Pause Controls">
+            <div class="pause-quick-top">
+              <button type="button" id="pause-resume-btn" class="btn-primary pause-resume-btn">
+                RESUME MATCH
+              </button>
+              <div class="pause-jump-links">
+                <button type="button" class="btn-ghost" data-jump-tab="maps">Maps &amp; Match</button>
+                <button type="button" class="btn-ghost" data-jump-tab="replays">Replays</button>
+                <button type="button" class="btn-ghost" data-jump-tab="settings">Settings</button>
+              </div>
+            </div>
+            <div id="pause-team-switch-bar" class="team-switch-bar pause-team-switch-bar"></div>
+          </div>
         </div>
 
-        <div class="lobby-grid">
-          <div class="lobby-col">
-            <label class="field-label" for="player-name">CALLSIGN</label>
-            <input id="player-name" class="text-input" type="text" maxlength="18" value="Blitz" />
+        <div class="lobby-tabs" role="tablist" aria-label="Game Menu">
+          <button
+            type="button"
+            id="lobby-tab-play"
+            class="lobby-tab active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="tab-panel-play"
+            data-lobby-tab="play"
+          >
+            Play
+          </button>
+          <button
+            type="button"
+            id="lobby-tab-maps"
+            class="lobby-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="tab-panel-maps"
+            data-lobby-tab="maps"
+            tabindex="-1"
+          >
+            Maps &amp; Match
+          </button>
+          <button
+            type="button"
+            id="lobby-tab-replays"
+            class="lobby-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="replays-tab-panel"
+            data-lobby-tab="replays"
+            tabindex="-1"
+          >
+            Replays (.dm2)
+          </button>
+          <button
+            type="button"
+            id="lobby-tab-settings"
+            class="lobby-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="tab-panel-settings"
+            data-lobby-tab="settings"
+            tabindex="-1"
+          >
+            Settings
+          </button>
+        </div>
 
-            <label class="field-label" for="map-select">CLASSIC DP2 MAP</label>
-            <select id="map-select" class="select-input"></select>
+        <!-- TAB 1: PLAY (Clean 2-Click Entry — Zero Jargon) -->
+        <section
+          id="tab-panel-play"
+          class="lobby-panel"
+          role="tabpanel"
+          aria-labelledby="lobby-tab-play"
+          aria-hidden="false"
+        >
+          <div class="play-tab-grid">
+            <div class="play-hero-col">
+              <label class="field-label" for="player-name">CALLSIGN</label>
+              <input
+                id="player-name"
+                class="text-input callsign-input"
+                type="text"
+                maxlength="18"
+                value="Blitz"
+              />
+
+              <div id="invite-banner" class="invite-banner hidden">
+                <span id="invite-text">INVITE ACTIVE</span>
+                <button type="button" id="clear-invite-btn" class="invite-clear" title="Clear invite room">
+                  ×
+                </button>
+              </div>
+
+              <button type="button" id="play-btn" class="btn-primary btn-play-hero">PLAY NOW</button>
+
+              <div class="play-secondary-row">
+                <button type="button" id="new-room-btn" class="btn-secondary">+ New Room</button>
+                <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">Copy Link</button>
+                <button type="button" id="spectate-btn" class="btn-secondary hidden">Spectate</button>
+              </div>
+
+              <div id="status-line" class="status-line">Connecting to live arenas...</div>
+            </div>
+
+            <div class="play-rooms-col">
+              <div class="field-label">LIVE ROOMS <span class="hint-inline">· CLICK TO JOIN</span></div>
+              <div id="rooms-list" class="rooms-list">
+                <div class="room-empty">Scanning live rooms...</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: MAPS & MATCH -->
+        <section
+          id="tab-panel-maps"
+          class="lobby-panel hidden"
+          role="tabpanel"
+          aria-labelledby="lobby-tab-maps"
+          aria-hidden="true"
+        >
+          <div class="panel-stack">
+            <div>
+              <label class="field-label" for="map-select">MAP</label>
+              <select id="map-select" class="select-input"></select>
+            </div>
 
             <div class="mode-section">
               <div class="field-label">GAME MODE</div>
@@ -217,40 +374,91 @@
               </select>
             </div>
 
-            <div class="room-presets-row">
-              <div>
-                <label class="field-label" for="lagcomp-select">LAG COMP</label>
-                <select id="lagcomp-select" class="select-input compact-select">
-                  <option value="off" selected>Off [Pure Q2]</option>
-                  <option value="forward">Forward 40ms</option>
-                  <option value="rewind">Rewind 40ms</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="physics-select">PHYSICS</label>
-                <select id="physics-select" class="select-input compact-select">
-                  <option value="q2_plus_arena" selected>Q2+ Arena</option>
-                  <option value="dp2_b48">DP2 B48</option>
-                  <option value="pure_q2">Pure Q2</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="ruleset-select">RULESET</label>
-                <select id="ruleset-select" class="select-input compact-select">
-                  <option value="classic_dp2_golden" selected>Classic DP2 04-07</option>
-                  <option value="q2_un_nerfed">Q2 Un-Nerfed</option>
-                  <option value="dp2_b48_museum">Museum B48</option>
-                </select>
-              </div>
+            <div class="maps-action-row">
+              <button type="button" id="switch-map-btn" class="btn-primary hidden">LOAD MAP</button>
             </div>
 
+            <details id="advanced-rules-accordion" class="advanced-accordion">
+              <summary class="advanced-summary">
+                Advanced Match Rules <span class="hint-inline">· Lag Comp, Physics &amp; Ruleset</span>
+              </summary>
+              <div class="advanced-body">
+                <div class="room-presets-row">
+                  <div>
+                    <label class="field-label" for="lagcomp-select">LAG COMP</label>
+                    <select id="lagcomp-select" class="select-input compact-select">
+                      <option value="off" selected>Off [Pure Q2]</option>
+                      <option value="forward">Forward 40ms</option>
+                      <option value="rewind">Rewind 40ms</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="physics-select">PHYSICS</label>
+                    <select id="physics-select" class="select-input compact-select">
+                      <option value="q2_plus_arena" selected>Q2+ Arena</option>
+                      <option value="dp2_b48">DP2 B48</option>
+                      <option value="pure_q2">Pure Q2</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="ruleset-select">RULESET</label>
+                    <select id="ruleset-select" class="select-input compact-select">
+                      <option value="classic_dp2_golden" selected>Classic DP2 04-07</option>
+                      <option value="q2_un_nerfed">Q2 Un-Nerfed</option>
+                      <option value="dp2_b48_museum">Museum B48</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- TAB 3: REPLAYS (.dm2 / .dp3demo) -->
+        <section
+          id="replays-tab-panel"
+          class="lobby-panel hidden"
+          role="tabpanel"
+          aria-labelledby="lobby-tab-replays"
+          aria-hidden="true"
+        >
+          <div class="panel-stack">
+            <div id="replays-dropzone" class="replays-dropzone" tabindex="0">
+              <div class="dropzone-title">Drop a classic <code>.dm2</code> or <code>.dp3demo</code> replay here</div>
+              <div class="dropzone-sub">Watch matches in 3D with free-cam, chase-cam, and kill markers</div>
+              <button type="button" id="replays-browse-btn" class="btn-secondary dropzone-btn">
+                Choose Demo File
+              </button>
+              <input id="replays-file-input" class="hidden" type="file" accept=".dm2,.dp3demo" />
+            </div>
+
+            <div class="replays-lib-head">
+              <span class="field-label">SERVER DEMO LIBRARY</span>
+              <button type="button" id="replays-refresh-btn" class="btn-ghost btn-xs">Refresh</button>
+            </div>
+            <div id="replays-demo-list" class="replays-demo-list">
+              <div class="room-empty">Open this tab or click Refresh to browse server demos.</div>
+            </div>
+            <div id="replays-status" class="status-line replays-status"></div>
+          </div>
+        </section>
+
+        <!-- TAB 4: SETTINGS -->
+        <section
+          id="tab-panel-settings"
+          class="lobby-panel hidden"
+          role="tabpanel"
+          aria-labelledby="lobby-tab-settings"
+          aria-hidden="true"
+        >
+          <div class="panel-stack">
             <div class="settings-box">
               <div class="settings-section">
-                <div class="field-label">QUALITY PRESET <span class="hint-inline">[F2 IN-GAME]</span></div>
+                <div class="field-label">GRAPHICS PRESET <span class="hint-inline">[F2 IN-GAME]</span></div>
                 <div id="preset-group" class="preset-group" role="group" aria-label="Quality Preset">
-                  <button type="button" class="preset-btn active" data-preset="esports">180Hz ESPORTS</button>
-                  <button type="button" class="preset-btn" data-preset="ultra">ULTRA 4K</button>
-                  <button type="button" class="preset-btn" data-preset="raw">360Hz RAW</button>
+                  <button type="button" class="preset-btn" data-preset="raw">Low (Max FPS)</button>
+                  <button type="button" class="preset-btn active" data-preset="esports">Balanced (Esports)</button>
+                  <button type="button" class="preset-btn" data-preset="ultra">Ultra</button>
                 </div>
               </div>
 
@@ -273,67 +481,52 @@
 
                 <div class="slider-field">
                   <div class="slider-head">
-                    <label for="vol-slider">3D AUDIO</label>
+                    <label for="vol-slider">VOLUME</label>
                     <span id="vol-val" class="slider-val">85%</span>
                   </div>
                   <input id="vol-slider" class="range-input" type="range" min="0" max="100" step="5" value="85" />
                 </div>
               </div>
+            </div>
 
-              <div class="camera-feel-row">
-                <div class="camera-feel-field">
-                  <label class="field-label" for="camera-feel-select">CAMERA FEEL</label>
-                  <select id="camera-feel-select" class="select-input compact-select">
-                    <option value="esports_full" selected>Esports Full</option>
-                    <option value="subtle">Subtle (45%)</option>
-                    <option value="pure_q2">Pure Q2 (Static)</option>
-                  </select>
-                </div>
-                <div class="camera-toggles">
-                  <label class="toggle-row" for="speed-fov-toggle">
-                    <input id="speed-fov-toggle" class="toggle-check" type="checkbox" checked />
-                    <span>Speed-FOV</span>
-                    <span class="hint-inline">(&gt;350 u/s)</span>
-                  </label>
-                  <label class="toggle-row" for="dynamic-ch-toggle">
-                    <input id="dynamic-ch-toggle" class="toggle-check" type="checkbox" />
-                    <span>Dynamic Crosshair</span>
-                    <span class="hint-inline">(Off = Q2)</span>
-                  </label>
+            <details id="advanced-camera-accordion" class="advanced-accordion">
+              <summary class="advanced-summary">
+                Camera &amp; Crosshair <span class="hint-inline">· Feel, Speed-FOV &amp; Dynamic Crosshair</span>
+              </summary>
+              <div class="advanced-body">
+                <div class="camera-feel-row">
+                  <div class="camera-feel-field">
+                    <label class="field-label" for="camera-feel-select">CAMERA FEEL</label>
+                    <select id="camera-feel-select" class="select-input compact-select">
+                      <option value="esports_full" selected>Esports Full</option>
+                      <option value="subtle">Subtle (45%)</option>
+                      <option value="pure_q2">Pure Q2 (Static)</option>
+                    </select>
+                  </div>
+                  <div class="camera-toggles">
+                    <label class="toggle-row" for="speed-fov-toggle">
+                      <input id="speed-fov-toggle" class="toggle-check" type="checkbox" checked />
+                      <span>Speed-FOV</span>
+                      <span class="hint-inline">(&gt;350 u/s)</span>
+                    </label>
+                    <label class="toggle-row" for="dynamic-ch-toggle">
+                      <input id="dynamic-ch-toggle" class="toggle-check" type="checkbox" />
+                      <span>Dynamic Crosshair</span>
+                      <span class="hint-inline">(Off = Q2)</span>
+                    </label>
+                  </div>
                 </div>
               </div>
-            </div>
+            </details>
 
-            <div id="invite-banner" class="invite-banner hidden">
-              <span id="invite-text">INVITE ACTIVE</span>
-              <button type="button" id="clear-invite-btn" class="invite-clear" title="Clear invite room">×</button>
-            </div>
-
-            <div class="action-row">
-              <button type="button" id="play-btn" class="btn-primary">DROP IN NOW</button>
-              <button type="button" id="switch-map-btn" class="btn-secondary hidden">LOAD MAP</button>
-              <button type="button" id="spectate-btn" class="btn-secondary hidden">SPECTATE</button>
-              <button type="button" id="new-room-btn" class="btn-secondary">NEW SERVER</button>
-              <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">COPY JOIN LINK</button>
-            </div>
-            <div id="status-line" class="status-line">Connecting to 64Hz game server...</div>
-          </div>
-
-          <div class="lobby-col">
-            <div class="field-label">LIVE SERVERS (BOTS CLEAR OUT AS PLAYERS JOIN)</div>
-            <div id="rooms-list" class="rooms-list">
-              <div class="room-empty">Scanning live rooms...</div>
-            </div>
-            <div class="tech-pills">
-              <span id="gpu-pill" class="tech-pill">Detecting WebGPU...</span>
-              <span class="tech-pill">180Hz-360Hz Graph [F4]</span>
-              <span class="tech-pill">3D HRTF Audio</span>
-              <span class="tech-pill">jitmove Physics</span>
-              <span class="tech-pill">Pure Q2 Ballistics</span>
+            <div class="settings-footer">
+              <span id="gpu-pill" class="gpu-pill-quiet">Detecting WebGPU...</span>
+              <span class="settings-foot-note">F2 Preset · F4 Graph · ~ Console · Y/U Chat</span>
             </div>
           </div>
-        </div>
+        </section>
       </div>
+
       <div id="lobby-cam-badge" class="lobby-cam-badge" aria-hidden="true">
         <span class="lobby-cam-dot"></span>
         <span id="lobby-cam-label">ARENA OVERVIEW</span>

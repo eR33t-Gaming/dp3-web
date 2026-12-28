@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu';
 import {
   Fn,
   abs,
+  attribute,
   clamp,
   cos,
   dot,
@@ -25,8 +26,9 @@ import {
   vec4,
 } from 'three/tsl';
 import { TeamColor } from '@dp3/bsp';
-import { MARKER_PROFILES, MarkerId } from '@dp3/sim';
+import { EliminatedPose, MARKER_PROFILES, MarkerId } from '@dp3/sim';
 import {
+  CharAtlasManifest,
   CharAtlasTileRect,
   loadCharAtlasManifest,
   loadDp3AssetTexture,
@@ -34,19 +36,40 @@ import {
   loadUnpremultipliedTextureUrl,
   resolveCharCacheUrl,
 } from './md3Loader.js';
+import {
+  ClipFrameSample,
+  IqmPlayerClipName,
+  IqmPoseBoneOverlay,
+  IqmSkeletonInstance,
+  LoadedPlayerIqm,
+  applyIqmBlendedPoseToBones,
+  createIqmSkeleton,
+  getCachedPlayerIqm,
+  loadPlayerIqm,
+  sampleIqmClipFrame,
+  updateIqmGeometryAtlasRects,
+} from './iqmLoader.js';
 import { TEAM_HEX } from './paintVfx.js';
+
+export type RigTeamColor = TeamColor | 'neutral';
 
 export interface ThirdPersonPoseExtra {
   velocity?: [number, number, number];
   onGround?: boolean;
   marker?: MarkerId;
   alive?: boolean;
+  /** Optional explicit DP2 elimination posture (`'none' | 'hands_up' | 'kneel'`). */
+  eliminatedPose?: EliminatedPose;
+  /** Optional firing hint to play crisp Q2/DP2 attack / crouch_attack clips. */
+  firing?: boolean;
+  /** Optional spectator flag (renders neutral tint when set). */
+  isSpectator?: boolean;
   dt?: number;
 }
 
 export interface ThirdPersonPlayerRig {
   root: THREE.Group;
-  setTeamColor(color: TeamColor): void;
+  setTeamColor(color: RigTeamColor): void;
   setPose(
     ducked: boolean,
     stridePhase: number,
@@ -64,9 +87,30 @@ export interface ThirdPersonPlayerRig {
   triggerRecoil(kick?: number): void;
   /** Drives optional tag-out "HIT! GUN UP!" surrender posture when eliminated. */
   setAlive(alive: boolean): void;
+  /** Sets explicit elimination surrender posture (`'none' | 'hands_up' | 'kneel'`) on both IQM and procedural rigs. */
+  setEliminatedPose?(mode: EliminatedPose): void;
+  /** Returns the world matrix of the right-hand marker grip mount (barrel `-Z`, up `+Y`, right `+X`). */
+  getRightHandWorldMatrix?(out?: THREE.Matrix4): THREE.Matrix4 | null;
+  /** Returns `true` once promoted to the skeletal `players/male/tris.iqm` mesh. */
+  isUsingIqm?(): boolean;
+  /** Disposes per-rig materials cleanly. */
+  dispose?(): void;
 }
 
+export type RemoteAthleteRig = ThirdPersonPlayerRig;
+
 type KitPartName = 'jersey' | 'pants' | 'mask' | 'lens' | 'gloves' | 'shoes';
+
+const NEUTRAL_HEX = 0xcbd5e1;
+
+function resolveRigColorHex(color: RigTeamColor): number {
+  if (color === 'neutral') return NEUTRAL_HEX;
+  return TEAM_HEX[color] ?? NEUTRAL_HEX;
+}
+
+function toBaseTeamColor(color: RigTeamColor): TeamColor {
+  return color === 'neutral' ? 'blue' : color;
+}
 
 const TEAM_CODE: Record<TeamColor, 'r' | 'b' | 'p' | 'y'> = {
   red: 'r',
@@ -75,31 +119,46 @@ const TEAM_CODE: Record<TeamColor, 'r' | 'b' | 'p' | 'y'> = {
   yellow: 'y',
 };
 
-const TEAM_RGB_CSS: Record<TeamColor, { main: string; bright: string; dark: string }> = {
+const TEAM_RGB_CSS: Record<RigTeamColor, { main: string; bright: string; dark: string }> = {
   red: { main: '#df3342', bright: '#ff6b78', dark: '#5e141c' },
   blue: { main: '#248ae6', bright: '#66c0ff', dark: '#103760' },
   purple: { main: '#9a4ae8', bright: '#c98aff', dark: '#3f1966' },
   yellow: { main: '#e2b222', bright: '#ffe16b', dark: '#5e470c' },
+  neutral: { main: '#9fb0c4', bright: '#dde7f2', dark: '#3b4654' },
 };
 
 // ============================================================================
 // SINGLE-ATLAS GPU-TINTED TEXTURE STREAMER (270 KB SHARED ACROSS ALL 4 TEAMS!)
 // ============================================================================
 
+interface CharAtlasManifestWithFace extends CharAtlasManifest {
+  face?: {
+    albedo?: string;
+    normal?: string;
+    roughness?: number;
+    metalness?: number;
+  };
+}
+
 export interface SharedAthleteAtlas {
   albedoTex: THREE.Texture;
   maskRoughTex: THREE.Texture;
   normalTex: THREE.Texture;
   parts: Record<KitPartName, CharAtlasTileRect>;
+  /** Optional 33 KB baked `face_albedo.webp` (or `/assets/pball/players/male/default_face.png`) for `tris.iqm` `default_face`. */
+  faceAlbedoTex?: THREE.Texture | null;
+  /** Optional baked `face_normal.webp` (or `default_face_n.png`) for `tris.iqm` `default_face`. */
+  faceNormalTex?: THREE.Texture | null;
+  faceRoughness?: number;
+  faceMetalness?: number;
 }
 
 let sharedAtlasPromise: Promise<SharedAthleteAtlas | null> | null = null;
 let resolvedSharedAtlas: SharedAthleteAtlas | null | undefined; // undefined = pending
 
-// Dedicated 1x1 placeholder texture (unique UUID — never aliases albedo/normal TextureNode bindings!)
-const PLACEHOLDER_MASK_ROUGH = (() => {
-  const tex = new THREE.DataTexture(new Uint8Array([0, 178, 12, 255]), 1, 1, THREE.RGBAFormat);
-  tex.colorSpace = THREE.NoColorSpace;
+function makeUnique1x1Texture(r: number, g: number, b: number, a: number, srgb: boolean): THREE.DataTexture {
+  const tex = new THREE.DataTexture(new Uint8Array([r, g, b, a]), 1, 1, THREE.RGBAFormat);
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.generateMipmaps = false;
@@ -107,17 +166,26 @@ const PLACEHOLDER_MASK_ROUGH = (() => {
   tex.magFilter = THREE.LinearFilter;
   tex.needsUpdate = true;
   return tex;
-})();
+}
+
+// Dedicated 1x1 placeholder textures (each unique UUID — NEVER aliases TextureNode bindings!)
+const PLACEHOLDER_MASK_ROUGH = makeUnique1x1Texture(0, 178, 12, 255, false);
+const PLACEHOLDER_IQM_ALBEDO = makeUnique1x1Texture(208, 212, 218, 255, true);
+const PLACEHOLDER_IQM_MASK_ROUGH = makeUnique1x1Texture(185, 172, 14, 255, false);
+const PLACEHOLDER_IQM_NORMAL = makeUnique1x1Texture(128, 128, 255, 255, false);
+const PLACEHOLDER_FACE_ALBEDO = makeUnique1x1Texture(198, 154, 126, 255, true);
+const PLACEHOLDER_FACE_NORMAL = makeUnique1x1Texture(128, 128, 255, 255, false);
 
 /**
  * Streams the single 3x2 baked character atlas (`/.cache/char/athlete_{albedo,mask_rough,normal}.webp`,
- * ~270 KB total vs 41+ MB of per-team PNGs!) ONCE across all 4 teams & all players.
+ * ~270 KB total vs 41+ MB of per-team PNGs!) + optional 33 KB `face_{albedo,normal}.webp`
+ * ONCE across all 4 teams & all players.
  * Returns `null` cleanly if unbaked so standalone / raw PNG fallback stays 100% intact.
  */
 export function loadSharedAthleteAtlas(): Promise<SharedAthleteAtlas | null> {
   if (sharedAtlasPromise) return sharedAtlasPromise;
   sharedAtlasPromise = (async (): Promise<SharedAthleteAtlas | null> => {
-    const manifest = await loadCharAtlasManifest();
+    const manifest = (await loadCharAtlasManifest()) as CharAtlasManifestWithFace | null;
     const files = manifest?.atlas?.files;
     const parts = manifest?.atlas?.parts ?? manifest?.parts ?? manifest?.tiles ?? manifest?.rects;
     const albedoFile = files?.albedo ?? manifest?.atlas?.albedo ?? manifest?.albedo;
@@ -137,10 +205,20 @@ export function loadSharedAthleteAtlas(): Promise<SharedAthleteAtlas | null> {
       }
     }
 
-    const [albedoTex, maskRoughTex, normalTex] = await Promise.all([
+    const faceSpec = manifest?.face;
+    const faceAlbedoTask = faceSpec?.albedo
+      ? loadUnpremultipliedTextureUrl(resolveCharCacheUrl(faceSpec.albedo), true)
+      : loadDp3AssetTexture('players/male/default_face.png', true);
+    const faceNormalTask = faceSpec?.normal
+      ? loadUnpremultipliedTextureUrl(resolveCharCacheUrl(faceSpec.normal), false)
+      : loadDp3AssetTexture('players/male/default_face_n.png', false);
+
+    const [albedoTex, maskRoughTex, normalTex, faceAlbedoTex, faceNormalTex] = await Promise.all([
       loadUnpremultipliedTextureUrl(resolveCharCacheUrl(albedoFile), true),
       loadUnpremultipliedTextureUrl(resolveCharCacheUrl(maskRoughFile), false),
       loadUnpremultipliedTextureUrl(resolveCharCacheUrl(normalFile), false),
+      faceAlbedoTask,
+      faceNormalTask,
     ]);
 
     if (!albedoTex || !maskRoughTex || !normalTex) {
@@ -160,6 +238,10 @@ export function loadSharedAthleteAtlas(): Promise<SharedAthleteAtlas | null> {
         gloves: parts.gloves,
         shoes: parts.shoes,
       },
+      faceAlbedoTex: faceAlbedoTex ?? null,
+      faceNormalTex: faceNormalTex ?? null,
+      faceRoughness: faceSpec?.roughness ?? 0.722,
+      faceMetalness: faceSpec?.metalness ?? 0.0,
     };
     return resolvedSharedAtlas;
   })();
@@ -271,10 +353,10 @@ function makeFabricNormalCanvas(
 /**
  * Generates crisp 4-quadrant procedural jersey matching DP3's `default*_jersey.png` atlas layout.
  */
-function makeProceduralJerseyTexture(color: TeamColor): THREE.Texture {
+function makeProceduralJerseyTexture(color: RigTeamColor): THREE.Texture {
   const pal = TEAM_RGB_CSS[color];
   if (typeof document === 'undefined') {
-    const c = new THREE.Color(TEAM_HEX[color]);
+    const c = new THREE.Color(resolveRigColorHex(color));
     return createNeutralDataTexture(Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255), true);
   }
   const s = 512;
@@ -373,7 +455,7 @@ function makeProceduralJerseyTexture(color: TeamColor): THREE.Texture {
   return makeCanvasTexture(canvas, true, false);
 }
 
-function makeProceduralPantsTexture(color: TeamColor): THREE.Texture {
+function makeProceduralPantsTexture(color: RigTeamColor): THREE.Texture {
   const pal = TEAM_RGB_CSS[color];
   if (typeof document === 'undefined') {
     return createNeutralDataTexture(32, 38, 48, true);
@@ -404,7 +486,7 @@ function makeProceduralPantsTexture(color: TeamColor): THREE.Texture {
   return makeCanvasTexture(canvas, true, false);
 }
 
-function makeProceduralMaskTexture(color: TeamColor): THREE.Texture {
+function makeProceduralMaskTexture(color: RigTeamColor): THREE.Texture {
   const pal = TEAM_RGB_CSS[color];
   if (typeof document === 'undefined') {
     return createNeutralDataTexture(26, 30, 38, true);
@@ -443,10 +525,10 @@ function makeProceduralMaskTexture(color: TeamColor): THREE.Texture {
   return makeCanvasTexture(canvas, true, false);
 }
 
-function makeProceduralLensTexture(color: TeamColor): THREE.Texture {
+function makeProceduralLensTexture(color: RigTeamColor): THREE.Texture {
   const pal = TEAM_RGB_CSS[color];
   if (typeof document === 'undefined') {
-    const c = new THREE.Color(TEAM_HEX[color]);
+    const c = new THREE.Color(resolveRigColorHex(color));
     return createNeutralDataTexture(Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255), true);
   }
   const canvas = document.createElement('canvas');
@@ -474,7 +556,7 @@ function makeProceduralLensTexture(color: TeamColor): THREE.Texture {
   return makeCanvasTexture(canvas, true, false);
 }
 
-function makeProceduralGlovesTexture(color: TeamColor): THREE.Texture {
+function makeProceduralGlovesTexture(color: RigTeamColor): THREE.Texture {
   const pal = TEAM_RGB_CSS[color];
   if (typeof document === 'undefined') {
     return createNeutralDataTexture(42, 48, 58, true);
@@ -508,7 +590,7 @@ function makeProceduralGlovesTexture(color: TeamColor): THREE.Texture {
   return makeCanvasTexture(canvas, true, false);
 }
 
-function makeProceduralShoesTexture(color: TeamColor): THREE.Texture {
+function makeProceduralShoesTexture(color: RigTeamColor): THREE.Texture {
   const pal = TEAM_RGB_CSS[color];
   if (typeof document === 'undefined') {
     return createNeutralDataTexture(30, 34, 42, true);
@@ -1323,6 +1405,187 @@ function createKitPartMaterial(opts: {
   };
 }
 
+export interface IqmAthleteMaterialHandle {
+  material: THREE.MeshPhysicalNodeMaterial;
+  albedoNode: ReturnType<typeof texture>;
+  maskRoughNode: ReturnType<typeof texture>;
+  normalTexNode: ReturnType<typeof texture>;
+  faceAlbedoNode: ReturnType<typeof texture>;
+  faceNormalNode: ReturnType<typeof texture>;
+  uTeamColor: ReturnType<typeof uniform<THREE.Color>>;
+  uAtlasMode: ReturnType<typeof uniform<number>>;
+  uFaceRoughness: ReturnType<typeof uniform<number>>;
+  uFaceMetalness: ReturnType<typeof uniform<number>>;
+  applyAtlas(atlas: SharedAthleteAtlas): void;
+}
+
+/**
+ * Builds the 1-draw-call GPU-skinned TSL `MeshPhysicalNodeMaterial` for `players/male/tris.iqm`:
+ * - Drives ALL 7 IQM sub-meshes (`jersey`, `pants`, `shoes`, `gloves`, `face`, `mask`, `lens`)
+ *   in strictly **1 single `SkinnedMesh` draw call** using per-vertex `aPartRect` & `aPartParams`!
+ * - Zero `If(...)` statements (`Fn()`-safe branchless `mix`), finite acyclic `getCacheKey()`,
+ *   instant GPU team tinting for ALL 4 team colors (`red`/`blue`/`yellow`/`purple`) + `neutral`,
+ *   33 KB baked `face_{albedo,normal}.webp` support, visor iridescence/clearcoat, Fresnel rim,
+ *   and 4 live wet clearcoat paint-splat hit slots!
+ */
+export function createIqmAthleteMaterial(opts: {
+  teamHex: number;
+  hits?: PaintHitUniforms;
+  atlas?: SharedAthleteAtlas | null;
+}): IqmAthleteMaterialHandle {
+  const mat = new THREE.MeshPhysicalNodeMaterial({
+    roughness: 0.66,
+    metalness: 0.08,
+    clearcoat: 0.16,
+    clearcoatRoughness: 0.38,
+    iridescence: 0.28,
+    iridescenceIOR: 1.45,
+    envMapIntensity: 1.0,
+  });
+
+  const hits: PaintHitUniforms = opts.hits ?? {
+    pos0: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    pos1: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    pos2: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    pos3: uniform(new THREE.Vector4(0, 0, 0, 0)),
+    col0: uniform(new THREE.Vector4(1, 0, 0, 0)),
+    col1: uniform(new THREE.Vector4(1, 0, 0, 0)),
+    col2: uniform(new THREE.Vector4(1, 0, 0, 0)),
+    col3: uniform(new THREE.Vector4(1, 0, 0, 0)),
+  };
+
+  const uTeamColor = uniform(new THREE.Color(opts.teamHex));
+  const uAtlasMode = uniform(opts.atlas ? 1.0 : 0.0);
+  const uFaceRoughness = uniform(opts.atlas?.faceRoughness ?? 0.722);
+  const uFaceMetalness = uniform(opts.atlas?.faceMetalness ?? 0.0);
+
+  const aPartRect = attribute('aPartRect', 'vec4');
+  const aPartParams = attribute('aPartParams', 'vec4');
+  const isLens = aPartParams.x;
+  const isFace = aPartParams.y;
+  const minTeamTint = aPartParams.z;
+  const rimWeight = aPartParams.w;
+
+  const baseUv = uv();
+  const atlasUv = baseUv.mul(aPartRect.zw).add(aPartRect.xy);
+
+  const albedoNode = texture(opts.atlas?.albedoTex ?? PLACEHOLDER_IQM_ALBEDO, atlasUv);
+  const maskRoughNode = texture(opts.atlas?.maskRoughTex ?? PLACEHOLDER_IQM_MASK_ROUGH, atlasUv);
+  const normalTexNode = texture(opts.atlas?.normalTex ?? PLACEHOLDER_IQM_NORMAL, atlasUv);
+  const faceAlbedoNode = texture(opts.atlas?.faceAlbedoTex ?? PLACEHOLDER_FACE_ALBEDO, baseUv);
+  const faceNormalNode = texture(opts.atlas?.faceNormalTex ?? PLACEHOLDER_FACE_NORMAL, baseUv);
+
+  // Branchless tangent normal blend across 6 atlas kit parts + default_face
+  mat.normalNode = normalMap(
+    mix(normalTexNode.rgb, faceNormalNode.rgb, isFace),
+    vec2(0.75, 0.75),
+  );
+
+  // Shared 4-slot GPU wet paint-splat evaluator in rig-local space (IQM local y - 0.75 == rig root y!)
+  const evalPaintHits = Fn(() => {
+    const p = positionLocal.add(vec3(0.0, -0.75, 0.0));
+    const evalSlot = (
+      uPos: ReturnType<typeof uniform<THREE.Vector4>>,
+      uCol: ReturnType<typeof uniform<THREE.Vector4>>,
+    ) => {
+      const d = p.sub(uPos.xyz);
+      const dist = length(d);
+      const rad = max(uPos.w, float(0.0001));
+      const lobe = float(1.0).add(
+        sin(d.x.mul(36.0).add(d.y.mul(27.0)))
+          .mul(cos(d.z.mul(31.0).sub(d.x.mul(19.0))))
+          .mul(0.24),
+      );
+      return float(1.0).sub(smoothstep(rad.mul(0.52), rad.mul(lobe), dist)).mul(uCol.w);
+    };
+
+    const m0 = evalSlot(hits.pos0, hits.col0);
+    const m1 = evalSlot(hits.pos1, hits.col1);
+    const m2 = evalSlot(hits.pos2, hits.col2);
+    const m3 = evalSlot(hits.pos3, hits.col3);
+
+    let paintRgb = vec3(0.0, 0.0, 0.0);
+    paintRgb = mix(paintRgb, hits.col0.xyz, m0);
+    paintRgb = mix(paintRgb, hits.col1.xyz, m1);
+    paintRgb = mix(paintRgb, hits.col2.xyz, m2);
+    paintRgb = mix(paintRgb, hits.col3.xyz, m3);
+    const coverage = clamp(max(max(m0, m1), max(m2, m3)), float(0.0), float(1.0));
+    return vec4(paintRgb, coverage);
+  });
+
+  const hitEval = evalPaintHits();
+
+  mat.colorNode = Fn(() => {
+    const baseRgb = albedoNode.rgb;
+    const effMask = max(maskRoughNode.r, minTeamTint);
+    const tintBoost = mix(float(1.18), float(1.32), isLens);
+    const tintedKit = baseRgb.mul(uTeamColor).mul(tintBoost);
+    // Even before atlas resolves (`uAtlasMode = 0`), keep crisp team silhouette via placeholder mask
+    const maskBlend = mix(effMask.mul(0.75), effMask, uAtlasMode);
+    const kitRgb = mix(baseRgb, tintedKit, maskBlend);
+    const bodyRgb = mix(kitRgb, faceAlbedoNode.rgb, isFace);
+    return mix(bodyRgb, hitEval.xyz.mul(1.12), hitEval.w);
+  })();
+
+  mat.roughnessNode = Fn(() => {
+    const atlasRough = mix(float(0.66), clamp(maskRoughNode.g, float(0.07), float(0.94)), uAtlasMode);
+    const kitOrLens = mix(atlasRough, float(0.08), isLens);
+    const bodyRough = mix(kitOrLens, uFaceRoughness, isFace);
+    return mix(bodyRough, float(0.07), hitEval.w);
+  })();
+
+  mat.metalnessNode = Fn(() => {
+    const atlasMetal = mix(float(0.06), maskRoughNode.b, uAtlasMode);
+    const kitOrLens = mix(atlasMetal, max(float(0.72), maskRoughNode.b), isLens);
+    return mix(kitOrLens, uFaceMetalness, isFace);
+  })();
+
+  mat.clearcoatNode = Fn(() => {
+    const baseCc = mix(mix(float(0.14), float(1.0), isLens), float(0.04), isFace);
+    return mix(baseCc, float(1.0), hitEval.w);
+  })();
+
+  mat.clearcoatRoughnessNode = Fn(() => {
+    const baseCcR = mix(float(0.42), float(0.03), isLens);
+    return mix(baseCcR, float(0.04), hitEval.w);
+  })();
+
+  mat.emissiveNode = Fn(() => {
+    const viewDir = positionViewDirection;
+    const viewNorm = normalView;
+    const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
+    const rim = pow(float(1.0).sub(ndotv), float(2.85));
+    const baseEm = mix(float(0.05), float(0.16), isLens).mul(float(1.0).sub(isFace));
+    const rimGlow = uTeamColor.mul(baseEm.add(rim.mul(rimWeight)));
+    return mix(rimGlow, hitEval.xyz.mul(0.24), hitEval.w);
+  })();
+
+  const applyAtlas = (atlas: SharedAthleteAtlas) => {
+    albedoNode.value = atlas.albedoTex;
+    maskRoughNode.value = atlas.maskRoughTex;
+    normalTexNode.value = atlas.normalTex;
+    uAtlasMode.value = 1.0;
+    if (atlas.faceAlbedoTex) faceAlbedoNode.value = atlas.faceAlbedoTex;
+    if (atlas.faceNormalTex) faceNormalNode.value = atlas.faceNormalTex;
+    if (atlas.faceRoughness !== undefined) uFaceRoughness.value = atlas.faceRoughness;
+    if (atlas.faceMetalness !== undefined) uFaceMetalness.value = atlas.faceMetalness;
+  };
+
+  return {
+    material: mat,
+    albedoNode,
+    maskRoughNode,
+    normalTexNode,
+    faceAlbedoNode,
+    faceNormalNode,
+    uTeamColor,
+    uAtlasMode,
+    uFaceRoughness,
+    uFaceMetalness,
+    applyAtlas,
+  };
+}
+
 function createCarriedFlagClothMaterial(colorHex: number): THREE.MeshPhysicalNodeMaterial {
   const mat = new THREE.MeshPhysicalNodeMaterial({
     color: colorHex,
@@ -1459,28 +1722,49 @@ function solveTwoBoneArm(
   forearm.quaternion.setFromUnitVectors(IK_DOWN_Y, IK_UP_DIR);
 }
 
-// Scratch vectors for gun grip target computation
+// Scratch vectors for gun grip target computation & IQM skeletal pose evaluation
 const TMP_RH_TARGET = new THREE.Vector3();
 const TMP_LH_TARGET = new THREE.Vector3();
 const TMP_SHOULDER_L = new THREE.Vector3(-0.245, 0.445, -0.005);
 const TMP_SHOULDER_R = new THREE.Vector3(0.245, 0.445, -0.005);
 const TMP_GUN_QUAT = new THREE.Quaternion();
 const TMP_GUN_EULER = new THREE.Euler(0, 0, 0, 'YXZ');
+const IDENTITY_MAT4 = new THREE.Matrix4();
+// Verified `bip01 r hand` -> marker grip orientation (col0=-Y_h right, col1=+Z_h up, col2=-X_h back -> barrel along +X_h = -Z, det=+1!)
+const IQM_HAND_TO_MARKER_QUAT = new THREE.Quaternion().setFromRotationMatrix(
+  new THREE.Matrix4().set(
+    0, 0, -1, 0,
+    -1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 0, 1,
+  ),
+);
 
 // ============================================================================
 // MAIN ARTICULATED TOURNAMENT PAINTBALL ATHLETE RIG FACTORY
 // ============================================================================
 
-export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRig {
+export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlayerRig {
   const root = new THREE.Group();
+  const procGroup = new THREE.Group();
+  root.add(procGroup);
+
+  // Skeletal IQM group sits at y = -0.75 so IQM feet (local y=0) align strictly with Q2 player floor (-0.75m)!
+  const iqmGroup = new THREE.Group();
+  iqmGroup.position.set(0, -0.75, 0);
+  iqmGroup.visible = false;
+  root.add(iqmGroup);
+
   const geoms = getSharedRigGeometries();
 
-  let currentColor: TeamColor = initialColor;
+  let currentColor: RigTeamColor = initialColor;
   let currentMarker: MarkerId = 'autococker';
   let aliveState = true;
+  let explicitElimPose: EliminatedPose = 'none';
   let usingSingleAtlas = false;
+  let disposed = false;
 
-  // Shared 4-slot GPU wet paint-splat hit uniforms across torso, arms, mask & visor!
+  // Shared 4-slot GPU wet paint-splat hit uniforms across procedural rig AND skeletal IQM!
   const hitUniforms: PaintHitUniforms = {
     pos0: uniform(new THREE.Vector4(0, 0, 0, 0)),
     pos1: uniform(new THREE.Vector4(0, 0, 0, 0)),
@@ -1495,13 +1779,15 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
   const hitColArr = [hitUniforms.col0, hitUniforms.col1, hitUniforms.col2, hitUniforms.col3];
   let hitCursor = 0;
 
-  const initHex = TEAM_HEX[initialColor];
+  const initHex = resolveRigColorHex(initialColor);
 
   // Frame-1 instant procedural fallback textures (never blocks or fetches raw PNGs when single atlas exists!)
   const fallbackNorms = getFallbackNormals();
-  const makeInitialKitFallback = (c: TeamColor): TeamKitTextures => {
-    const existing = teamKitCache.get(c);
-    if (existing) return existing.textures;
+  const makeInitialKitFallback = (c: RigTeamColor): TeamKitTextures => {
+    if (c !== 'neutral') {
+      const existing = teamKitCache.get(c);
+      if (existing) return existing.textures;
+    }
     return {
       jersey: makeProceduralJerseyTexture(c),
       jerseyNormal: fallbackNorms.hex,
@@ -1624,6 +1910,14 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
     shoesSurface,
   ];
 
+  // Optional promoted skeletal IQM state (null until `tris.iqm` resolves cleanly)
+  let iqmLoaded: LoadedPlayerIqm | null = null;
+  let iqmSkeleton: IqmSkeletonInstance | null = null;
+  let iqmMesh: THREE.SkinnedMesh | null = null;
+  let iqmSurface: IqmAthleteMaterialHandle | null = null;
+  let iqmMarkerMount: THREE.Group | null = null;
+  let iqmFlagAnchor: THREE.Group | null = null;
+
   const applySharedAtlas = (atlas: SharedAthleteAtlas) => {
     usingSingleAtlas = true;
     for (let i = 0; i < allKitSurfaces.length; i++) {
@@ -1634,6 +1928,12 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
       if (s.normalTexNode) s.normalTexNode.value = atlas.normalTex;
       s.uUvRect.value.set(r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0);
       s.uAtlasMode.value = 1.0;
+    }
+    if (iqmSurface) {
+      iqmSurface.applyAtlas(atlas);
+    }
+    if (iqmLoaded) {
+      updateIqmGeometryAtlasRects(iqmLoaded.geometry, iqmLoaded.model, atlas.parts);
     }
   };
 
@@ -1657,11 +1957,12 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
     applySharedAtlas(resolvedSharedAtlas);
   } else {
     void loadSharedAthleteAtlas().then((atlas) => {
+      if (disposed) return;
       if (atlas) {
         applySharedAtlas(atlas);
       } else {
-        const legacyKit = acquireTeamKitTextures(currentColor, (upgraded) => {
-          if (!usingSingleAtlas) applyLegacyFallbackKit(upgraded);
+        const legacyKit = acquireTeamKitTextures(toBaseTeamColor(currentColor), (upgraded) => {
+          if (!disposed && !usingSingleAtlas) applyLegacyFallbackKit(upgraded);
         });
         applyLegacyFallbackKit(legacyKit);
       }
@@ -1692,13 +1993,14 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
   });
 
   // =========================================================================
-  // ARTICULATED SKELETAL HIERARCHY
+  // ARTICULATED PROCEDURAL FALLBACK HIERARCHY (`procGroup`)
   // Origin `(0, 0, 0)` = Q2 player center; feet touch `y = -0.75m`; head crown `+0.98m`.
+  // Automatically hides once skeletal `players/male/tris.iqm` promotes!
   // =========================================================================
 
   const pelvis = new THREE.Group();
   pelvis.position.set(0, -0.02, 0);
-  root.add(pelvis);
+  procGroup.add(pelvis);
 
   const buildLeg = (side: -1 | 1) => {
     const hip = new THREE.Group();
@@ -1786,14 +2088,19 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
   let activeMarkerObj: THREE.Group | null = null;
   let markerReqToken = 0;
 
+  const getActiveMarkerParent = (): THREE.Group => iqmMarkerMount ?? gunPivot;
+
   const attachMarker = (marker: MarkerId) => {
     currentMarker = marker;
     const token = ++markerReqToken;
+    const parent = getActiveMarkerParent();
     let obj = markerSlots.get(marker);
     if (!obj) {
       obj = buildProceduralThirdPersonMarker(marker);
       markerSlots.set(marker, obj);
-      gunPivot.add(obj);
+      parent.add(obj);
+    } else if (obj.parent !== parent) {
+      parent.add(obj);
     }
     if (activeMarkerObj && activeMarkerObj !== obj) {
       activeMarkerObj.visible = false;
@@ -1802,13 +2109,13 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
     activeMarkerObj = obj;
 
     void loadThirdPersonMarkerMd3(marker).then((md3Group) => {
-      if (!md3Group) return;
+      if (!md3Group || disposed) return;
       const prev = markerSlots.get(marker);
-      if (prev && prev !== md3Group) {
-        gunPivot.remove(prev);
+      if (prev && prev !== md3Group && prev.parent) {
+        prev.parent.remove(prev);
       }
       markerSlots.set(marker, md3Group);
-      gunPivot.add(md3Group);
+      getActiveMarkerParent().add(md3Group);
       md3Group.visible = currentMarker === marker && token === markerReqToken;
       if (md3Group.visible) {
         activeMarkerObj = md3Group;
@@ -1846,8 +2153,84 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
   let airBlend = 0;
   let recoilKick = 0;
   let surrenderBlend = 0;
+  let kneelBlend = 0;
   let idlePhase = Math.random() * Math.PI * 2;
   let runCycle = 0;
+
+  // Zero-allocation skeletal IQM clip state machine
+  let curClip: IqmPlayerClipName = 'stand';
+  let curClipTime = Math.random() * 2.0;
+  let prevClip: IqmPlayerClipName = 'stand';
+  let prevClipTime = 0;
+  let clipCrossfade = 1.0;
+  const sampleCur: ClipFrameSample = { frameA: 0, frameB: 0, alpha: 0 };
+  const samplePrev: ClipFrameSample = { frameA: 0, frameB: 0, alpha: 0 };
+  const boneOverlay: IqmPoseBoneOverlay = {};
+  const handWorldOut = new THREE.Matrix4();
+
+  // Promote smoothly from procedural fallback to real GPU-skinned `players/male/tris.iqm`!
+  const promoteToIqm = (loaded: LoadedPlayerIqm) => {
+    if (disposed || iqmMesh) return;
+    iqmLoaded = loaded;
+    if (resolvedSharedAtlas) {
+      updateIqmGeometryAtlasRects(loaded.geometry, loaded.model, resolvedSharedAtlas.parts);
+    }
+
+    iqmSkeleton = createIqmSkeleton(loaded.model);
+    iqmSurface = createIqmAthleteMaterial({
+      teamHex: resolveRigColorHex(currentColor),
+      hits: hitUniforms,
+      atlas: resolvedSharedAtlas ?? null,
+    });
+
+    iqmMesh = new THREE.SkinnedMesh(loaded.geometry, iqmSurface.material);
+    iqmMesh.name = 'dp3_athlete_iqm';
+    iqmMesh.receiveShadow = true;
+    // Inherit any dynamic shadow caster layer & castShadow flag already applied to `root`
+    iqmMesh.castShadow = torsoMesh.castShadow;
+    iqmMesh.layers.mask = torsoMesh.layers.mask;
+    iqmMesh.add(iqmSkeleton.rootBone);
+    iqmMesh.bind(iqmSkeleton.skeleton, IDENTITY_MAT4);
+    iqmGroup.add(iqmMesh);
+
+    // Mount real third-person MD3 marker cleanly inside `bip01 r hand`
+    iqmMarkerMount = new THREE.Group();
+    iqmMarkerMount.name = 'dp3_iqm_rhand_marker';
+    iqmMarkerMount.quaternion.copy(IQM_HAND_TO_MARKER_QUAT);
+    iqmMarkerMount.position.set(0.055, -0.015, 0.025);
+    if (iqmSkeleton.rightHandBone) {
+      iqmSkeleton.rightHandBone.add(iqmMarkerMount);
+    } else {
+      iqmGroup.add(iqmMarkerMount);
+    }
+    for (const slotObj of markerSlots.values()) {
+      iqmMarkerMount.add(slotObj);
+    }
+
+    // Upright carried-flag anchor synced cleanly with upper spine height
+    iqmFlagAnchor = new THREE.Group();
+    iqmFlagAnchor.name = 'dp3_iqm_flag_anchor';
+    iqmFlagAnchor.position.set(0, 0.78, 0.04);
+    iqmGroup.add(iqmFlagAnchor);
+    iqmFlagAnchor.add(carriedFlag);
+
+    // Evaluate initial skeletal frame immediately so there is zero bind-pose flash
+    sampleIqmClipFrame(curClip, curClipTime, loaded.model.numFrames, sampleCur);
+    applyIqmBlendedPoseToBones(loaded.model, sampleCur, null, 0, iqmSkeleton.bones);
+
+    procGroup.visible = false;
+    iqmGroup.visible = true;
+  };
+
+  // Synchronous promotion if `tris.iqm` is already cached; otherwise silent async stream (0 errors if absent!)
+  const cachedIqm = getCachedPlayerIqm();
+  if (cachedIqm) {
+    promoteToIqm(cachedIqm);
+  } else if (cachedIqm === undefined) {
+    void loadPlayerIqm().then((loaded) => {
+      if (loaded && !disposed) promoteToIqm(loaded);
+    });
+  }
 
   const clearPaintHits = () => {
     for (let i = 0; i < 4; i++) {
@@ -1872,29 +2255,34 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
     hitColArr[slot].value.set(c.r, c.g, c.b, 1.0);
   };
 
+  const setTeamColorImpl = (color: RigTeamColor) => {
+    if (color === currentColor) return;
+    currentColor = color;
+    const hex = resolveRigColorHex(color);
+    for (let i = 0; i < allKitSurfaces.length; i++) {
+      allKitSurfaces[i].uTeamColor.value.setHex(hex);
+    }
+    if (iqmSurface) {
+      iqmSurface.uTeamColor.value.setHex(hex);
+    }
+    podMat.color.setHex(hex);
+    podMat.emissive.setHex(hex);
+
+    // In single-atlas mode, changing `uTeamColor` updates ALL kit parts & IQM instantaneously (0 texture swaps!)
+    if (!usingSingleAtlas && resolvedSharedAtlas === null && color !== 'neutral') {
+      const legacyKit = acquireTeamKitTextures(color, (upgraded) => {
+        if (!disposed && currentColor === color && !usingSingleAtlas) applyLegacyFallbackKit(upgraded);
+      });
+      applyLegacyFallbackKit(legacyKit);
+    } else if (!usingSingleAtlas) {
+      applyLegacyFallbackKit(makeInitialKitFallback(color));
+    }
+  };
+
   return {
     root,
 
-    setTeamColor(color: TeamColor) {
-      if (color === currentColor) return;
-      currentColor = color;
-      const hex = TEAM_HEX[color];
-      for (let i = 0; i < allKitSurfaces.length; i++) {
-        allKitSurfaces[i].uTeamColor.value.setHex(hex);
-      }
-      podMat.color.setHex(hex);
-      podMat.emissive.setHex(hex);
-
-      // In single-atlas mode, changing `uTeamColor` updates ALL 6 kit parts instantaneously (0 texture swaps!)
-      if (!usingSingleAtlas && resolvedSharedAtlas === null) {
-        const legacyKit = acquireTeamKitTextures(color, (upgraded) => {
-          if (currentColor === color && !usingSingleAtlas) applyLegacyFallbackKit(upgraded);
-        });
-        applyLegacyFallbackKit(legacyKit);
-      } else if (!usingSingleAtlas) {
-        applyLegacyFallbackKit(makeInitialKitFallback(color));
-      }
-    },
+    setTeamColor: setTeamColorImpl,
 
     addPaintHit,
     clearPaintHits,
@@ -1911,6 +2299,40 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
 
     setAlive(alive: boolean) {
       aliveState = alive;
+      if (alive) {
+        explicitElimPose = 'none';
+      }
+    },
+
+    setEliminatedPose(mode: EliminatedPose) {
+      explicitElimPose = mode;
+      if (mode !== 'none') {
+        aliveState = false;
+      }
+    },
+
+    getRightHandWorldMatrix(out?: THREE.Matrix4): THREE.Matrix4 | null {
+      const mount = iqmMarkerMount ?? gunPivot;
+      root.updateMatrixWorld(true);
+      const target = out ?? handWorldOut;
+      target.copy(mount.matrixWorld);
+      return target;
+    },
+
+    isUsingIqm(): boolean {
+      return iqmMesh !== null && iqmGroup.visible;
+    },
+
+    dispose() {
+      disposed = true;
+      for (let i = 0; i < allKitSurfaces.length; i++) {
+        allKitSurfaces[i].material.dispose();
+      }
+      iqmSurface?.material.dispose();
+      harnessMat.dispose();
+      podMat.dispose();
+      poleMat.dispose();
+      cClothMat.dispose();
     },
 
     setPose(
@@ -1923,8 +2345,17 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
       if (extra?.marker && extra.marker !== currentMarker) {
         attachMarker(extra.marker);
       }
+      if (extra?.isSpectator) {
+        setTeamColorImpl('neutral');
+      }
       if (extra?.alive !== undefined) {
         aliveState = extra.alive;
+        if (extra.alive && extra.eliminatedPose === undefined) {
+          explicitElimPose = 'none';
+        }
+      }
+      if (extra?.eliminatedPose !== undefined) {
+        explicitElimPose = extra.eliminatedPose;
       }
 
       const nowMs = typeof performance !== 'undefined' ? performance.now() : lastPosePerfMs + 16;
@@ -1990,9 +2421,15 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
       const horizSpeed = Math.hypot(smoothFwd, smoothStrafe);
       const moveNorm = Math.min(1.25, horizSpeed / 8.8);
 
+      const effectiveElim: EliminatedPose =
+        explicitElimPose !== 'none' ? explicitElimPose : !aliveState ? 'hands_up' : 'none';
+      const wantHandsUp = effectiveElim === 'hands_up' ? 1 : 0;
+      const wantKneel = effectiveElim === 'kneel' ? 1 : 0;
+      const isEliminated = effectiveElim !== 'none';
+
       const blendRate = Math.min(1, dt * 13);
-      duckBlend += ((ducked ? 1 : 0) - duckBlend) * blendRate;
-      const wantSlide = ducked && horizSpeed > 4.6 ? 1 : 0;
+      duckBlend += (((ducked || wantKneel > 0) ? 1 : 0) - duckBlend) * blendRate;
+      const wantSlide = ducked && !isEliminated && horizSpeed > 4.6 ? 1 : 0;
       slideBlend += (wantSlide - slideBlend) * Math.min(1, dt * 11);
       const wantAir =
         extra?.onGround !== undefined
@@ -2003,9 +2440,102 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
             ? 1
             : 0;
       airBlend += (wantAir - airBlend) * Math.min(1, dt * 12);
-      surrenderBlend += ((aliveState ? 0 : 1) - surrenderBlend) * Math.min(1, dt * 10);
+      surrenderBlend += ((wantHandsUp > 0 || wantKneel > 0 ? 1 : 0) - surrenderBlend) * Math.min(1, dt * 10);
+      kneelBlend += (wantKneel - kneelBlend) * Math.min(1, dt * 10);
       recoilKick = Math.max(0, recoilKick - dt * 9.5);
 
+      const clampedPitch = Math.max(-1.15, Math.min(1.15, pitch));
+      const fwdSign = smoothFwd >= -0.4 ? 1 : -1;
+      const strafeRatio = horizSpeed > 0.5 ? Math.max(-1, Math.min(1, smoothStrafe / Math.max(1.5, horizSpeed))) : 0;
+
+      // -----------------------------------------------------------------------
+      // PATH A: REAL GPU-SKINNED `players/male/tris.iqm` (1 DRAW CALL BODY!)
+      // -----------------------------------------------------------------------
+      if (iqmLoaded && iqmSkeleton && iqmMesh) {
+        const firing = Boolean(extra?.firing) || recoilKick > 0.14;
+        let targetClip: IqmPlayerClipName;
+        if (effectiveElim === 'hands_up') {
+          targetClip = 'elim_surrender';
+        } else if (effectiveElim === 'kneel') {
+          targetClip = 'elim_kneel';
+        } else if (airBlend > 0.35) {
+          targetClip = 'jump';
+        } else if (ducked || duckBlend > 0.55) {
+          if (firing) targetClip = 'crouch_attack';
+          else if (horizSpeed > 0.6) targetClip = 'crouch_walk';
+          else targetClip = 'crouch_stand';
+        } else if (firing) {
+          targetClip = 'attack';
+        } else if (horizSpeed > 0.6) {
+          targetClip = 'run';
+        } else {
+          targetClip = 'stand';
+        }
+
+        if (targetClip !== curClip) {
+          prevClip = curClip;
+          prevClipTime = curClipTime;
+          curClip = targetClip;
+          curClipTime = 0;
+          clipCrossfade = 0;
+        }
+
+        const speedScale =
+          curClip === 'run' || curClip === 'crouch_walk'
+            ? 0.72 + moveNorm * 0.78
+            : 1.0;
+        curClipTime += dt * speedScale;
+        if (clipCrossfade < 1.0) {
+          prevClipTime += dt;
+          clipCrossfade = Math.min(1.0, clipCrossfade + dt * 9.0);
+        }
+
+        const totalFrames = iqmLoaded.model.numFrames;
+        sampleIqmClipFrame(curClip, curClipTime, totalFrames, sampleCur);
+        const useCrossfade = clipCrossfade < 0.999;
+        if (useCrossfade) {
+          sampleIqmClipFrame(prevClip, prevClipTime, totalFrames, samplePrev);
+        }
+
+        boneOverlay.aimPitchRad = isEliminated ? 0 : clampedPitch;
+        boneOverlay.spineYawRad = isEliminated ? 0 : -strafeRatio * 0.22 * fwdSign * Math.min(1, moveNorm);
+        boneOverlay.recoilKick = isEliminated ? 0 : recoilKick;
+        boneOverlay.surrenderBlend = effectiveElim === 'hands_up' ? surrenderBlend : 0;
+        boneOverlay.kneelBlend = kneelBlend;
+        boneOverlay.pelvisRollRad =
+          -strafeRatio * 0.06 * Math.min(1, moveNorm) +
+          slideBlend * (strafeRatio >= 0 ? -0.22 : 0.22);
+
+        applyIqmBlendedPoseToBones(
+          iqmLoaded.model,
+          useCrossfade ? samplePrev : sampleCur,
+          useCrossfade ? sampleCur : null,
+          useCrossfade ? clipCrossfade : 0,
+          iqmSkeleton.bones,
+          boneOverlay,
+        );
+
+        // Sync carried CTF flag height cleanly with standing vs crouching/kneeling posture
+        if (iqmFlagAnchor) {
+          const isLow = duckBlend > 0.01 || kneelBlend > 0.01 ? Math.max(duckBlend, kneelBlend) : 0;
+          iqmFlagAnchor.position.set(0, 0.78 - isLow * 0.42, 0.04 + isLow * 0.05);
+        }
+
+        if (carryingFlagColor) {
+          carriedFlag.visible = true;
+          const fHex = TEAM_HEX[carryingFlagColor];
+          cClothMat.color.setHex(fHex);
+          cClothMat.emissive.setHex(fHex);
+          cClothMat.emissiveIntensity = 0.42;
+        } else {
+          carriedFlag.visible = false;
+        }
+        return;
+      }
+
+      // -----------------------------------------------------------------------
+      // PATH B: 100% STANDALONE PROCEDURAL ARTICULATED ATHLETE FALLBACK
+      // -----------------------------------------------------------------------
       idlePhase += dt * 2.4;
       if (horizSpeed > 0.45) {
         runCycle += dt * Math.min(15, horizSpeed * 1.45);
@@ -2013,13 +2543,11 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
       const phase = stridePhase > 0.001 ? stridePhase : runCycle;
       const moveWeight = Math.min(1, horizSpeed / 2.2) * (1 - slideBlend) * (1 - airBlend * 0.75);
 
-      const fwdSign = smoothFwd >= -0.4 ? 1 : -1;
-      const strafeRatio = horizSpeed > 0.5 ? Math.max(-1, Math.min(1, smoothStrafe / Math.max(1.5, horizSpeed))) : 0;
       const pelvisStrafeYaw = -strafeRatio * 0.34 * fwdSign * moveWeight;
 
       const runBounce = Math.abs(Math.sin(phase)) * 0.042 * moveWeight;
       const breathY = Math.sin(idlePhase) * 0.008 * (1 - moveWeight);
-      const crouchDrop = duckBlend * (0.28 + slideBlend * 0.08);
+      const crouchDrop = duckBlend * (0.28 + slideBlend * 0.08 + kneelBlend * 0.07);
       pelvis.position.set(
         slideBlend * (strafeRatio >= 0 ? 0.05 : -0.05),
         -0.02 + runBounce + breathY - crouchDrop + airBlend * 0.07,
@@ -2082,7 +2610,6 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
       rightLeg.knee.rotation.set(rKneeX, 0, 0);
       rightLeg.ankle.rotation.set(rAnkleX, 0, 0);
 
-      const clampedPitch = Math.max(-1.15, Math.min(1.15, pitch));
       const runLeanFwd = 0.09 * moveWeight + 0.2 * staticDuck + 0.12 * airBlend - 0.14 * slideBlend;
       const spineTwistY = -pelvisStrafeYaw * 0.88 - slideBlend * (strafeRatio >= 0 ? -0.26 : 0.26);
       const spinePitch = clampedPitch * 0.28 - runLeanFwd + recoilKick * 0.06;
@@ -2137,3 +2664,5 @@ export function createCharacterRig(initialColor: TeamColor): ThirdPersonPlayerRi
     },
   };
 }
+
+export const createRemoteAthleteRig = createCharacterRig;

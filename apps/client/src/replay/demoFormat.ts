@@ -1,4 +1,4 @@
-import { TeamColor } from '@dp3/bsp';
+import { TeamColor, TeamColorsMap, TeamId } from '@dp3/bsp';
 import {
   BinaryDecodeContext,
   GameMode,
@@ -36,8 +36,17 @@ export interface DemoMarker {
   frameIndex: number;
   kind: DemoMarkerKind;
   label: string;
-  team?: 1 | 2;
+  team?: TeamId;
   actorId?: string;
+}
+
+export type DemoSourceFormat = 'dp3demo' | 'dm2';
+
+export interface Dm2HeaderStats {
+  protocol: number;
+  packetCount: number;
+  rawFrameCount: number;
+  desyncCount: number;
 }
 
 export interface DemoHeader {
@@ -51,7 +60,10 @@ export interface DemoHeader {
   physicsPreset: PhysicsPresetId;
   lagCompMode: LagCompMode;
   tickRate: number;
-  teamColors: { 1: TeamColor; 2: TeamColor };
+  activeTeamCount?: 2 | 4;
+  teamColors: TeamColorsMap;
+  /** All distinct team colors present in 2-team or 4-team classic DP2 demos (optional). */
+  allTeamColors?: TeamColor[];
   flagIds: string[];
   platIds: string[];
   roster: RosterSlotMeta[];
@@ -60,6 +72,12 @@ export interface DemoHeader {
   startTimeMs: number;
   markers: DemoMarker[];
   isHighlight?: boolean;
+  /** Origin container format (`'dp3demo'` default, or `'dm2'` when converted from classic Protocol-34). */
+  sourceFormat?: DemoSourceFormat;
+  /** Optional original filename when loaded from disk or server catalog. */
+  sourceFilename?: string;
+  /** Optional classic Protocol-34 `.dm2` decode summary. */
+  dm2Stats?: Dm2HeaderStats;
 }
 
 export interface DemoKeyframeEntry {
@@ -212,6 +230,21 @@ function validateParsedHeader(raw: unknown): DemoHeader {
 }
 
 /**
+ * Fast magic-byte check distinguishing native DP3-Web `DP3D` `.dp3demo` containers
+ * from classic Quake II / DP2 Protocol-34 `.dm2` streams or arbitrary binary buffers.
+ */
+export function isDp3DemoBuffer(bytes: Uint8Array): boolean {
+  return (
+    bytes instanceof Uint8Array &&
+    bytes.byteLength >= 4 &&
+    bytes[0] === MAGIC_B0 &&
+    bytes[1] === MAGIC_B1 &&
+    bytes[2] === MAGIC_B2 &&
+    bytes[3] === MAGIC_B3
+  );
+}
+
+/**
  * Validates and decodes a `.dp3demo` binary container into its header, keyframe index,
  * and packed binary snapshot frame records. Throws descriptive errors on bad magic,
  * unsupported version, corrupted JSON, or truncated/invalid lengths.
@@ -360,6 +393,14 @@ export function createEmptyDemoSnapshot(header: DemoHeader): WorldSnapshot {
     ruleset: header.ruleset,
   });
 
+  const teamColors: TeamColorsMap = {
+    1: header.teamColors[1],
+    2: header.teamColors[2],
+    ...(header.teamColors[3] ? { 3: header.teamColors[3] } : {}),
+    ...(header.teamColors[4] ? { 4: header.teamColors[4] } : {}),
+  };
+  const isFourTeam = header.activeTeamCount === 4 || Boolean(header.teamColors[3] || header.teamColors[4]);
+
   return {
     tick: 0,
     serverTimeMs: header.startTimeMs,
@@ -370,8 +411,9 @@ export function createEmptyDemoSnapshot(header: DemoHeader): WorldSnapshot {
     roundNumber: 1,
     roundState: 'active',
     roundTimerMs: 0,
-    scores: { 1: 0, 2: 0 },
-    teamColors: { 1: header.teamColors[1], 2: header.teamColors[2] },
+    ...(isFourTeam ? { activeTeamCount: 4 as const } : header.activeTeamCount ? { activeTeamCount: header.activeTeamCount } : {}),
+    scores: isFourTeam ? { 1: 0, 2: 0, 3: 0, 4: 0 } : { 1: 0, 2: 0 },
+    teamColors,
     players: [],
     projectiles: [],
     flags: [],
@@ -417,7 +459,12 @@ export function buildDemoDecodeContext(header: DemoHeader): {
     mapName: header.mapName,
     mapTitle: header.mapTitle,
     mode: header.mode,
-    teamColors: { 1: header.teamColors[1], 2: header.teamColors[2] },
+    teamColors: {
+      1: header.teamColors[1],
+      2: header.teamColors[2],
+      ...(header.teamColors[3] ? { 3: header.teamColors[3] } : {}),
+      ...(header.teamColors[4] ? { 4: header.teamColors[4] } : {}),
+    },
     settings,
     matchOver: false,
     voteState: null,

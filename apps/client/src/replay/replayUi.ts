@@ -1,6 +1,6 @@
-import type { TeamColor } from '@dp3/bsp';
+import { getTeamColor, type TeamColor, type TeamColorsMap } from '@dp3/bsp';
 import type { DemoMarker, ParsedDemo } from './demoFormat.js';
-import type { DemoPlayer, DemoPlayerState } from './demoPlayer.js';
+import type { DemoPlayer, DemoPlayerState, ReplayPovMode } from './demoPlayer.js';
 
 export interface ReplayUiOptions {
   /** Optional lazy root resolver (defaults to `document.body` only when `show()` or `mount()` runs). */
@@ -9,11 +9,13 @@ export interface ReplayUiOptions {
   onExit?: () => void;
   /** Invoked when user clicks Download `.dp3demo`. */
   onDownload?: () => void;
-  /** Invoked when user selects a `.dp3demo` file from disk. */
+  /** Invoked when user clicks Copy Link on a named server/shareable demo. */
+  onCopyLink?: () => void;
+  /** Invoked when user selects or drops a `.dp3demo` or classic `.dm2` file from disk. */
   onLoadBytes?: (bytes: Uint8Array, filename: string) => void;
   /** Invoked after user scrubs timeline or jumps to a marker (useful for immediate frame emit). */
   onScrub?: () => void;
-  /** Bind keyboard shortcuts (`Space` Play/Pause, `Escape` Exit, `[`/`]` markers) while visible (default true). */
+  /** Bind keyboard shortcuts (`Space` Play/Pause, `C` Camera mode, `Escape` Exit, `[`/`]` markers) while visible (default true). */
   bindKeyboard?: boolean;
 }
 
@@ -52,6 +54,11 @@ const REPLAY_UI_CSS = `
 
 #${REPLAY_UI_ROOT_ID}.dp3-replay-visible {
   display: flex;
+}
+
+#${REPLAY_UI_ROOT_ID}.dp3-rpl-drop-active {
+  border-color: rgba(56, 189, 248, 0.92);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.32), 0 14px 40px rgba(0, 0, 0, 0.72);
 }
 
 .dp3-rpl-top {
@@ -183,6 +190,12 @@ const REPLAY_UI_CSS = `
   white-space: nowrap;
 }
 
+.dp3-rpl-btn.cam {
+  color: #fde68a;
+  border-color: rgba(250, 204, 21, 0.45);
+  min-width: 68px;
+}
+
 .dp3-rpl-btn.exit {
   border-color: rgba(255, 79, 94, 0.52);
   color: #ffc8ce;
@@ -230,11 +243,40 @@ export function formatPlaybackSpeed(speed: number): string {
 }
 
 /**
+ * Pure helper formatting replay camera mode labels cleanly (`1P POV`, `3P CHASE`, `FREE CAM`).
+ */
+export function formatCameraModeLabel(mode: ReplayPovMode): string {
+  if (mode === 'third_person') return '3P CHASE';
+  if (mode === 'free') return 'FREE CAM';
+  return '1P POV';
+}
+
+/**
+ * Returns true if a filename has a supported replay extension (`.dp3demo` or `.dm2`).
+ */
+export function isSupportedDemoFilename(filename: string): boolean {
+  return /\.(?:dp3demo|dm2)$/i.test(filename.trim());
+}
+
+/**
+ * Strict single-segment demo filename guard for shareable `?demo=` deep-links.
+ * Rejects `..`, `/`, `\`, encoded traversal, dotfiles, whitespace, and non-demo extensions.
+ */
+export function isSafeShareableDemoFilename(raw: string | undefined | null): boolean {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (s.length === 0 || s.length > 160) return false;
+  if (s.startsWith('.') || s.includes('..') || s.includes('/') || s.includes('\\')) return false;
+  if (/[%?#\s\0-\x1f]/.test(s)) return false;
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:dm2|dp3demo)$/i.test(s);
+}
+
+/**
  * Pure helper resolving marker tick colors (eliminations in team paint color, captures/grabs in gold).
  */
 export function getMarkerColorCss(
   marker: DemoMarker,
-  teamColors?: { 1: TeamColor; 2: TeamColor },
+  teamColors?: TeamColorsMap,
 ): string {
   if (marker.kind === 'capture' || marker.kind === 'grab') {
     return '#ffd24c';
@@ -242,11 +284,11 @@ export function getMarkerColorCss(
   if (marker.kind === 'round') {
     return '#38bdf8';
   }
-  if (marker.team && teamColors) {
-    const tc = teamColors[marker.team];
+  if (marker.team) {
+    const tc = getTeamColor(teamColors, marker.team);
     if (tc && TEAM_MARKER_HEX[tc]) return TEAM_MARKER_HEX[tc];
   }
-  return marker.team === 2 ? '#3ea6ff' : '#ff4f5e';
+  return '#ff4f5e';
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -282,6 +324,8 @@ export class ReplayUi {
   private playBtnEl: HTMLButtonElement | null = null;
   private speedBtnEl: HTMLButtonElement | null = null;
   private povBtnEl: HTMLButtonElement | null = null;
+  private camBtnEl: HTMLButtonElement | null = null;
+  private copyLinkBtnEl: HTMLButtonElement | null = null;
   private fileInputEl: HTMLInputElement | null = null;
 
   private mounted = false;
@@ -295,6 +339,8 @@ export class ReplayUi {
   private lastRangeVal = -1;
   private lastSpeedText = '';
   private lastPovText = '';
+  private lastCamText = '';
+  private lastCopyVisible: boolean | null = null;
   private lastTitleText = '';
   private lastMarkerDemoRef: ParsedDemo | null = null;
 
@@ -399,18 +445,30 @@ export class ReplayUi {
     povBtn.type = 'button';
     povBtn.className = 'dp3-rpl-btn pov';
     povBtn.textContent = 'POV · FREE';
-    povBtn.title = 'Toggle First-Person / Free Camera';
+    povBtn.title = 'Cycle camera mode (1P POV / 3P Chase / Free Cam)';
     const nextPovBtn = document.createElement('button');
     nextPovBtn.type = 'button';
     nextPovBtn.className = 'dp3-rpl-btn';
     nextPovBtn.textContent = '▶';
     nextPovBtn.title = 'Next player POV';
+    const camBtn = document.createElement('button');
+    camBtn.type = 'button';
+    camBtn.className = 'dp3-rpl-btn cam';
+    camBtn.textContent = '1P POV';
+    camBtn.title = 'Toggle camera mode: First-Person / 3rd-Person / Free Cam [C]';
     midGroup.appendChild(prevPovBtn);
     midGroup.appendChild(povBtn);
     midGroup.appendChild(nextPovBtn);
+    midGroup.appendChild(camBtn);
 
     const rightGroup = document.createElement('div');
     rightGroup.className = 'dp3-rpl-group';
+    const copyLinkBtn = document.createElement('button');
+    copyLinkBtn.type = 'button';
+    copyLinkBtn.className = 'dp3-rpl-btn';
+    copyLinkBtn.textContent = 'COPY LINK';
+    copyLinkBtn.title = 'Copy shareable ?demo= replay URL at current timestamp & camera mode';
+    copyLinkBtn.style.display = 'none';
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
     dlBtn.className = 'dp3-rpl-btn';
@@ -419,14 +477,16 @@ export class ReplayUi {
     loadBtn.type = 'button';
     loadBtn.className = 'dp3-rpl-btn';
     loadBtn.textContent = 'LOAD';
+    loadBtn.title = 'Load .dp3demo or classic DP2 .dm2 demo file (or drag & drop onto bar)';
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
-    fileInput.accept = '.dp3demo,application/octet-stream';
+    fileInput.accept = '.dp3demo,.dm2,application/octet-stream';
     fileInput.className = 'dp3-rpl-file';
     const exitBtn = document.createElement('button');
     exitBtn.type = 'button';
     exitBtn.className = 'dp3-rpl-btn exit';
     exitBtn.textContent = 'EXIT [ESC]';
+    rightGroup.appendChild(copyLinkBtn);
     rightGroup.appendChild(dlBtn);
     rightGroup.appendChild(loadBtn);
     rightGroup.appendChild(fileInput);
@@ -454,19 +514,23 @@ export class ReplayUi {
 
     prevPovBtn.addEventListener('click', () => {
       this.player.cyclePov(-1);
+      this.options.onScrub?.();
       this.syncFromPlayer();
     });
 
     nextPovBtn.addEventListener('click', () => {
       this.player.cyclePov(1);
+      this.options.onScrub?.();
       this.syncFromPlayer();
     });
 
-    povBtn.addEventListener('click', () => {
-      const cur = this.player.getState().povMode;
-      this.player.setPovMode(cur === 'first_person' ? 'free' : 'first_person');
+    const cycleCamera = () => {
+      this.player.cyclePovMode();
+      this.options.onScrub?.();
       this.syncFromPlayer();
-    });
+    };
+    povBtn.addEventListener('click', cycleCamera);
+    camBtn.addEventListener('click', cycleCamera);
 
     range.addEventListener('input', () => {
       const p01 = Math.max(0, Math.min(1, Number(range.value) / 1000));
@@ -474,6 +538,10 @@ export class ReplayUi {
       this.player.seekProgress(p01);
       this.options.onScrub?.();
       this.syncFromPlayer();
+    });
+
+    copyLinkBtn.addEventListener('click', () => {
+      this.options.onCopyLink?.();
     });
 
     dlBtn.addEventListener('click', () => {
@@ -488,9 +556,24 @@ export class ReplayUi {
     fileInput.addEventListener('change', () => {
       const file = fileInput.files?.[0];
       if (!file) return;
-      void file.arrayBuffer().then((buf) => {
-        this.options.onLoadBytes?.(new Uint8Array(buf), file.name);
-      });
+      this.readAndEmitFile(file);
+    });
+
+    // Drag-and-drop `.dp3demo` / `.dm2` directly onto the replay scrubber bar
+    bar.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      bar.classList.add('dp3-rpl-drop-active');
+    });
+    bar.addEventListener('dragleave', () => {
+      bar.classList.remove('dp3-rpl-drop-active');
+    });
+    bar.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      bar.classList.remove('dp3-rpl-drop-active');
+      const file = ev.dataTransfer?.files?.[0];
+      if (file) {
+        this.readAndEmitFile(file);
+      }
     });
 
     exitBtn.addEventListener('click', () => {
@@ -509,10 +592,38 @@ export class ReplayUi {
     this.playBtnEl = playBtn;
     this.speedBtnEl = speedBtn;
     this.povBtnEl = povBtn;
+    this.camBtnEl = camBtn;
+    this.copyLinkBtnEl = copyLinkBtn;
     this.fileInputEl = fileInput;
     this.mounted = true;
 
     return bar;
+  }
+
+  /** Attaches drag-and-drop `.dp3demo`/`.dm2` loading onto any host element and returns a cleanup callback. */
+  attachDropTarget(el: HTMLElement): () => void {
+    const onDragOver = (ev: DragEvent) => {
+      if (!ev.dataTransfer?.types?.includes('Files')) return;
+      ev.preventDefault();
+    };
+    const onDrop = (ev: DragEvent) => {
+      const file = ev.dataTransfer?.files?.[0];
+      if (!file || !isSupportedDemoFilename(file.name)) return;
+      ev.preventDefault();
+      this.readAndEmitFile(file);
+    };
+    el.addEventListener('dragover', onDragOver);
+    el.addEventListener('drop', onDrop);
+    return () => {
+      el.removeEventListener('dragover', onDragOver);
+      el.removeEventListener('drop', onDrop);
+    };
+  }
+
+  private readAndEmitFile(file: File): void {
+    void file.arrayBuffer().then((buf) => {
+      this.options.onLoadBytes?.(new Uint8Array(buf), file.name);
+    });
   }
 
   show(): void {
@@ -559,6 +670,13 @@ export class ReplayUi {
         if (this.options.onExit) this.options.onExit();
         else this.hide();
       }
+    } else if (e.code === 'KeyC') {
+      e.preventDefault();
+      if (!e.repeat) {
+        this.player.cyclePovMode();
+        this.options.onScrub?.();
+        this.syncFromPlayer();
+      }
     } else if (e.code === 'BracketRight') {
       e.preventDefault();
       this.player.jumpToNextMarker();
@@ -584,7 +702,13 @@ export class ReplayUi {
 
     if (this.titleEl) {
       const mapLabel = st.mapName ? `${st.mapName.toUpperCase()} · ${st.mode.toUpperCase()}` : 'NO DEMO';
-      const titleText = demo?.header.isHighlight ? `HIGHLIGHT · ${mapLabel}` : `REPLAY · ${mapLabel}`;
+      const prefix =
+        demo?.header.sourceFormat === 'dm2'
+          ? 'DM2'
+          : demo?.header.isHighlight
+            ? 'HIGHLIGHT'
+            : 'REPLAY';
+      const titleText = `${prefix} · ${mapLabel}`;
       if (titleText !== this.lastTitleText) {
         this.lastTitleText = titleText;
         this.titleEl.textContent = titleText;
@@ -621,13 +745,30 @@ export class ReplayUi {
     }
 
     if (this.povBtnEl) {
+      const povPrefix = st.povMode === 'third_person' ? '3P' : 'POV';
       const povText =
         st.povMode === 'free'
           ? 'FREE CAM'
-          : `POV · ${st.povPlayerName || st.povPlayerId || 'NONE'}`;
+          : `${povPrefix} · ${st.povPlayerName || st.povPlayerId || 'NONE'}`;
       if (povText !== this.lastPovText) {
         this.lastPovText = povText;
         this.povBtnEl.textContent = povText;
+      }
+    }
+
+    if (this.camBtnEl) {
+      const camText = formatCameraModeLabel(st.povMode);
+      if (camText !== this.lastCamText) {
+        this.lastCamText = camText;
+        this.camBtnEl.textContent = camText;
+      }
+    }
+
+    if (this.copyLinkBtnEl) {
+      const canCopy = Boolean(this.options.onCopyLink) && isSafeShareableDemoFilename(demo?.header.sourceFilename);
+      if (canCopy !== this.lastCopyVisible) {
+        this.lastCopyVisible = canCopy;
+        this.copyLinkBtnEl.style.display = canCopy ? 'inline-flex' : 'none';
       }
     }
 
@@ -688,7 +829,10 @@ export class ReplayUi {
     this.playBtnEl = null;
     this.speedBtnEl = null;
     this.povBtnEl = null;
+    this.camBtnEl = null;
+    this.copyLinkBtnEl = null;
     this.fileInputEl = null;
+    this.lastCopyVisible = null;
     this.lastMarkerDemoRef = null;
     this.mounted = false;
   }

@@ -63,6 +63,10 @@ export const DEFAULT_KEYBINDS: Readonly<Record<string, string>> = Object.freeze(
   f9: 'screenshot',
   f10: 'toggle_cleanhud',
 
+  // Pure DP2 text chat ([Y] All / [U] Team)
+  y: 'messagemode',
+  u: 'messagemode2',
+
   // Scoreboard, menu & drop-down console
   tab: '+scores',
   m: 'togglemenu',

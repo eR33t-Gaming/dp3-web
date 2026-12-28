@@ -1,5 +1,8 @@
 import { BotDirector } from '@dp3/bots';
 import {
+  BreakableShatterEvent,
+  ChatMessageEvent,
+  DropItemKind,
   GameMode,
   GrenadeEvent,
   MatchWorld,
@@ -11,10 +14,15 @@ import {
   ShotEvent,
   SpectateMode,
   SplatEvent,
+  TeamId,
   WorldSnapshot,
   encodeBinarySnapshot,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
+
+const CHAT_MAX_LEN = 140;
+const CHAT_RATE_LIMIT_MAX = 5;
+const CHAT_RATE_LIMIT_WINDOW_MS = 4000;
 
 export interface ClientConnection {
   id: string;
@@ -32,8 +40,11 @@ export class GameRoom {
   world: MatchWorld;
   bots: BotDirector;
   readonly clients = new Map<string, ClientConnection>();
+  private readonly createdAtMs = Date.now();
   private lastTickTimeMs = Date.now();
   private accumulatorMs = 0;
+  private nextChatId = 1;
+  private readonly chatTimestamps = new Map<string, number[]>();
 
   constructor(
     id: string,
@@ -65,42 +76,95 @@ export class GameRoom {
     return this.world.getSummary(this.maxPlayers);
   }
 
+  private getActiveTeamStats(): {
+    activeTotal: number;
+    activeHumans: number;
+    teamCounts: [number, number, number, number, number];
+    botCounts: [number, number, number, number, number];
+  } {
+    const teamCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    const botCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    let activeTotal = 0;
+    let activeHumans = 0;
+    for (const p of this.world.players.values()) {
+      if (p.isSpectator || p.manualSpectate) continue;
+      activeTotal++;
+      teamCounts[p.team]++;
+      if (p.isBot) botCounts[p.team]++;
+      else activeHumans++;
+    }
+    return { activeTotal, activeHumans, teamCounts, botCounts };
+  }
+
   /**
-   * Always keeps the room alive at target roster size (e.g. 4v4 = 8, or 1v1/2v2 in duel):
+   * Always keeps the room alive at target roster size (e.g. 4v4 = 8 on 2-team,
+   * 2v2v2v2 = 8 on 4-team maps like castle1/midnight/propaint1, or 1v1/2v2 in duel):
    * - As humans join, bots retire cleanly one-for-one until pure humans.
-   * - As humans leave, bots smoothly backfill so nobody plays an empty server!
+   * - As humans leave or move to voluntary spectator, bots smoothly backfill!
+   * - After team switches, bots rebalance evenly across all active teams!
    */
   rebalanceBots(): void {
+    const numTeams = this.world.activeTeamCount;
+    const initial = this.getActiveTeamStats();
     const targetTotal =
       this.world.mode === 'duel'
         ? Math.max(
             2,
             Math.min(
               4,
-              this.clients.size <= 1
+              initial.activeHumans <= 1
                 ? 2
-                : this.clients.size % 2 === 0
-                  ? this.clients.size
-                  : this.clients.size + 1,
+                : initial.activeHumans % 2 === 0
+                  ? initial.activeHumans
+                  : initial.activeHumans + 1,
             ),
           )
         : this.maxPlayers;
 
-    while (this.world.players.size > targetTotal) {
-      let t1 = 0;
-      let t2 = 0;
-      for (const p of this.world.players.values()) {
-        if (p.team === 1) t1++;
-        else t2++;
+    // 1. Trim excess active bots from heaviest active team
+    let stats = initial;
+    while (stats.activeTotal > targetTotal) {
+      let heaviest: TeamId | undefined;
+      let maxCount = -1;
+      for (let t = 1 as TeamId; t <= numTeams; t = (t + 1) as TeamId) {
+        if (stats.botCounts[t] > 0 && stats.teamCounts[t] > maxCount) {
+          maxCount = stats.teamCounts[t];
+          heaviest = t;
+        }
       }
-      const heavier: 1 | 2 = t1 >= t2 ? 1 : 2;
-      if (!this.world.retireOneBot(heavier)) break;
+      if (!heaviest || !this.world.retireOneBot(heaviest)) break;
+      stats = this.getActiveTeamStats();
     }
 
-    while (this.world.players.size < targetTotal) {
+    // 2. Backfill bots onto lightest active teams across 1..activeTeamCount
+    while (stats.activeTotal < targetTotal) {
       const team = this.world.chooseBalancedTeam();
       const botId = `bot_${this.id}_${Math.random().toString(36).slice(2, 8)}`;
       this.world.addPlayer(botId, this.bots.nextBotCallsign(), true, team);
+      stats = this.getActiveTeamStats();
+    }
+
+    // 3. Rebalance bots between active teams if team counts skew by >= 2 after a team switch
+    for (let guard = 0; guard < this.maxPlayers; guard++) {
+      let heaviestWithBot: TeamId | undefined;
+      let maxCount = -1;
+      let lightest: TeamId = 1;
+      let minCount = Infinity;
+      for (let t = 1 as TeamId; t <= numTeams; t = (t + 1) as TeamId) {
+        if (stats.teamCounts[t] < minCount) {
+          minCount = stats.teamCounts[t];
+          lightest = t;
+        }
+        if (stats.botCounts[t] > 0 && stats.teamCounts[t] > maxCount) {
+          maxCount = stats.teamCounts[t];
+          heaviestWithBot = t;
+        }
+      }
+      if (!heaviestWithBot || maxCount - minCount < 2) break;
+      if (!this.world.retireOneBot(heaviestWithBot)) break;
+      const botId = `bot_${this.id}_${Math.random().toString(36).slice(2, 8)}`;
+      this.world.addPlayer(botId, this.bots.nextBotCallsign(), true, lightest);
+      stats = this.getActiveTeamStats();
     }
   }
 
@@ -115,12 +179,125 @@ export class GameRoom {
 
   removeHuman(playerId: string): void {
     this.clients.delete(playerId);
+    this.chatTimestamps.delete(playerId);
     this.world.removePlayer(playerId);
     this.rebalanceBots();
   }
 
   handleInput(playerId: string, input: PlayerInputPacket): void {
     this.world.applyHumanInput(playerId, input);
+  }
+
+  /**
+   * Sanitizes, rate-limits (5 msgs / 4000ms rolling window), and routes in-game text chat.
+   * - `scope === 'team'` routes STRICTLY to same-team clients (or other spectators if sender is spectating).
+   * - `scope === 'all'` broadcasts to all clients in the room.
+   */
+  handleChat(
+    playerId: string,
+    scope: 'all' | 'team',
+    rawText: string,
+    nowMs?: number,
+  ): ChatMessageEvent | null {
+    const sender = this.world.players.get(playerId);
+    if (!sender) return null;
+
+    const sanitized = rawText
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, CHAT_MAX_LEN);
+    if (sanitized.length === 0) return null;
+
+    const now = nowMs ?? Math.max(Date.now() - this.createdAtMs, this.world.serverTimeMs);
+    let recent = this.chatTimestamps.get(playerId);
+    if (!recent) {
+      recent = [];
+      this.chatTimestamps.set(playerId, recent);
+    }
+    // Prune timestamps outside the rolling 4000ms window
+    let keepFrom = 0;
+    while (keepFrom < recent.length && now - recent[keepFrom] >= CHAT_RATE_LIMIT_WINDOW_MS) {
+      keepFrom++;
+    }
+    if (keepFrom > 0) {
+      recent.splice(0, keepFrom);
+    }
+
+    if (recent.length >= CHAT_RATE_LIMIT_MAX) {
+      const senderConn = this.clients.get(playerId);
+      if (senderConn) {
+        senderConn.send({
+          type: 'chat',
+          event: {
+            id: this.nextChatId++,
+            senderId: 'system',
+            senderName: 'System',
+            team: 0,
+            teamColor: 'neutral',
+            scope: 'system',
+            text: 'Chat rate-limited. Slow down.',
+            timeMs: this.world.serverTimeMs,
+          },
+        });
+      }
+      return null;
+    }
+    recent.push(now);
+
+    const senderIsSpec = Boolean(sender.isSpectator || sender.manualSpectate);
+    const safeScope: 'all' | 'team' = scope === 'team' ? 'team' : 'all';
+    const event: ChatMessageEvent = {
+      id: this.nextChatId++,
+      senderId: sender.id,
+      senderName: sender.name,
+      team: senderIsSpec ? 0 : sender.team,
+      teamColor: senderIsSpec ? 'neutral' : this.world.getTeamColorFor(sender.team),
+      scope: safeScope,
+      text: sanitized,
+      timeMs: this.world.serverTimeMs,
+    };
+
+    const msg: ServerMessage = { type: 'chat', event };
+    const jsonStr = JSON.stringify(msg);
+    for (const [cid, client] of this.clients.entries()) {
+      if (safeScope === 'team') {
+        const recip = this.world.players.get(cid);
+        if (!recip) continue;
+        const recipIsSpec = Boolean(recip.isSpectator || recip.manualSpectate);
+        if (senderIsSpec) {
+          if (!recipIsSpec) continue;
+        } else {
+          if (recipIsSpec || recip.team !== sender.team) continue;
+        }
+      }
+      if (client.sendRawJson) client.sendRawJson(jsonStr);
+      else client.send(msg);
+    }
+
+    return event;
+  }
+
+  joinTeam(playerId: string, team: 0 | TeamId | 'auto'): boolean {
+    const changed = this.world.joinTeam(playerId, team);
+    if (changed) {
+      this.rebalanceBots();
+    }
+    return changed;
+  }
+
+  switchTeam(playerId: string): void {
+    this.world.switchTeam(playerId);
+    this.rebalanceBots();
+  }
+
+  dropItem(playerId: string, kind: DropItemKind): boolean {
+    return this.world.dropItem(playerId, kind);
+  }
+
+  emptyCo2(playerId: string): boolean {
+    return this.world.emptyCo2(playerId);
   }
 
   updateSettings(partial: Partial<RoomSettings>): RoomSettings {
@@ -144,6 +321,7 @@ export class GameRoom {
 
   setSpectateMode(playerId: string, mode?: SpectateMode): void {
     this.world.setSpectateMode(playerId, mode);
+    this.rebalanceBots();
   }
 
   broadcastMeta(allRooms: RoomSummary[]): void {
@@ -195,13 +373,22 @@ export class GameRoom {
     const prevSettings = { ...this.world.settings };
     const existingHumans = [...this.world.players.values()]
       .filter((p) => !p.isBot)
-      .map((p) => ({ id: p.id, name: p.name, team: p.team }));
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        team: p.team,
+        isSpectator: Boolean(p.isSpectator || p.manualSpectate),
+      }));
 
     this.world = new MatchWorld(this.id, this.name, nextMap, nextMode, prevSettings);
     this.world.setMapPool(this.maps.listCatalog());
     this.bots = new BotDirector(this.world);
     for (const h of existingHumans) {
-      this.world.addPlayer(h.id, h.name, false, h.team);
+      const validTeam = h.team <= this.world.activeTeamCount ? h.team : undefined;
+      this.world.addPlayer(h.id, h.name, false, validTeam);
+      if (h.isSpectator) {
+        this.world.joinTeam(h.id, 0);
+      }
     }
     for (const c of this.clients.values()) {
       c.lastSentMetaVersion = 0;
@@ -223,14 +410,16 @@ export class GameRoom {
     const accumulatedSplats: SplatEvent[] = [];
     const accumulatedGrenadeEvents: GrenadeEvent[] = [];
     const accumulatedShotEvents: ShotEvent[] = [];
+    const accumulatedShatterEvents: BreakableShatterEvent[] = [];
     let stepped = false;
 
     while (this.accumulatorMs >= stepMs) {
       this.bots.updateBots();
-      const { tickSplats, tickGrenadeEvents, tickShotEvents } = this.world.step();
+      const { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents } = this.world.step();
       if (tickSplats.length > 0) accumulatedSplats.push(...tickSplats);
       if (tickGrenadeEvents.length > 0) accumulatedGrenadeEvents.push(...tickGrenadeEvents);
       if (tickShotEvents.length > 0) accumulatedShotEvents.push(...tickShotEvents);
+      if (tickShatterEvents.length > 0) accumulatedShatterEvents.push(...tickShatterEvents);
       this.accumulatorMs -= stepMs;
       stepped = true;
 
@@ -239,6 +428,7 @@ export class GameRoom {
         accumulatedSplats.length = 0;
         accumulatedGrenadeEvents.length = 0;
         accumulatedShotEvents.length = 0;
+        accumulatedShatterEvents.length = 0;
         break;
       }
     }
@@ -257,7 +447,8 @@ export class GameRoom {
       (this.world.tick % 2 === 0 ||
         accumulatedSplats.length > 0 ||
         accumulatedGrenadeEvents.length > 0 ||
-        accumulatedShotEvents.length > 0);
+        accumulatedShotEvents.length > 0 ||
+        accumulatedShatterEvents.length > 0);
     if (!hasBinaryClient && !sendJsonThisTick) return null;
 
     const snap = this.world.buildSnapshot(
@@ -265,13 +456,14 @@ export class GameRoom {
       accumulatedSplats,
       accumulatedGrenadeEvents,
       accumulatedShotEvents,
+      accumulatedShatterEvents,
     );
     const combinedMetaVersion = this.world.metaVersion * 100000 + roomsVersion;
 
-    // 1. FULL 64Hz ZERO-GC BINARY BROADCAST (encoded ONCE for all binary clients in room!)
+    // 1. FULL 64Hz BINARY BROADCAST (encoded ONCE per room tick as an immutable slice safe for async ws.send queues!)
     if (hasBinaryClient) {
       let cachedMetaStr: string | null = null;
-      const binBytes = encodeBinarySnapshot(snap, this.world.playerIdToSlot, false);
+      const binBytes = encodeBinarySnapshot(snap, this.world.playerIdToSlot, true);
       for (const client of this.clients.values()) {
         if (!client.binary || !client.sendBinary) continue;
         if (client.lastSentMetaVersion !== combinedMetaVersion) {

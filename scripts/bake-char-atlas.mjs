@@ -66,6 +66,20 @@ const WEAPON_SPECS = [
   { id: 'vm68', albedo: 'models/weapons/g_vm68/skin.png', normal: 'models/weapons/g_vm68/skin_n.png' },
 ];
 
+// First-person `models/weapons/v_*` viewmodel skins (including remastered `v_pgp` TGA set)
+const VIEWMODEL_SPECS = [
+  { id: 'autococker', albedo: 'models/weapons/v_autoc/skin.png', normal: 'models/weapons/v_autoc/skin_n.png' },
+  { id: 'automag', albedo: 'models/weapons/v_autom/skin.png', normal: 'models/weapons/v_autom/skin_n.png' },
+  { id: 'carbine', albedo: 'models/weapons/v_68carbine/skin.png', normal: 'models/weapons/v_68carbine/skin_n.png' },
+  { id: 'spyder', albedo: 'models/weapons/v_spyder/skin.png', normal: 'models/weapons/v_spyder/skin_n.png' },
+  { id: 'stingray', albedo: 'models/weapons/v_sting/skin.png', normal: 'models/weapons/v_sting/skin_n.png' },
+  { id: 'trracer', albedo: 'models/weapons/v_trrac/skin.png', normal: 'models/weapons/v_trrac/skin_n.png' },
+  { id: 'vm68', albedo: 'models/weapons/v_vm68/skin.png', normal: 'models/weapons/v_vm68/skin_n.png' },
+  { id: 'pgp_body', albedo: 'models/weapons/v_pgp/dp3_body_base.tga', normal: 'models/weapons/v_pgp/dp3_body_normal.tga' },
+  { id: 'pgp_hand', albedo: 'models/weapons/v_pgp/dp3_hand_base.tga', normal: 'models/weapons/v_pgp/dp3_hand_normal.tga' },
+  { id: 'pgp_pump', albedo: 'models/weapons/v_pgp/dp3_pump_base.tga', normal: 'models/weapons/v_pgp/dp3_pump_normal.tga' },
+];
+
 function parseArgs(argv) {
   const opts = {
     pball: null,
@@ -284,6 +298,12 @@ function renormalizeNormalsToRgb24(rgba, pixelCount) {
   return out;
 }
 
+function averageAlpha(rgba, pixelCount) {
+  let sum = 0;
+  for (let i = 0; i < pixelCount; i++) sum += rgba[(i << 2) + 3];
+  return Number((sum / (Math.max(1, pixelCount) * 255)).toFixed(3));
+}
+
 function rgbaToOpaqueRgb24(rgba, pixelCount) {
   const out = new Uint8Array(pixelCount * 3);
   for (let i = 0; i < pixelCount; i++) {
@@ -420,7 +440,9 @@ async function main() {
   }
 
   const outWeaponsDir = path.join(opts.out, 'weapons');
+  const outViewmodelsDir = path.join(opts.out, 'viewmodels');
   fs.mkdirSync(outWeaponsDir, { recursive: true });
+  fs.mkdirSync(outViewmodelsDir, { recursive: true });
 
   // Measure raw input PNG footprint (all 4 teams * 6 kit parts * albedo+normal + 8 weapon skin pairs)
   const playersMaleDir = path.join(pballDir, 'players', 'male');
@@ -506,6 +528,42 @@ async function main() {
   const atlasNormalBytes = fs.statSync(normalPath).size;
   const bakedAtlasBytes = atlasAlbedoBytes + atlasMaskRoughBytes + atlasNormalBytes;
 
+  // Bake neutral 7th `tris.iqm` mesh (`default_face.png` + `default_face_n.png`) at exact 1:2 aspect (256x512)
+  let rawFaceBytes = 0;
+  let bakedFaceBytes = 0;
+  let faceEntry = null;
+  const faceSrc = path.join(playersMaleDir, 'default_face.png');
+  const faceNormSrc = path.join(playersMaleDir, 'default_face_n.png');
+  if (fs.existsSync(faceSrc)) {
+    rawFaceBytes += fs.statSync(faceSrc).size;
+    if (fs.existsSync(faceNormSrc)) rawFaceBytes += fs.statSync(faceNormSrc).size;
+    const faceW = 256;
+    const faceH = 512;
+    const faceRgba = decodeImageRgba(faceSrc, faceW, faceH);
+    const faceRgb = rgbaToOpaqueRgb24(faceRgba, faceW * faceH);
+    const faceOut = path.join(opts.out, 'face_albedo.webp');
+    await encodeWebpRgb(faceRgb, faceW, faceH, faceOut, opts.albedoQuality, 'rgb24');
+    bakedFaceBytes += fs.statSync(faceOut).size;
+
+    faceEntry = {
+      width: faceW,
+      height: faceH,
+      albedo: 'face_albedo.webp',
+      roughness: averageAlpha(faceRgba, faceW * faceH),
+      metalness: 0,
+    };
+
+    if (fs.existsSync(faceNormSrc)) {
+      const fnRgba = decodeImageRgba(faceNormSrc, faceW, faceH);
+      const fnRgb = renormalizeNormalsToRgb24(fnRgba, faceW * faceH);
+      const fnOut = path.join(opts.out, 'face_normal.webp');
+      await encodeWebpRgb(fnRgb, faceW, faceH, fnOut, opts.normalQuality, 'rgb24');
+      bakedFaceBytes += fs.statSync(fnOut).size;
+      faceEntry.normal = 'face_normal.webp';
+      faceEntry.metalness = averageAlpha(fnRgba, faceW * faceH);
+    }
+  }
+
   // Transcode all 8 weapon skins into crisp 512px (aspect-preserving) WebP albedo + normal pairs
   let rawWeaponPngBytes = 0;
   let bakedWeaponsBytes = 0;
@@ -564,8 +622,55 @@ async function main() {
     weaponEntries[w.id] = wEntry;
   }
 
-  const rawTotalBytes = rawPlayerPngBytes + rawWeaponPngBytes;
-  const bakedTotalBytes = bakedAtlasBytes + bakedWeaponsBytes;
+  // Transcode all 10 first-person `v_*` viewmodel skins (including remastered `v_pgp` TGA trio)
+  let rawViewmodelsBytes = 0;
+  let bakedViewmodelsBytes = 0;
+  const viewmodelEntries = {};
+
+  for (const vm of VIEWMODEL_SPECS) {
+    const srcAlbedo = path.join(pballDir, vm.albedo);
+    const srcNormal = path.join(pballDir, vm.normal);
+    if (!fs.existsSync(srcAlbedo)) continue;
+
+    rawViewmodelsBytes += fs.statSync(srcAlbedo).size;
+    if (fs.existsSync(srcNormal)) rawViewmodelsBytes += fs.statSync(srcNormal).size;
+
+    const dims = probeDimensions(srcAlbedo);
+    const scale = Math.min(1, opts.weaponSize / Math.max(dims.width, dims.height));
+    const dstW = Math.max(64, Math.round((dims.width * scale) / 4) * 4);
+    const dstH = Math.max(64, Math.round((dims.height * scale) / 4) * 4);
+
+    const albRgba = decodeImageRgba(srcAlbedo, dstW, dstH);
+    const albRgb = rgbaToOpaqueRgb24(albRgba, dstW * dstH);
+    const outAlbRel = `viewmodels/${vm.id}_albedo.webp`;
+    const outAlbPath = path.join(opts.out, outAlbRel);
+    await encodeWebpRgb(albRgb, dstW, dstH, outAlbPath, opts.weaponAlbedoQuality, 'rgb24');
+    bakedViewmodelsBytes += fs.statSync(outAlbPath).size;
+
+    const vmEntry = {
+      width: dstW,
+      height: dstH,
+      albedo: outAlbRel,
+      roughness: averageAlpha(albRgba, dstW * dstH),
+      metalness: 0,
+    };
+
+    if (fs.existsSync(srcNormal)) {
+      const nRgba = decodeImageRgba(srcNormal, dstW, dstH);
+      const nRgb = renormalizeNormalsToRgb24(nRgba, dstW * dstH);
+      const outNormRel = `viewmodels/${vm.id}_normal.webp`;
+      const outNormPath = path.join(opts.out, outNormRel);
+      await encodeWebpRgb(nRgb, dstW, dstH, outNormPath, opts.weaponNormalQuality, 'rgb24');
+      bakedViewmodelsBytes += fs.statSync(outNormPath).size;
+      vmEntry.normal = outNormRel;
+      vmEntry.metalness = averageAlpha(nRgba, dstW * dstH);
+    }
+
+    viewmodelEntries[vm.id] = vmEntry;
+  }
+
+  const rawTotalBytes = rawPlayerPngBytes + rawFaceBytes + rawWeaponPngBytes + rawViewmodelsBytes;
+  const bakedTotalBytes = bakedAtlasBytes + bakedFaceBytes + bakedWeaponsBytes + bakedViewmodelsBytes;
   const compressionRatio = bakedTotalBytes > 0 ? Number((rawTotalBytes / bakedTotalBytes).toFixed(1)) : 0;
 
   const manifest = {
@@ -585,13 +690,19 @@ async function main() {
       },
       parts: partEntries,
     },
+    ...(faceEntry ? { face: faceEntry } : {}),
     weapons: weaponEntries,
+    viewmodels: viewmodelEntries,
     stats: {
       rawPlayerPngBytes,
+      rawFaceBytes,
       rawWeaponPngBytes,
+      rawViewmodelsBytes,
       rawTotalBytes,
       bakedAtlasBytes,
+      bakedFaceBytes,
       bakedWeaponsBytes,
+      bakedViewmodelsBytes,
       bakedTotalBytes,
       compressionRatio,
     },
@@ -606,8 +717,16 @@ async function main() {
   console.log(
     `[bake-char-atlas] Athlete atlas: albedo=${(atlasAlbedoBytes / 1024).toFixed(1)}KB, maskRough=${(atlasMaskRoughBytes / 1024).toFixed(1)}KB, normal=${(atlasNormalBytes / 1024).toFixed(1)}KB (subtotal ${(bakedAtlasBytes / 1024).toFixed(1)}KB vs ${(rawPlayerPngBytes / 1048576).toFixed(2)}MB raw PNGs)`,
   );
+  if (faceEntry) {
+    console.log(
+      `[bake-char-atlas] Athlete face (tris.iqm mesh[4]): ${(bakedFaceBytes / 1024).toFixed(1)}KB vs ${(rawFaceBytes / 1048576).toFixed(2)}MB raw PNGs`,
+    );
+  }
   console.log(
-    `[bake-char-atlas] Weapons (8 markers): ${(bakedWeaponsBytes / 1024).toFixed(1)}KB vs ${(rawWeaponPngBytes / 1048576).toFixed(2)}MB raw PNGs`,
+    `[bake-char-atlas] Weapons (8 g_* markers): ${(bakedWeaponsBytes / 1024).toFixed(1)}KB vs ${(rawWeaponPngBytes / 1048576).toFixed(2)}MB raw PNGs`,
+  );
+  console.log(
+    `[bake-char-atlas] Viewmodels (${Object.keys(viewmodelEntries).length} v_* skins): ${(bakedViewmodelsBytes / 1024).toFixed(1)}KB vs ${(rawViewmodelsBytes / 1048576).toFixed(2)}MB raw PNG/TGAs`,
   );
   console.log(
     `[bake-char-atlas] TOTAL in ${elapsedSec}s: ${(rawTotalBytes / 1048576).toFixed(2)}MB -> ${(bakedTotalBytes / 1024).toFixed(1)}KB (${compressionRatio}x smaller!) -> ${manifestPath}`,

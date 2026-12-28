@@ -1135,8 +1135,8 @@ describe('Round 6 Lane G — Exact-DP2 Gameplay & Codec Parity Guardrails', () =
     const bin = encodeBinarySnapshot(snap, world.playerIdToSlot, true);
     const jsonBytes = Buffer.byteLength(JSON.stringify({ type: 'snapshot', snapshot: snap }), 'utf8');
 
-    // 26B header + 8 * 37B players + 2 * 16B flags = 354B when quiet (0B smoke/plats/shots!)
-    expect(bin.byteLength).toBe(354);
+    // Wave 2 compact layout: 40B header + 8 * 41B players + 2 * 16B flags = 400B when quiet (0B optional tails!)
+    expect(bin.byteLength).toBe(400);
     expect(bin.byteLength).toBeLessThan(jsonBytes / 8);
   });
 });

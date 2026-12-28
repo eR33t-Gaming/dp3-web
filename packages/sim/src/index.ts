@@ -1,3 +1,11 @@
+export { DEFAULT_TEAM_COLORS, getTeamColor, isTeamId } from '@dp3/bsp';
+export type {
+  BreakableMaterial,
+  TeamAliveMap,
+  TeamColorsMap,
+  TeamId,
+  TeamScoresMap,
+} from '@dp3/bsp';
 export * from './presets.js';
 export * from './markers.js';
 export * from './mapDynamics.js';

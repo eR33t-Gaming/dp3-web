@@ -44,6 +44,8 @@ const EXPECTED_REPLAY_FILES = [
   'demoRecorder.ts',
   'demoPlayer.ts',
   'replayUi.ts',
+  'dm2Parser.ts',
+  'dm2Converter.ts',
   'index.ts',
 ];
 

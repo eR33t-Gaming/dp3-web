@@ -1,10 +1,15 @@
 import {
+  BreakableMaterial,
   BspBaseZone,
+  BspBreakableEntity,
   BspBrush,
   BspBrushSide,
+  BspDoorEntity,
   BspEntity,
   BspFace,
   BspFlagPoint,
+  BspFuncModelEntity,
+  BspIntermissionPoint,
   BspMapData,
   BspPickupPoint,
   BspPlane,
@@ -18,10 +23,15 @@ import {
   CONTENTS_WINDOW,
   SURF_NODRAW,
   SURF_SKY,
+  SURF_TRANS33,
+  SURF_TRANS66,
   SURF_WARP,
   SpawnLoadout,
   TeamColor,
+  TeamColorsMap,
+  TeamId,
   Vec3,
+  isTeamId,
 } from './types.js';
 
 const IBSP_MAGIC = 0x50534249; // 'IBSP' little-endian
@@ -76,6 +86,25 @@ function cleanQ2Message(raw: string): string {
     .trim();
 }
 
+const DEG2RAD = Math.PI / 180;
+
+function getProp(props: Record<string, string>, key: string): string | undefined {
+  if (key in props) return props[key];
+  const lower = key.toLowerCase();
+  for (const [pk, pv] of Object.entries(props)) {
+    if (pk.toLowerCase() === lower) return pv;
+  }
+  return undefined;
+}
+
+function parseFiniteNum(str: string | undefined): number | undefined {
+  if (str === undefined) return undefined;
+  const trimmed = str.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function parseVec3(str: string | undefined): Vec3 | undefined {
   if (!str) return undefined;
   const parts = str.trim().split(/\s+/).map(Number);
@@ -83,10 +112,172 @@ function parseVec3(str: string | undefined): Vec3 | undefined {
   return [parts[0], parts[1], parts[2]];
 }
 
-function normalizeTeamColor(raw: string | undefined, fallback: TeamColor): TeamColor {
+function parseValidTeamColor(raw: string | undefined): TeamColor | undefined {
   const v = (raw ?? '').trim().toLowerCase();
   if (v === 'red' || v === 'blue' || v === 'purple' || v === 'yellow') return v;
-  return fallback;
+  return undefined;
+}
+
+function normalizeTeamColor(raw: string | undefined, fallback: TeamColor): TeamColor {
+  return parseValidTeamColor(raw) ?? fallback;
+}
+
+function pickUnusedTeamColor(
+  preferred: readonly TeamColor[],
+  used: ReadonlySet<TeamColor>,
+): TeamColor {
+  for (const c of preferred) {
+    if (!used.has(c)) return c;
+  }
+  return preferred[0];
+}
+
+function resolveDoorMoveDir(ent: BspEntity): Vec3 {
+  const anglesRaw = getProp(ent.properties, 'angles');
+  const angles = parseVec3(anglesRaw);
+  if (angles) {
+    const [pitch, yaw, roll] = angles;
+    if (pitch === 0 && yaw === -1 && roll === 0) return [0, 0, 1];
+    if (pitch === 0 && yaw === -2 && roll === 0) return [0, 0, -1];
+    const pitchRad = pitch * DEG2RAD;
+    const yawRad = yaw * DEG2RAD;
+    const cp = Math.cos(pitchRad);
+    const sp = Math.sin(pitchRad);
+    const cy = Math.cos(yawRad);
+    const sy = Math.sin(yawRad);
+    const rawX = cp * cy;
+    const rawY = cp * sy;
+    const rawZ = -sp;
+    const len = Math.hypot(rawX, rawY, rawZ);
+    if (len > 1e-6) {
+      const dx = rawX / len;
+      const dy = rawY / len;
+      const dz = rawZ / len;
+      return [
+        Math.abs(dx) < 1e-6 ? 0 : dx,
+        Math.abs(dy) < 1e-6 ? 0 : dy,
+        Math.abs(dz) < 1e-6 ? 0 : dz,
+      ];
+    }
+  }
+
+  const angle = ent.angle ?? parseFiniteNum(getProp(ent.properties, 'angle'));
+  if (angle === -1) return [0, 0, 1];
+  if (angle === -2) return [0, 0, -1];
+  if (angle !== undefined && Number.isFinite(angle)) {
+    const rad = angle * DEG2RAD;
+    const dx = Math.cos(rad);
+    const dy = Math.sin(rad);
+    return [Math.abs(dx) < 1e-6 ? 0 : dx, Math.abs(dy) < 1e-6 ? 0 : dy, 0];
+  }
+
+  return [1, 0, 0];
+}
+
+function matchBreakableMaterialKeyword(text: string): BreakableMaterial | undefined {
+  const v = text.toLowerCase();
+  if (/(glass|window)/.test(v)) return 'glass';
+  if (/(crate|box)/.test(v)) return 'crate';
+  if (/(wood|plank|barrel)/.test(v)) return 'wood';
+  if (/(metal|steel|iron|vent)/.test(v)) return 'metal';
+  if (/(stone|brick|rock|concrete)/.test(v)) return 'stone';
+  return undefined;
+}
+
+function inferBreakableMaterial(
+  texture: string,
+  props: Record<string, string>,
+  hasTransparentFace: boolean,
+): BreakableMaterial {
+  const matProp = getProp(props, 'material')?.trim().toLowerCase();
+  if (matProp) {
+    if (
+      matProp === 'glass' ||
+      matProp === 'crate' ||
+      matProp === 'wood' ||
+      matProp === 'metal' ||
+      matProp === 'stone' ||
+      matProp === 'default'
+    ) {
+      return matProp;
+    }
+    const kw = matchBreakableMaterialKeyword(matProp);
+    if (kw) return kw;
+    // Classic Half-Life / Q2 numeric func_breakable material codes
+    if (matProp === '0' || matProp === '7') return 'glass';
+    if (matProp === '1') return 'wood';
+    if (matProp === '2' || matProp === '6') return 'metal';
+    if (matProp === '4' || matProp === '8') return 'stone';
+  }
+
+  const fromTex = matchBreakableMaterialKeyword(texture);
+  if (fromTex) return fromTex;
+
+  const extra = `${getProp(props, 'type') ?? ''} ${getProp(props, 'targetname') ?? ''}`.trim();
+  if (extra) {
+    const fromExtra = matchBreakableMaterialKeyword(extra);
+    if (fromExtra) return fromExtra;
+  }
+
+  if (hasTransparentFace) return 'glass';
+  return 'default';
+}
+
+function resolveSubmodelPrimarySurface(
+  sm: BspSubModel,
+  view: DataView,
+  faceLump: LumpDir,
+  texInfos: BspTexInfo[],
+): { texture: string; hasTransparentFace: boolean } {
+  const counts = new Map<string, number>();
+  let hasTransparentFace = false;
+  const endFace = sm.firstFace + sm.numFaces;
+  for (let fi = sm.firstFace; fi < endFace; fi++) {
+    const off = faceLump.offset + fi * 20;
+    if (off < faceLump.offset || off + 20 > faceLump.offset + faceLump.length) continue;
+    const texInfoIdx = view.getInt16(off + 10, true);
+    const ti = texInfos[texInfoIdx];
+    if (!ti) continue;
+    if ((ti.flags & (SURF_SKY | SURF_NODRAW)) !== 0) continue;
+    if (/^e1u1\/trigger|common\/|clip|skip|hint|origin/i.test(ti.texture)) continue;
+    if ((ti.flags & (SURF_TRANS33 | SURF_TRANS66)) !== 0) {
+      hasTransparentFace = true;
+    }
+    if (ti.texture) {
+      counts.set(ti.texture, (counts.get(ti.texture) ?? 0) + 1);
+    }
+  }
+  let bestTex = 'default';
+  let bestCount = -1;
+  for (const [tex, count] of counts) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestTex = tex;
+    }
+  }
+  return { texture: bestTex, hasTransparentFace };
+}
+
+function resolveSubmodelWorldAabb(sm: BspSubModel, ent: BspEntity): { mins: Vec3; maxs: Vec3; origin: Vec3 } {
+  const ox = (sm.origin[0] ?? 0) + (ent.origin?.[0] ?? 0);
+  const oy = (sm.origin[1] ?? 0) + (ent.origin?.[1] ?? 0);
+  const oz = (sm.origin[2] ?? 0) + (ent.origin?.[2] ?? 0);
+  const mins: Vec3 = [
+    Math.min(sm.mins[0], sm.maxs[0]) + ox,
+    Math.min(sm.mins[1], sm.maxs[1]) + oy,
+    Math.min(sm.mins[2], sm.maxs[2]) + oz,
+  ];
+  const maxs: Vec3 = [
+    Math.max(sm.mins[0], sm.maxs[0]) + ox,
+    Math.max(sm.mins[1], sm.maxs[1]) + oy,
+    Math.max(sm.mins[2], sm.maxs[2]) + oz,
+  ];
+  const origin: Vec3 = [
+    (mins[0] + maxs[0]) * 0.5,
+    (mins[1] + maxs[1]) * 0.5,
+    (mins[2] + maxs[2]) * 0.5,
+  ];
+  return { mins, maxs, origin };
 }
 
 export function parseEntitiesText(text: string): BspEntity[] {
@@ -101,15 +292,16 @@ export function parseEntitiesText(text: string): BspEntity[] {
     while ((kvMatch = kvRe.exec(body)) !== null) {
       properties[kvMatch[1]] = kvMatch[2];
     }
-    const classname = properties.classname ?? '';
+    const classname = getProp(properties, 'classname') ?? '';
     if (!classname) continue;
 
-    const origin = parseVec3(properties.origin);
-    const angleNum = properties.angle !== undefined ? Number(properties.angle) : undefined;
-    const teamNum = properties.teamnumber !== undefined ? Number(properties.teamnumber) : undefined;
+    const origin = parseVec3(getProp(properties, 'origin'));
+    const angleNum = parseFiniteNum(getProp(properties, 'angle'));
+    const teamNum = parseFiniteNum(getProp(properties, 'teamnumber'));
     let modelIndex: number | undefined;
-    if (properties.model && properties.model.startsWith('*')) {
-      const idx = Number(properties.model.slice(1));
+    const modelProp = getProp(properties, 'model');
+    if (modelProp && modelProp.startsWith('*')) {
+      const idx = Number(modelProp.slice(1));
       if (Number.isInteger(idx) && idx > 0) modelIndex = idx;
     }
 
@@ -117,8 +309,8 @@ export function parseEntitiesText(text: string): BspEntity[] {
       classname,
       properties,
       origin,
-      angle: Number.isFinite(angleNum) ? angleNum : undefined,
-      teamnumber: Number.isInteger(teamNum) ? teamNum : undefined,
+      angle: angleNum,
+      teamnumber: teamNum !== undefined && Number.isInteger(teamNum) ? teamNum : undefined,
       modelIndex,
     });
   }
@@ -342,18 +534,17 @@ export function parseBsp(
   }
 
   // Determine which submodels are solid world geometry vs non-solid/dynamic entities
-  // (base triggers, trigger_*, func_door, func_plat):
-  // - Omit `func_door` since static BSP doors do not animate open (avoids sealing spawns on castle1/propaint1).
-  // - Omit `func_plat` so dynamic elevator physics (`MapDynamicsController`) & moving plat meshes never
-  //   double-collide or z-fight with a frozen top-position ghost brush. Both `map.submodels` & `map.entities`
-  //   retain all `func_plat` metadata intact.
+  // (base triggers, trigger_*, func_door, func_plat, func_breakable, func_explosive):
+  // - Omit `func_door`, `func_plat`, `func_breakable`, `func_explosive` so dynamic sim physics
+  //   (`MapDynamicsController`) & animated/breakable meshes never double-collide, trap spawns,
+  //   or z-fight with frozen static brushes. All metadata stays intact in `map.submodels`,
+  //   `map.entities`, `map.doors`, and `map.breakables`.
   const solidModelIndices = new Set<number>([0]);
   for (const ent of entities) {
     if (ent.modelIndex === undefined) continue;
     const cn = ent.classname.toLowerCase();
     if (
       cn === 'func_wall' ||
-      cn === 'func_explosive' ||
       cn === 'func_object' ||
       cn === 'func_rotating'
     ) {
@@ -555,25 +746,31 @@ export function parseBsp(
   }
 
   // Worldspawn metadata
-  const worldEnt = entities.find((e) => e.classname === 'worldspawn');
+  const worldEnt = entities.find((e) => e.classname.toLowerCase() === 'worldspawn');
   const wp = worldEnt?.properties ?? {};
-  const title = wp.message ? cleanQ2Message(wp.message) : mapName;
-  const sky = wp.sky ?? 'pbsky3';
-  const team1Color = normalizeTeamColor(wp.team1, 'red');
-  const team2Color = normalizeTeamColor(wp.team2, 'blue');
+  const rawMessage = getProp(wp, 'message');
+  const title = rawMessage ? cleanQ2Message(rawMessage) : mapName;
+  const sky = getProp(wp, 'sky') ?? 'pbsky3';
+  const maxTeamsProp = parseFiniteNum(getProp(wp, 'maxteams'));
+  const team1Color = normalizeTeamColor(getProp(wp, 'team1'), 'red');
+  const explicitTeam2 = parseValidTeamColor(getProp(wp, 'team2'));
+  const team2Color =
+    explicitTeam2 ??
+    pickUnusedTeamColor(['blue', 'red', 'yellow', 'purple'], new Set<TeamColor>([team1Color]));
 
   // Sun metadata from worldspawn if present
   let sunDir: Vec3 | undefined;
-  if (wp._sun_angle) {
-    const [yawDeg, pitchDeg] = wp._sun_angle.trim().split(/\s+/).map(Number);
+  const sunAngleProp = getProp(wp, '_sun_angle');
+  if (sunAngleProp) {
+    const [yawDeg, pitchDeg] = sunAngleProp.trim().split(/\s+/).map(Number);
     if (Number.isFinite(yawDeg) && Number.isFinite(pitchDeg)) {
       const y = (yawDeg * Math.PI) / 180;
       const p = (Math.abs(pitchDeg) * Math.PI) / 180;
       sunDir = [-Math.cos(p) * Math.cos(y), -Math.cos(p) * Math.sin(y), Math.sin(p)];
     }
   }
-  const sunColor = parseVec3(wp._sun_color) as [number, number, number] | undefined;
-  const ambientLight = wp._sun_ambient ? Number(wp._sun_ambient) : undefined;
+  const sunColor = parseVec3(getProp(wp, '_sun_color')) as [number, number, number] | undefined;
+  const ambientLight = parseFiniteNum(getProp(wp, '_sun_ambient'));
 
   // Spawns — Quake 2 / DP2 `info_player_*` entities sit at `floorZ + 24` (player mins.z = -24).
   // Use authentic Q2 small floor-lift (+2u default, probing clear Z offsets if needed) instead of a
@@ -622,20 +819,36 @@ export function parseBsp(
 
   const SPAWN_Z_CANDIDATES = [2, 1, 4, 6, 0, 8, -1, 12];
   const spawns: BspSpawnPoint[] = [];
-  const rawSpawns = entities.filter(
-    (e) =>
-      e.origin &&
-      (e.classname === 'info_player_deathmatch' ||
-        e.classname === 'info_player_start' ||
-        e.classname === 'info_player_team1' ||
-        e.classname === 'info_player_team2'),
-  );
+  const rawSpawns = entities.filter((e) => {
+    if (!e.origin) return false;
+    const cn = e.classname.toLowerCase();
+    return (
+      cn === 'info_player_deathmatch' ||
+      cn === 'info_player_start' ||
+      cn === 'info_player_team1' ||
+      cn === 'info_player_team2' ||
+      cn === 'info_player_team3' ||
+      cn === 'info_player_team4'
+    );
+  });
   for (const ent of rawSpawns) {
-    let team: 1 | 2 = 1;
-    if (ent.classname === 'info_player_team2' || ent.teamnumber === 2) team = 2;
-    else if (ent.classname === 'info_player_team1' || ent.teamnumber === 1) team = 1;
-    else if (ent.teamnumber && ent.teamnumber > 2) continue;
-    else if (spawns.length % 2 === 1) team = 2;
+    const cn = ent.classname.toLowerCase();
+    let team: TeamId = 1;
+    if (cn === 'info_player_team1') team = 1;
+    else if (cn === 'info_player_team2') team = 2;
+    else if (cn === 'info_player_team3') team = 3;
+    else if (cn === 'info_player_team4') team = 4;
+    else if (isTeamId(ent.teamnumber)) {
+      // Skip DP2 jail respawn markers tagged with teamnumber > 2 on explicit 2-team maps (e.g. `chamber`)
+      if (ent.teamnumber > 2 && maxTeamsProp === 2 && getProp(ent.properties, 'jail') === '1') {
+        continue;
+      }
+      team = ent.teamnumber;
+    } else if (ent.teamnumber !== undefined && ent.teamnumber > 4) {
+      continue;
+    } else if (spawns.length % 2 === 1) {
+      team = 2;
+    }
 
     const ox = ent.origin![0];
     const oy = ent.origin![1];
@@ -658,22 +871,30 @@ export function parseBsp(
     });
   }
 
-  // Flags (authentic DP2 `flag`, `item_score` as on castle1, or `item_flag_team*`)
+  // Flags (authentic DP2 `flag`, `item_score` as on castle1, or `item_flag_team1..4`)
   const flags: BspFlagPoint[] = [];
-  const flagEnts = entities.filter(
-    (e) =>
-      e.origin &&
-      (e.classname === 'flag' ||
-        e.classname === 'item_score' ||
-        e.classname === 'item_flag_team1' ||
-        e.classname === 'item_flag_team2'),
-  );
+  const flagEnts = entities.filter((e) => {
+    if (!e.origin) return false;
+    const cn = e.classname.toLowerCase();
+    return (
+      cn === 'flag' ||
+      cn === 'item_score' ||
+      cn === 'item_flag_team1' ||
+      cn === 'item_flag_team2' ||
+      cn === 'item_flag_team3' ||
+      cn === 'item_flag_team4'
+    );
+  });
   let flagSeq = 0;
   for (const ent of flagEnts) {
-    let team: 0 | 1 | 2 = 0;
-    if (ent.classname === 'item_flag_team1' || ent.teamnumber === 1) team = 1;
-    else if (ent.classname === 'item_flag_team2' || ent.teamnumber === 2) team = 2;
-    else if (ent.teamnumber && ent.teamnumber > 2) continue;
+    const cn = ent.classname.toLowerCase();
+    let team: 0 | TeamId = 0;
+    if (cn === 'item_flag_team1') team = 1;
+    else if (cn === 'item_flag_team2') team = 2;
+    else if (cn === 'item_flag_team3') team = 3;
+    else if (cn === 'item_flag_team4') team = 4;
+    else if (isTeamId(ent.teamnumber)) team = ent.teamnumber;
+    else if (ent.teamnumber !== undefined && ent.teamnumber > 4) continue;
     flags.push({
       id: `flag_${flagSeq++}`,
       origin: ent.origin!,
@@ -681,11 +902,12 @@ export function parseBsp(
     });
   }
 
-  // Bases (capture zones from `base` brush submodels)
+  // Bases (capture zones from `base` brush submodels for teams 1..4)
   const bases: BspBaseZone[] = [];
   for (const ent of entities) {
-    if (ent.classname !== 'base') continue;
-    const team: 1 | 2 = ent.teamnumber === 2 ? 2 : 1;
+    if (ent.classname.toLowerCase() !== 'base') continue;
+    if (ent.teamnumber !== undefined && ent.teamnumber > 4) continue;
+    const team: TeamId = isTeamId(ent.teamnumber) ? ent.teamnumber : 1;
     if (ent.modelIndex !== undefined && submodels[ent.modelIndex]) {
       const sm = submodels[ent.modelIndex];
       bases.push({
@@ -709,8 +931,36 @@ export function parseBsp(
     }
   }
 
-  // Synthesize base zones from team flags/spawns if map lacks explicit `base` brush models
-  for (const team of [1, 2] as const) {
+  // Auto-detect 2-team vs 4-team map from active spawns, flags, and base zones
+  const hasTeam34 =
+    spawns.some((s) => s.team === 3 || s.team === 4) ||
+    flags.some((f) => f.team === 3 || f.team === 4) ||
+    bases.some((b) => b.team === 3 || b.team === 4);
+  const activeTeamCount: 2 | 4 = hasTeam34 ? 4 : 2;
+  const activeTeams: readonly TeamId[] = activeTeamCount === 4 ? [1, 2, 3, 4] : [1, 2];
+
+  // Build teamColors ({ 1, 2 } on 2-team maps for full backward compatibility, { 1..4 } on 4-team maps)
+  let teamColors: TeamColorsMap;
+  if (activeTeamCount === 4) {
+    const used = new Set<TeamColor>([team1Color, team2Color]);
+    const raw3 = parseValidTeamColor(getProp(wp, 'team3'));
+    const team3Color =
+      raw3 && !used.has(raw3)
+        ? raw3
+        : pickUnusedTeamColor(['yellow', 'purple', 'red', 'blue'], used);
+    used.add(team3Color);
+    const raw4 = parseValidTeamColor(getProp(wp, 'team4'));
+    const team4Color =
+      raw4 && !used.has(raw4)
+        ? raw4
+        : pickUnusedTeamColor(['purple', 'yellow', 'red', 'blue'], used);
+    teamColors = { 1: team1Color, 2: team2Color, 3: team3Color, 4: team4Color };
+  } else {
+    teamColors = { 1: team1Color, 2: team2Color };
+  }
+
+  // Synthesize base zones from team flags/spawns ONLY for active teams when explicit `base` brushes are absent
+  for (const team of activeTeams) {
     if (!bases.some((b) => b.team === team)) {
       const anchor =
         flags.find((f) => f.team === team)?.origin ??
@@ -731,7 +981,7 @@ export function parseBsp(
   for (const ent of entities) {
     if (!ent.origin) continue;
     const cn = ent.classname.toLowerCase();
-    const t = (ent.properties.type ?? '').toLowerCase();
+    const t = (getProp(ent.properties, 'type') ?? '').toLowerCase();
     if (cn === 'weapon_pballgun') {
       pickups.push({ id: `p_${pSeq++}`, kind: 'marker', subtype: t || 'autococker', origin: ent.origin });
     } else if (cn === 'item_pballammo') {
@@ -747,13 +997,126 @@ export function parseBsp(
     }
   }
 
+  // Dynamic sliding `func_door`, shattering `func_breakable`/`func_explosive`, decorative `func_model`,
+  // and `info_player_intermission` camera point
+  const doors: BspDoorEntity[] = [];
+  const breakables: BspBreakableEntity[] = [];
+  const funcModels: BspFuncModelEntity[] = [];
+  let intermission: BspIntermissionPoint | undefined;
+
+  let doorSeq = 0;
+  let breakableSeq = 0;
+  let funcModelSeq = 0;
+
+  for (const ent of entities) {
+    const cn = ent.classname.toLowerCase();
+
+    if (cn === 'func_door') {
+      if (ent.modelIndex === undefined || !submodels[ent.modelIndex]) continue;
+      const sm = submodels[ent.modelIndex];
+      const { mins, maxs, origin } = resolveSubmodelWorldAabb(sm, ent);
+      const moveDir = resolveDoorMoveDir(ent);
+      const rawLip = parseFiniteNum(getProp(ent.properties, 'lip'));
+      const lip = rawLip !== undefined ? rawLip : 8;
+      const sizeX = maxs[0] - mins[0];
+      const sizeY = maxs[1] - mins[1];
+      const sizeZ = maxs[2] - mins[2];
+      const travelDist = Math.max(
+        8,
+        Math.abs(sizeX * moveDir[0]) + Math.abs(sizeY * moveDir[1]) + Math.abs(sizeZ * moveDir[2]) - lip,
+      );
+      const rawSpeed = parseFiniteNum(getProp(ent.properties, 'speed'));
+      const speed = rawSpeed !== undefined && rawSpeed > 0 ? rawSpeed : 100;
+      const rawWait = parseFiniteNum(getProp(ent.properties, 'wait'));
+      const waitMs = rawWait !== undefined && rawWait < 0 ? -1 : (rawWait && rawWait > 0 ? rawWait : 3) * 1000;
+      const spawnflags = Math.trunc(parseFiniteNum(getProp(ent.properties, 'spawnflags')) ?? 0);
+      const startOpen = (spawnflags & 1) !== 0;
+      const targetname = getProp(ent.properties, 'targetname')?.trim() || undefined;
+
+      const door: BspDoorEntity = {
+        id: `door_${doorSeq++}`,
+        modelIndex: ent.modelIndex,
+        mins,
+        maxs,
+        origin,
+        moveDir,
+        travelDist,
+        speed,
+        lip,
+        waitMs,
+        startOpen,
+      };
+      if (targetname) door.targetname = targetname;
+      doors.push(door);
+    } else if (cn === 'func_breakable' || cn === 'func_explosive') {
+      if (ent.modelIndex === undefined || !submodels[ent.modelIndex]) continue;
+      const sm = submodels[ent.modelIndex];
+      const { mins, maxs, origin } = resolveSubmodelWorldAabb(sm, ent);
+      const surf = resolveSubmodelPrimarySurface(sm, view, faceLump, texInfos);
+      const explicitTex = getProp(ent.properties, 'texture')?.trim();
+      const texture = explicitTex || surf.texture;
+      const material = inferBreakableMaterial(texture, ent.properties, surf.hasTransparentFace);
+      const rawHealth = parseFiniteNum(getProp(ent.properties, 'health'));
+      const defaultHealth = material === 'glass' ? 1 : material === 'crate' || material === 'wood' ? 2 : 3;
+      const health = rawHealth !== undefined && rawHealth > 0 ? rawHealth : defaultHealth;
+      const targetname = getProp(ent.properties, 'targetname')?.trim() || undefined;
+
+      const brk: BspBreakableEntity = {
+        id: `breakable_${breakableSeq++}`,
+        modelIndex: ent.modelIndex,
+        mins,
+        maxs,
+        origin,
+        health,
+        material,
+        texture,
+      };
+      if (targetname) brk.targetname = targetname;
+      breakables.push(brk);
+    } else if (cn === 'func_model') {
+      if (!ent.origin) continue;
+      const rawModel = getProp(ent.properties, 'model')?.replace(/\\/g, '/').trim();
+      if (!rawModel || rawModel.startsWith('*')) continue;
+      const angles: Vec3 = parseVec3(getProp(ent.properties, 'angles')) ?? [
+        0,
+        ent.angle ?? parseFiniteNum(getProp(ent.properties, 'angle')) ?? 0,
+        0,
+      ];
+      const skin = getProp(ent.properties, 'skin')?.trim() || undefined;
+      const rawScale = parseFiniteNum(getProp(ent.properties, 'scale'));
+      const scale = rawScale !== undefined && rawScale > 0 ? rawScale : undefined;
+
+      const fm: BspFuncModelEntity = {
+        id: `model_${funcModelSeq++}`,
+        origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
+        angles,
+        model: rawModel,
+      };
+      if (skin) fm.skin = skin;
+      if (scale !== undefined) fm.scale = scale;
+      funcModels.push(fm);
+    } else if (cn === 'info_player_intermission' && !intermission && ent.origin) {
+      const angles: Vec3 =
+        parseVec3(getProp(ent.properties, 'angles')) ??
+        parseVec3(getProp(ent.properties, 'mangle')) ?? [
+          0,
+          ent.angle ?? parseFiniteNum(getProp(ent.properties, 'angle')) ?? 0,
+          0,
+        ];
+      intermission = {
+        origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
+        angles,
+      };
+    }
+  }
+
   const worldBounds = submodels[0]
     ? { mins: submodels[0].mins, maxs: submodels[0].maxs }
     : { mins: [-1024, -1024, -256] as Vec3, maxs: [1024, 1024, 512] as Vec3 };
 
   const hasNeutralFlag = flags.some((f) => f.team === 0);
   const gamemodeHint =
-    wp.gamemode === '2' || (flags.length === 1 && hasNeutralFlag) ? 'center_ctf' : 'ctf';
+    getProp(wp, 'gamemode') === '2' || (flags.length === 1 && hasNeutralFlag) ? 'center_ctf' : 'ctf';
 
   return {
     name: mapName,
@@ -761,7 +1124,8 @@ export function parseBsp(
     source: 'bsp',
     sky,
     gamemodeHint,
-    teamColors: { 1: team1Color, 2: team2Color },
+    teamColors,
+    activeTeamCount,
     bounds: worldBounds,
     faces,
     brushes,
@@ -771,6 +1135,10 @@ export function parseBsp(
     flags,
     bases,
     pickups,
+    doors,
+    breakables,
+    funcModels,
+    intermission,
     sunDir,
     sunColor,
     ambientLight,

@@ -1,6 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { TeamColor } from '@dp3/bsp';
-import { BarrelId, MARKER_PROFILES, MarkerId } from '@dp3/sim';
+import { BarrelId, Co2BottleSize, MARKER_PROFILES, MarkerId } from '@dp3/sim';
 import {
   TeamKitTextures,
   ThirdPersonPlayerRig,
@@ -8,8 +8,29 @@ import {
   acquireTeamKitTextures,
   createCharacterRig,
 } from './characterRig.js';
+import {
+  FLAG_SKIN_PATHS,
+  ITEM_MODEL_PATHS,
+  ParsedMd2,
+  ParsedMd3,
+  VIEWMODEL_ASSET_SPECS,
+  buildMd2Geometry,
+  buildMd3SurfaceGeometry,
+  buildMergedMd3Geometry,
+  extractViewModelHopperMask,
+  interpolateMd2Geometry,
+  interpolateMd3Geometry,
+  loadDp3AssetTexture,
+  loadItemMd2,
+  loadParsedMd2,
+  loadViewModelMaterials,
+  loadViewModelMd3,
+} from './md3Loader.js';
 import { TEAM_HEX } from './paintVfx.js';
 import {
+  HOPPER_SHELL_CENTER,
+  HOPPER_SHELL_RADIUS,
+  HOPPER_SHELL_SCALE,
   LiveHopperAssembly,
   ReactiveFlagMaterialHandle,
   createBrushedBarrelMaterial,
@@ -17,6 +38,19 @@ import {
 } from '../visuals/liveHopper.js';
 
 export type { ReactiveFlagMaterialHandle, ThirdPersonPlayerRig, ThirdPersonPoseExtra };
+
+export type TeamFlagColor = TeamColor | 'neutral';
+
+export const FLAG_COLOR_HEX: Record<TeamFlagColor, number> = {
+  red: TEAM_HEX.red,
+  blue: TEAM_HEX.blue,
+  yellow: TEAM_HEX.yellow,
+  purple: TEAM_HEX.purple,
+  neutral: 0xf0c24b,
+};
+
+export type GrenadeVisualKind = 'paint' | 'smoke';
+export type GrenadeVisualPose = 'air' | 'ground';
 
 export interface FirstPersonMarkerRig {
   root: THREE.Group;
@@ -29,6 +63,18 @@ export interface FirstPersonMarkerRig {
   setTeamColor?(color: TeamColor): void;
   /** Triggers a snappy left-hand tournament visor wipe sweep when splashed in the goggle lens. */
   triggerVisorWipe?(): void;
+  /** Triggers a crisp marker equip / draw-from-holster sweep (also fired automatically on marker switch). */
+  triggerEquip?(): void;
+  /** Triggers an authentic CO2 tank / 12g cartridge swap dip, twist-lock & recovery animation. */
+  triggerCo2Swap?(tier?: Co2BottleSize | string, durationMs?: number): void;
+  /** Triggers a crisp `NO AIR` / empty-hopper dry-fire mechanical click jolt (no muzzle flash). */
+  triggerDryFire?(): void;
+  /** Tracks live `NO AIR` state so muzzle CO2 mist & click response stay synchronized. */
+  setNoAir?(noAir: boolean): void;
+  /** Returns true once the currently active marker has streamed its real `v_*\/tris.md3` viewmodel. */
+  isUsingRealMd3?(): boolean;
+  /** Returns the currently equipped `MarkerId`. */
+  getCurrentMarker?(): MarkerId;
   /** Updates smoked translucent hopper live paintballs (48->0) & 2nd-order slosh/rattle spring. */
   updateHopper?(
     dt: number,
@@ -40,6 +86,28 @@ export interface FirstPersonMarkerRig {
     teamColor?: TeamColor,
   ): void;
 }
+
+interface ViewModelAlignmentSpec {
+  /** Uniform scale around Q2 eye origin (1.80x lifts compact v_autoc/v_autom cleanly past camera.near=0.06!). */
+  scale: number;
+  /** Camera-space resting offset tweak `[dx, dy, dz]` in meters. */
+  eyeAdj: [number, number, number];
+  /** Per-marker recoil character `[kickBack, pitchMul, rollJolt, recoveryRate]`. */
+  recoilProfile: [number, number, number, number];
+}
+
+const VIEWMODEL_ALIGNMENT: Record<MarkerId, ViewModelAlignmentSpec> = {
+  autococker: { scale: 1.80, eyeAdj: [0.02, 0.06, -0.02], recoilProfile: [0.048, 0.140, 0.028, 9.4] },
+  automag:    { scale: 1.80, eyeAdj: [0.02, 0.02, -0.10], recoilProfile: [0.036, 0.095, 0.016, 11.2] },
+  pgp:        { scale: 1.00, eyeAdj: [-0.02, 0.08, 0.14], recoilProfile: [0.056, 0.175, 0.034, 7.6] },
+  carbine:    { scale: 1.00, eyeAdj: [-0.02, 0.04, 0.04], recoilProfile: [0.050, 0.145, 0.024, 8.8] },
+  spyder:     { scale: 1.00, eyeAdj: [-0.02, 0.05, 0.04], recoilProfile: [0.048, 0.138, 0.026, 9.0] },
+  stingray:   { scale: 1.00, eyeAdj: [-0.01, 0.04, 0.06], recoilProfile: [0.046, 0.132, 0.030, 9.2] },
+  trracer:    { scale: 1.00, eyeAdj: [-0.02, 0.06, 0.08], recoilProfile: [0.054, 0.160, 0.026, 8.2] },
+  vm68:       { scale: 1.00, eyeAdj: [-0.02, 0.05, -0.04], recoilProfile: [0.060, 0.168, 0.038, 8.0] },
+};
+
+const HOPPER_SHELL_LENGTH_M = 2 * HOPPER_SHELL_RADIUS * HOPPER_SHELL_SCALE.z;
 
 function createCurvedTube(points: THREE.Vector3[], radius: number, material: THREE.Material): THREE.Mesh {
   const curve = new THREE.CatmullRomCurve3(points);
@@ -110,7 +178,6 @@ function mergeStaticMeshesByMaterial(
   for (const [material, items] of buckets.entries()) {
     let needsMerge = items.length >= 2;
     if (!needsMerge) {
-      // Also flatten single-mesh children trapped inside wrapper groups so empty groups can be pruned
       for (let i = 0; i < toRemove.length; i++) {
         if (toRemove[i].material === material && toRemove[i].parent !== container) {
           needsMerge = true;
@@ -232,18 +299,15 @@ function buildSculptedGloveAssembly(
   const group = new THREE.Group();
   const s = side === 'right' ? 1 : -1;
 
-  // Sculpted dorsal metacarpal shell + ergonomic palm heel
   const handCore = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 10), gloveMat);
   handCore.scale.set(0.68, 0.92, 1.18);
   group.add(handCore);
 
-  // Inner silicone tackified palm pad
   const palmPad = new THREE.Mesh(new THREE.SphereGeometry(0.031, 10, 8), palmMat);
   palmPad.scale.set(0.55, 0.84, 1.02);
   palmPad.position.set(-s * 0.011, -0.002, -0.004);
   group.add(palmPad);
 
-  // Molded rubber team-colored dorsal armor plate + 4 sculpted knuckle bumper ribs
   const dorsalPlate = new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 8), armorMat);
   dorsalPlate.scale.set(0.42, 0.72, 1.12);
   dorsalPlate.position.set(s * 0.017, 0.005, -0.002);
@@ -256,7 +320,6 @@ function buildSculptedGloveAssembly(
     group.add(knuckle);
   }
 
-  // Sculpted thumb wrapping naturally around grip/foregrip
   const thumbGroup = new THREE.Group();
   thumbGroup.position.set(-s * 0.014, 0.026, -0.008);
   thumbGroup.rotation.set(-0.22, s * 0.55, s * 0.42);
@@ -270,7 +333,6 @@ function buildSculptedGloveAssembly(
   thumbGroup.add(thumbTip);
   group.add(thumbGroup);
 
-  // Articulated curled fingers (index finger is articulated separately on the right hand for live trigger pull!)
   let triggerFinger: THREE.Group | null = null;
   for (let i = 0; i < 4; i++) {
     const fGroup = new THREE.Group();
@@ -278,7 +340,6 @@ function buildSculptedGloveAssembly(
     fGroup.position.set(s * 0.008, yOff, -0.036);
 
     if (side === 'right' && i === 0) {
-      // Extended gloved index finger resting directly along the chrome trigger blade (merged into 1 mesh!)
       const prox = new THREE.Mesh(new THREE.CapsuleGeometry(0.0072, 0.026, 5, 7), gloveMat);
       prox.rotation.x = Math.PI * 0.52;
       prox.position.set(-0.002, 0.004, -0.018);
@@ -291,7 +352,6 @@ function buildSculptedGloveAssembly(
       mergeStaticMeshesByMaterial(fGroup);
       triggerFinger = fGroup;
     } else {
-      // Curled tactical wrap fingers hugging the grip / vertical regulator / pump handle
       const prox = new THREE.Mesh(new THREE.CapsuleGeometry(0.0072 - i * 0.0004, 0.02, 6, 8), gloveMat);
       prox.rotation.set(Math.PI * 0.46, s * 0.55, 0);
       prox.position.set(-s * 0.012, -0.002, -0.012);
@@ -305,7 +365,6 @@ function buildSculptedGloveAssembly(
     group.add(fGroup);
   }
 
-  // Dark charcoal neoprene wrist cuff + thin tactical team Velcro accent strip
   const wristStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.0295, 0.0315, 0.046, 12), palmMat);
   wristStrap.rotation.x = Math.PI / 2;
   wristStrap.position.set(s * 0.004, -0.004, 0.052);
@@ -316,12 +375,9 @@ function buildSculptedGloveAssembly(
   velcroTrim.position.set(s * 0.004, -0.004, 0.048);
   group.add(velcroTrim);
 
-  // Extended tapered athletic jersey forearm (slimmer 0.031 wrist -> wider 0.052 elbow)
-  // angling cleanly down & back past the bottom viewport edge on all 4 markers
   const forearmGeom = new THREE.CylinderGeometry(0.052, 0.031, 0.56, 14);
   const fUv = forearmGeom.getAttribute('uv');
   if (fUv) {
-    // Remap onto DP3 sleeve quadrant (breathable hex fabric + padded elbow stripes)
     for (let i = 0; i < fUv.count; i++) {
       fUv.setXY(i, 0.16 + fUv.getX(i) * 0.32, 0.54 + fUv.getY(i) * 0.42);
     }
@@ -332,21 +388,74 @@ function buildSculptedGloveAssembly(
   forearm.position.set(s * 0.026, -0.054, 0.335);
   group.add(forearm);
 
-  // Batch 18-20 static glove sub-parts by material into 4 draw calls (leaving articulated triggerFinger intact!)
   mergeStaticMeshesByMaterial(group, triggerFinger ? new Set<THREE.Object3D>([triggerFinger]) : undefined);
 
   return { group, triggerFinger };
 }
 
+interface BuiltFpMd3Slot {
+  marker: MarkerId;
+  parsed: ParsedMd3;
+  group: THREE.Group;
+  /** Animated surface meshes (`surfaceIndex` undefined = merged all-surfaces mesh). */
+  animEntries: { mesh: THREE.Mesh; surfaceIndex?: number }[];
+  /** Exact local position & uniform scale inside `gunGroup` to seat `LiveHopperAssembly` cleanly on feedneck. */
+  hopperMount: { pos: [number, number, number]; scale: number } | null;
+  /** Exact barrel tip position inside `gunGroup` for CO2 muzzle mist flash. */
+  muzzleLocalPos: [number, number, number];
+  /** Tracks whether animated vertices are currently non-rest so idle frames skip GPU uploads. */
+  wasAnimating: boolean;
+}
+
+/** Computes approximate forward muzzle tip in parsed MD3 space (front 6% of -Z vertices). */
+function estimateParsedMuzzleTip(parsed: ParsedMd3): [number, number, number] {
+  const minZ = parsed.boundsMin[2];
+  const maxZ = parsed.boundsMax[2];
+  const zCut = minZ + (maxZ - minZ) * 0.06;
+  let sx = 0;
+  let sy = 0;
+  let count = 0;
+  for (let s = 0; s < parsed.surfaces.length; s++) {
+    const pos = parsed.surfaces[s].positions;
+    const n = parsed.surfaces[s].numVerts;
+    for (let v = 0; v < n; v++) {
+      const p3 = v * 3;
+      if (pos[p3 + 2] <= zCut) {
+        sx += pos[p3];
+        sy += pos[p3 + 1];
+        count++;
+      }
+    }
+  }
+  if (count === 0) return [0, 0, minZ];
+  return [sx / count, sy / count, minZ - 0.015];
+}
+
+function resolveCo2SwapDurationSec(tier?: Co2BottleSize | string, durationMs?: number): number {
+  if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0) {
+    return Math.max(0.25, Math.min(2.2, durationMs / 1000));
+  }
+  const low = (tier ?? '').toLowerCase();
+  if (low.includes('12g') || low.includes('small')) return 0.65;
+  if (low.includes('7oz')) return 0.85;
+  if (low.includes('20oz') || low.includes('large')) return 1.15;
+  return 0.98;
+}
+
 /**
- * First-Person Hero Marker Rig with authentic Digital Paint: Paintball 2 silhouettes:
- * - `pgp`: Polished brass dual-tube Sheridan PGP pump pistol with knurled sliding pump handle + 12g CO2 cap
- * - `autococker`: Anodized WGP Autococker with vertical ASA/reg, front-block pneumatics (3-way, LPR, ram, timing rod), braided macroline, & reciprocating backblock
- * - `automag`: AGD Automag 68 Classic with sleek single-tube stainless/anodized body, angled right-side powerfeed elbow, & rear braided air line
- * - `carbine`: Tippmann 68 Carbine with rugged receiver, ribbed barrel shroud, top sight rail, foregrip, & side charging bolt
+ * First-Person Hero Marker Rig supporting ALL 8 authentic Digital Paint: Paintball 2 markers:
+ * `autococker`, `automag`, `pgp` (10-frame pump), `carbine`, `spyder`, `stingray`,
+ * `trracer` (5-frame pump), and `vm68`.
  *
- * Upgraded with sculpted padded tournament paintball gloves gripping every marker's real
- * trigger frame & foregrip / PGP pump handle + snappy left-hand visor wipe sweep!
+ * - Automatically streams real `models/weapons/v_*\/tris.md3` viewmodels with Team 4's baked
+ *   `/.cache/char/viewmodels/*.webp` PBR skins (falling back cleanly to `/assets/pball/...` and
+ *   our sculpted procedural rig in standalone mode).
+ * - Strips only the static opaque hopper shell on hopper-fed MD3s and mounts our smoked translucent
+ *   `LiveHopperAssembly` (48 live dropping team-colored paintballs!) cleanly onto the real feedneck
+ *   (omitted on tube-fed `pgp`), keeping total visible FP draw calls ultra-lean (3–9 with MD3, <=32 procedural).
+ * - Drives real zero-GC MD3 multi-frame pump interpolation (`pgp` 10 frames, `trracer` 5 frames),
+ *   pneumatic recoil & bolt snap, equip/draw sweep, CO2 cartridge/tank swap dip & twist-lock,
+ *   `NO AIR` dry-fire click jolt, and sculpted team-gloved visor wipe!
  */
 export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue'): FirstPersonMarkerRig {
   const root = new THREE.Group();
@@ -355,8 +464,17 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   const gunGroup = new THREE.Group();
   root.add(gunGroup);
 
+  // Separate container for procedural fallback silhouette vs real streamed `v_*/tris.md3` viewmodels
+  const proceduralGroup = new THREE.Group();
+  proceduralGroup.name = 'fp_procedural_fallback';
+  gunGroup.add(proceduralGroup);
+
+  const md3Container = new THREE.Group();
+  md3Container.name = 'fp_md3_viewmodels';
+  md3Container.visible = false;
+  gunGroup.add(md3Container);
+
   // Lean metallic PBR materials (single-lobe GGX MeshStandardMaterial for 180Hz-360Hz foreground speed!)
-  // Hero barrel & smoked hopper shell retain full TSL MeshPhysicalNodeMaterial anisotropic/translucent shaders.
   const bodyMat = new THREE.MeshStandardMaterial({
     color: 0x3b4454,
     metalness: 0.62,
@@ -435,12 +553,11 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
     envMapIntensity: 0.85,
   });
 
-  // --- Shared Core Receiver ---
+  // --- Shared Core Procedural Receiver ---
   const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.068, 0.23), bodyMat);
   receiver.position.set(0, 0, -0.145);
-  gunGroup.add(receiver);
+  proceduralGroup.add(receiver);
 
-  // Subtle milled top bevel rail + bottomline ASA merged into 1 accentMat mesh (visible on !isPgp && !isMag; automag owns its merged ASA)
   const topRailAsaGroup = new THREE.Group();
   const topRail = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.012, 0.21), accentMat);
   topRail.position.set(0, 0.038, -0.145);
@@ -449,14 +566,13 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   asaBlock.position.set(0, -0.146, -0.068);
   topRailAsaGroup.add(asaBlock);
   mergeStaticMeshesByMaterial(topRailAsaGroup);
-  gunGroup.add(topRailAsaGroup);
+  proceduralGroup.add(topRailAsaGroup);
 
-  // Moving backblock bolt (Autococker / Automag / Carbine reciprocation)
+  // Moving backblock bolt (Autococker / Automag / Carbine / Spyder / Stingray / VM-68 reciprocation)
   const bolt = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.044, 0.052), accentMat);
   bolt.position.set(0, 0.014, -0.012);
-  gunGroup.add(bolt);
+  proceduralGroup.add(bolt);
 
-  // Merged reciprocating Autococker chrome assembly (boltPin + cockerPumpArm move together in lockstep!)
   const cockerRecipChrome = new THREE.Group();
   const boltPin = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.035, 10), chromeMat);
   boltPin.position.set(0, 0.042, -0.016);
@@ -467,7 +583,7 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   cockerPumpArm.position.set(0.024, -0.012, -0.145);
   cockerRecipChrome.add(cockerPumpArm);
   mergeStaticMeshesByMaterial(cockerRecipChrome);
-  gunGroup.add(cockerRecipChrome);
+  proceduralGroup.add(cockerRecipChrome);
 
   // --- Ported Multi-Stage Barrel Assembly ---
   const barrelGroup = new THREE.Group();
@@ -482,7 +598,6 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   barrelCollar.position.z = -0.025;
   barrelGroup.add(barrelCollar);
 
-  // Ported muzzle rings for competitive detail (batched into 1 mesh; back-facing muzzle bore omitted in FP!)
   for (let i = 0; i < 3; i++) {
     const portRing = new THREE.Mesh(new THREE.CylinderGeometry(0.0132, 0.0132, 0.008, 10), gripMat);
     portRing.rotation.x = Math.PI / 2;
@@ -490,22 +605,22 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
     barrelGroup.add(portRing);
   }
   mergeStaticMeshesByMaterial(barrelGroup);
-  gunGroup.add(barrelGroup);
+  proceduralGroup.add(barrelGroup);
 
   // --- Ergonomic 45° Grip Frame + Trigger Guard + Bottomline ASA + HPA/CO2 Tank ---
   const grip = new THREE.Mesh(new THREE.BoxGeometry(0.034, 0.115, 0.052), gripMat);
   grip.position.set(0, -0.088, -0.082);
   grip.rotation.x = 0.22;
-  gunGroup.add(grip);
+  proceduralGroup.add(grip);
 
   const triggerGuard = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.04, 0.068), bodyMat);
   triggerGuard.position.set(0, -0.055, -0.125);
-  gunGroup.add(triggerGuard);
+  proceduralGroup.add(triggerGuard);
 
   const triggerBlade = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.032, 0.012), chromeMat);
   triggerBlade.position.set(0, -0.052, -0.122);
   triggerBlade.rotation.x = -0.25;
-  gunGroup.add(triggerBlade);
+  proceduralGroup.add(triggerBlade);
 
   const rearTankGroup = new THREE.Group();
   const tankBody = new THREE.Mesh(new THREE.CylinderGeometry(0.033, 0.033, 0.19, 14), co2Mat);
@@ -516,17 +631,17 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   tankReg.rotation.x = Math.PI / 2 + 0.14;
   tankReg.position.set(0, -0.138, -0.048);
   rearTankGroup.add(tankReg);
-  gunGroup.add(rearTankGroup);
+  proceduralGroup.add(rearTankGroup);
 
-  // --- Smoked Translucent Live Speedball Hopper (48 live dropping paintballs, 1 draw call!) ---
+  // --- Smoked Translucent Live Speedball Hopper (48 live dropping paintballs, shared across procedural & MD3!) ---
   const liveHopper = new LiveHopperAssembly(initialTeamColor);
   gunGroup.add(liveHopper.root);
 
   // =========================================================================
-  // AUTHENTIC DP2 MARKER SUB-ASSEMBLIES (toggled cleanly in setMarker!)
+  // AUTHENTIC DP2 PROCEDURAL FALLBACK SUB-ASSEMBLIES
   // =========================================================================
 
-  // 1. AUTOCOCKER: Vertical ASA + Inline Regulator + Front-Block Pneumatics (3-way, LPR, Ram) + Hoses
+  // 1. AUTOCOCKER / SPYDER
   const cockerGroup = new THREE.Group();
   const frontBlock = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.062, 0.034), accentMat);
   frontBlock.position.set(0, -0.018, -0.268);
@@ -591,9 +706,9 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   cockingRod.position.set(0, -0.018, 0.018);
   cockerGroup.add(cockingRod);
   mergeStaticMeshesByMaterial(cockerGroup, new Set<THREE.Object3D>([cockingRod]));
-  gunGroup.add(cockerGroup);
+  proceduralGroup.add(cockerGroup);
 
-  // 2. AUTOMAG: Sleek Single-Tube Body + Angled Right Powerfeed Elbow + Rear Braided Air Line
+  // 2. AUTOMAG
   const automagGroup = new THREE.Group();
   const magTube = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.255, 14), chromeMat);
   magTube.rotation.x = Math.PI / 2;
@@ -637,9 +752,9 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   );
   mergeStaticMeshesByMaterial(automagGroup);
   automagGroup.visible = false;
-  gunGroup.add(automagGroup);
+  proceduralGroup.add(automagGroup);
 
-  // 3. PGP PUMP PISTOL: Brass Over-Under Dual Tubes + Sliding Knurled Pump Handle + 12g CO2 Knob
+  // 3. PGP / TRRACER PUMP
   const pgpGroup = new THREE.Group();
   const pgpFeedTube = new THREE.Mesh(new THREE.CylinderGeometry(0.0145, 0.0145, 0.28, 12), brassMat);
   pgpFeedTube.rotation.x = Math.PI / 2;
@@ -676,9 +791,9 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   pgpGroup.add(pumpSlide);
   mergeStaticMeshesByMaterial(pgpGroup, new Set<THREE.Object3D>([pumpSlide]));
   pgpGroup.visible = false;
-  gunGroup.add(pgpGroup);
+  proceduralGroup.add(pgpGroup);
 
-  // 4. 68 CARBINE: Ribbed Barrel Shroud + Top Sight Rail + Vertical Foregrip + Side Charging Handle
+  // 4. 68 CARBINE / VM-68 / STINGRAY
   const carbineGroup = new THREE.Group();
   const shroud = new THREE.Mesh(new THREE.CylinderGeometry(0.023, 0.024, 0.175, 12), gripMat);
   shroud.rotation.x = Math.PI / 2;
@@ -722,7 +837,7 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   );
   mergeStaticMeshesByMaterial(carbineGroup, new Set<THREE.Object3D>([carbineKnob]));
   carbineGroup.visible = false;
-  gunGroup.add(carbineGroup);
+  proceduralGroup.add(carbineGroup);
 
   // =========================================================================
   // SCULPTED PADDED PAINTBALL GLOVES (TRIGGER HAND + FOREGRIP/PUMP/WIPE HAND!)
@@ -730,8 +845,9 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   const rightGlove = buildSculptedGloveAssembly('right', fpGloveMat, fpPalmMat, fpArmorMat, fpSleeveMat);
   rightGlove.group.position.set(0.02, -0.082, -0.072);
   rightGlove.group.rotation.set(0.16, 0.06, 0.06);
-  gunGroup.add(rightGlove.group);
+  proceduralGroup.add(rightGlove.group);
 
+  // Left glove sits under gunGroup directly so visor-wipe works smoothly on BOTH procedural AND real MD3!
   const leftGlove = buildSculptedGloveAssembly('left', fpGloveMat, fpPalmMat, fpArmorMat, fpSleeveMat);
   const leftRestPos = new THREE.Vector3(-0.028, -0.092, -0.252);
   const leftRestRot = new THREE.Euler(0.14, -0.58, -0.35);
@@ -751,22 +867,254 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   muzzleFlash.visible = false;
   gunGroup.add(muzzleFlash);
 
+  // =========================================================================
+  // REAL DP3 `v_*/tris.md3` VIEWMODEL STREAMING & SLOT MANAGEMENT (ALL 8!)
+  // =========================================================================
+  const basePos = new THREE.Vector3(0.22, -0.22, -0.26);
+  root.position.copy(basePos);
+
+  const md3Slots: Partial<Record<MarkerId, BuiltFpMd3Slot | null>> = {};
+  const md3Loading = new Set<MarkerId>();
+
   let currentMarker: MarkerId = 'autococker';
+  let currentBarrel: BarrelId = 'chrome';
+  let hasInitializedMarker = false;
+  let activeMd3Slot: BuiltFpMd3Slot | null = null;
+
   let recoil = 0;
+  let recoilRollSign = 1;
   let pendingHopperRecoil = 0;
   let pumpCycle = 0;
   let visorWipeTimer = 0;
   const VISOR_WIPE_DURATION = 0.42;
+  let equipTimer = 0;
+  const EQUIP_DURATION = 0.24;
+  let co2SwapTimer = 0;
+  let co2SwapDuration = 0.98;
+  let co2SwapHissed = false;
+  let dryFireTimer = 0;
+  const DRY_FIRE_DURATION = 0.13;
+  let noAirState = false;
   let flashTimer = 0;
   let bobPhase = 0;
   let duckBlend = 0;
   let airLift = 0;
+
   const tmpBodyLift = new THREE.Color(0x556275);
   const tmpAccentLift = new THREE.Color(0xffffff);
 
-  // Base resting offset in camera space
-  const basePos = new THREE.Vector3(0.22, -0.22, -0.26);
-  root.position.copy(basePos);
+  const syncActiveVisualMode = () => {
+    const slot = md3Slots[currentMarker] ?? null;
+    activeMd3Slot = slot;
+    const useMd3 = slot !== null;
+
+    proceduralGroup.visible = !useMd3;
+    md3Container.visible = useMd3;
+
+    // Toggle only the active marker's MD3 slot inside md3Container
+    for (const key of Object.keys(md3Slots) as MarkerId[]) {
+      const s = md3Slots[key];
+      if (s) s.group.visible = useMd3 && key === currentMarker;
+    }
+
+    // Left sculpted glove stays visible on procedural rig, OR during visor-wipe on real MD3!
+    leftGlove.group.visible = !useMd3 || visorWipeTimer > 0;
+
+    // Position LiveHopperAssembly & muzzleFlash cleanly for either real MD3 or procedural rig!
+    liveHopper.setMarker(currentMarker);
+    if (useMd3 && slot) {
+      if (slot.hopperMount && VIEWMODEL_ASSET_SPECS[currentMarker].hasHopper) {
+        liveHopper.root.visible = true;
+        liveHopper.root.scale.setScalar(slot.hopperMount.scale);
+        liveHopper.root.position.set(
+          slot.hopperMount.pos[0],
+          slot.hopperMount.pos[1],
+          slot.hopperMount.pos[2],
+        );
+      } else {
+        liveHopper.root.visible = false;
+      }
+      muzzleFlash.position.set(
+        slot.muzzleLocalPos[0],
+        slot.muzzleLocalPos[1],
+        slot.muzzleLocalPos[2],
+      );
+    } else {
+      liveHopper.root.scale.setScalar(1);
+      const isPgp = currentMarker === 'pgp';
+      const isMag = currentMarker === 'automag';
+      const isCarbine = currentMarker === 'carbine' || currentMarker === 'vm68' || currentMarker === 'stingray';
+      const bScale = isPgp ? 0.56 : isMag ? 0.94 : isCarbine ? 1.05 : 1.0;
+      muzzleFlash.position.set(0, 0.009, -0.255 - 0.345 * bScale);
+    }
+  };
+
+  const ensureMd3ViewModel = (marker: MarkerId) => {
+    if (md3Slots[marker] !== undefined || md3Loading.has(marker)) return;
+    if (typeof fetch !== 'function') return;
+    md3Loading.add(marker);
+
+    void Promise.all([loadViewModelMd3(marker), loadViewModelMaterials(marker)])
+      .then(([parsed, mats]) => {
+        md3Loading.delete(marker);
+        if (!parsed || !mats || parsed.surfaces.length === 0) {
+          md3Slots[marker] = null;
+          return;
+        }
+
+        const spec = VIEWMODEL_ASSET_SPECS[marker];
+        const align = VIEWMODEL_ALIGNMENT[marker];
+        const cutout = spec.hasHopper ? extractViewModelHopperMask(parsed) : null;
+
+        const slotGroup = new THREE.Group();
+        slotGroup.name = `fp_md3_${marker}`;
+        slotGroup.userData.dp3NoDynamicShadow = true;
+        slotGroup.userData.dp3NoReflectiveOverride = true;
+        slotGroup.scale.setScalar(align.scale);
+        slotGroup.position.set(
+          -basePos.x + align.eyeAdj[0],
+          -basePos.y + align.eyeAdj[1],
+          -basePos.z + align.eyeAdj[2],
+        );
+
+        const animEntries: { mesh: THREE.Mesh; surfaceIndex?: number }[] = [];
+        const hasDistinctPerSurfaceMats = Object.keys(mats.bySurfaceName).length > 0;
+
+        if (hasDistinctPerSurfaceMats) {
+          // Multi-material viewmodel (`v_pgp`: body + pump + hand = 3 draw calls total!)
+          for (let s = 0; s < parsed.surfaces.length; s++) {
+            const surf = parsed.surfaces[s];
+            const overrideIdx = cutout?.filteredIndicesPerSurface[s];
+            if ((overrideIdx ?? surf.indices).length === 0) continue;
+            const geom = buildMd3SurfaceGeometry(surf, 0, overrideIdx);
+            const mat = mats.bySurfaceName[surf.name.toLowerCase()] ?? mats.defaultMaterial;
+            const mesh = new THREE.Mesh(geom, mat);
+            mesh.name = `fp_md3_${marker}_${surf.name}`;
+            mesh.castShadow = false;
+            mesh.receiveShadow = false;
+            mesh.frustumCulled = false;
+            mesh.userData.dp3NoDynamicShadow = true;
+            mesh.userData.dp3NoReflectiveOverride = true;
+            slotGroup.add(mesh);
+            animEntries.push({ mesh, surfaceIndex: s });
+          }
+        } else {
+          // Unified single-skin marker (`v_autoc`, `v_autom`, `v_68carbine`, `v_spyder`, `v_sting`, `v_trrac`, `v_vm68` = 1 draw call!)
+          const geom = buildMergedMd3Geometry(parsed.surfaces, 0, cutout?.filteredIndicesPerSurface);
+          const mesh = new THREE.Mesh(geom, mats.defaultMaterial);
+          mesh.name = `fp_md3_${marker}_mesh`;
+          mesh.castShadow = false;
+          mesh.receiveShadow = false;
+          mesh.frustumCulled = false;
+          mesh.userData.dp3NoDynamicShadow = true;
+          mesh.userData.dp3NoReflectiveOverride = true;
+          slotGroup.add(mesh);
+          animEntries.push({ mesh });
+        }
+
+        // Compute exact LiveHopperAssembly mount onto the real feedneck from the stripped hopper bounds!
+        let hopperMount: { pos: [number, number, number]; scale: number } | null = null;
+        if (spec.hasHopper && cutout) {
+          const targetLen = cutout.hopperSize[2] * align.scale;
+          const hScale = Math.max(0.80, Math.min(1.30, targetLen / HOPPER_SHELL_LENGTH_M));
+          const cx = slotGroup.position.x + cutout.hopperCenter[0] * align.scale;
+          const cy = slotGroup.position.y + cutout.hopperCenter[1] * align.scale;
+          const cz = slotGroup.position.z + cutout.hopperCenter[2] * align.scale;
+          hopperMount = {
+            scale: hScale,
+            pos: [
+              cx - HOPPER_SHELL_CENTER.x * hScale,
+              cy - HOPPER_SHELL_CENTER.y * hScale,
+              cz - HOPPER_SHELL_CENTER.z * hScale,
+            ],
+          };
+        }
+
+        const rawTip = estimateParsedMuzzleTip(parsed);
+        const muzzleLocalPos: [number, number, number] = [
+          slotGroup.position.x + rawTip[0] * align.scale,
+          slotGroup.position.y + rawTip[1] * align.scale,
+          slotGroup.position.z + rawTip[2] * align.scale,
+        ];
+
+        const built: BuiltFpMd3Slot = {
+          marker,
+          parsed,
+          group: slotGroup,
+          animEntries,
+          hopperMount,
+          muzzleLocalPos,
+          wasAnimating: false,
+        };
+        slotGroup.visible = false;
+        md3Container.add(slotGroup);
+        md3Slots[marker] = built;
+
+        if (currentMarker === marker) {
+          syncActiveVisualMode();
+        }
+      })
+      .catch(() => {
+        md3Loading.delete(marker);
+        md3Slots[marker] = null;
+      });
+  };
+
+  /** Applies zero-GC MD3 pump-frame interpolation on `pgp` (10 frames) & `trracer` (5 frames). */
+  const updateMd3PumpFrames = (slot: BuiltFpMd3Slot) => {
+    const numFrames = slot.parsed.numFrames;
+    if (numFrames <= 1) return;
+
+    if (pumpCycle <= 0.0001) {
+      if (slot.wasAnimating) {
+        for (let i = 0; i < slot.animEntries.length; i++) {
+          const entry = slot.animEntries[i];
+          interpolateMd3Geometry(slot.parsed, 0, 0, 0, entry.mesh.geometry, entry.surfaceIndex);
+        }
+        slot.wasAnimating = false;
+      }
+      return;
+    }
+
+    const u = Math.max(0, Math.min(1, 1 - pumpCycle));
+    let frameA = 0;
+    let frameB = 0;
+    let alpha = 0;
+
+    if (slot.marker === 'pgp' && numFrames >= 7) {
+      // Real v_pgp 10-frame pump stroke: f0 (rest) -> f1..f3 (full rear pull) -> f4..f6 (push & lock)
+      const fPos = u * 6.0;
+      frameA = Math.min(6, Math.floor(fPos));
+      frameB = Math.min(6, frameA + 1);
+      alpha = fPos - frameA;
+    } else if (slot.marker === 'trracer' && numFrames >= 5) {
+      // Real v_trrac 5-frame pump stroke: f0 (rest) -> f3 (full rear pull) -> f4 (forward return) -> f0 (lock)
+      if (u < 0.36) {
+        frameA = 0;
+        frameB = 3;
+        alpha = u / 0.36;
+      } else if (u < 0.72) {
+        frameA = 3;
+        frameB = 4;
+        alpha = (u - 0.36) / 0.36;
+      } else {
+        frameA = 4;
+        frameB = 0;
+        alpha = (u - 0.72) / 0.28;
+      }
+    } else {
+      const fPos = u * (numFrames - 1);
+      frameA = Math.min(numFrames - 1, Math.floor(fPos));
+      frameB = Math.min(numFrames - 1, frameA + 1);
+      alpha = fPos - frameA;
+    }
+
+    for (let i = 0; i < slot.animEntries.length; i++) {
+      const entry = slot.animEntries[i];
+      interpolateMd3Geometry(slot.parsed, frameA, frameB, alpha, entry.mesh.geometry, entry.surfaceIndex);
+    }
+    slot.wasAnimating = true;
+  };
 
   return {
     root,
@@ -776,7 +1124,7 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
     setTeamColor(color: TeamColor) {
       if (color === fpTeamColor) return;
       fpTeamColor = color;
-      const hex = TEAM_HEX[color];
+      const hex = TEAM_HEX[color] ?? TEAM_HEX.blue;
       fpArmorMat.color.setHex(hex).multiplyScalar(0.56);
       liveHopper.setTeamColor(color);
       const kit = acquireTeamKitTextures(color, (upgraded) => {
@@ -786,8 +1134,40 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
     },
 
     triggerVisorWipe() {
-      // Snappy tournament speedball left-glove wipe across thermal goggle visor!
       visorWipeTimer = VISOR_WIPE_DURATION;
+      leftGlove.group.visible = true;
+    },
+
+    triggerEquip() {
+      equipTimer = EQUIP_DURATION;
+      pumpCycle = 0;
+      dryFireTimer = 0;
+    },
+
+    triggerCo2Swap(tier?: Co2BottleSize | string, durationMs?: number) {
+      co2SwapDuration = resolveCo2SwapDurationSec(tier, durationMs);
+      co2SwapTimer = co2SwapDuration;
+      co2SwapHissed = false;
+      dryFireTimer = 0;
+    },
+
+    triggerDryFire() {
+      dryFireTimer = DRY_FIRE_DURATION;
+      // Micro-jolt without full recoil kick or muzzle mist!
+      recoil = Math.min(0.28, recoil + 0.14);
+      recoilRollSign = -recoilRollSign;
+    },
+
+    setNoAir(noAir: boolean) {
+      noAirState = Boolean(noAir);
+    },
+
+    isUsingRealMd3() {
+      return activeMd3Slot !== null;
+    },
+
+    getCurrentMarker() {
+      return currentMarker;
     },
 
     updateHopper(
@@ -813,12 +1193,15 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
     },
 
     setMarker(marker: MarkerId, barrelId: BarrelId) {
+      const switched = hasInitializedMarker && marker !== currentMarker;
+      hasInitializedMarker = true;
       currentMarker = marker;
+      currentBarrel = barrelId;
+
       const mp = MARKER_PROFILES[marker];
-      // Lift very dark anodized gunmetal subtly so pneumatic & milled contours always read sharply
       bodyMat.color.setHex(mp.bodyColor).lerp(tmpBodyLift, 0.24);
       accentMat.color.setHex(mp.accentColor).lerp(tmpAccentLift, 0.1);
-      brushedBarrel.setProfile(barrelId);
+      brushedBarrel.setProfile(currentBarrel);
 
       const isPgp = marker === 'pgp';
       const isCocker = marker === 'autococker';
@@ -826,7 +1209,7 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
       const isCarbine = marker === 'carbine' || marker === 'vm68' || marker === 'stingray';
       const isPump = Boolean(mp.pumpAction);
 
-      // Toggle authentic per-marker silhouette assemblies
+      // Update procedural fallback silhouettes (all 8 markers cleanly differentiated!)
       cockerGroup.visible = isCocker || marker === 'spyder';
       automagGroup.visible = isMag;
       pgpGroup.visible = isPgp || marker === 'trracer';
@@ -837,50 +1220,69 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
       bolt.visible = !isPgp;
       cockerRecipChrome.visible = isCocker || marker === 'spyder';
 
-      // PGP is a compact brass pump pistol with 12g CO2 (no giant hopper or rear HPA tank)
-      liveHopper.setMarker(marker);
       liveHopper.setAccentColor(accentMat.color.getHex());
       rearTankGroup.visible = !isPgp;
 
-      // Reposition left gloved hand naturally onto each marker's real support grip!
       if (isPgp || marker === 'trracer') {
         leftRestPos.set(-0.022, -0.044, -0.242);
-        leftRestRot.set(0.18, -0.44, -0.95); // Cupped cleanly under knurled PGP pump handle
+        leftRestRot.set(0.18, -0.44, -0.95);
       } else if (isCarbine) {
         leftRestPos.set(-0.026, -0.072, -0.328);
-        leftRestRot.set(0.12, -0.52, -0.28); // Firm grip around Tippmann 68 vertical foregrip
+        leftRestRot.set(0.12, -0.52, -0.28);
       } else if (isMag) {
         leftRestPos.set(-0.026, -0.056, -0.232);
-        leftRestRot.set(0.16, -0.5, -0.82); // Cradling sleek Automag underside rail
+        leftRestRot.set(0.16, -0.5, -0.82);
       } else {
         leftRestPos.set(-0.028, -0.094, -0.252);
-        leftRestRot.set(0.14, -0.58, -0.32); // Gripping Autococker vertical inline regulator
+        leftRestRot.set(0.14, -0.58, -0.32);
       }
 
-      // Barrel scale & muzzle flash distance per marker
       const bScale = isPgp ? 0.56 : isMag ? 0.94 : isCarbine ? 1.05 : 1.0;
       barrelGroup.scale.set(1, 1, bScale);
-      muzzleFlash.position.z = -0.255 - 0.345 * bScale;
       if (isPump) pumpCycle = 0;
+
+      if (switched) {
+        equipTimer = EQUIP_DURATION;
+        dryFireTimer = 0;
+      }
+
+      syncActiveVisualMode();
+      ensureMd3ViewModel(marker);
     },
 
     triggerRecoil(kick: number) {
       recoil = Math.min(1.0, recoil + kick * 10.5);
+      recoilRollSign = -recoilRollSign;
       pendingHopperRecoil = Math.min(2.5, pendingHopperRecoil + kick * 12.0);
-      flashTimer = 0.048;
+      if (!noAirState) {
+        flashTimer = 0.048;
+      }
       if (MARKER_PROFILES[currentMarker].pumpAction) {
         pumpCycle = 1.0;
       }
     },
 
     update(dt: number, speed2d: number, onGround: boolean, ducked: boolean) {
-      const clampedDt = Math.min(0.05, dt);
-      recoil = Math.max(0, recoil - clampedDt * 8.8);
+      const clampedDt = Math.min(0.05, Math.max(0, dt));
+      const prof = VIEWMODEL_ALIGNMENT[currentMarker];
+      const [kickBack, pitchMul, rollJolt, recoveryRate] = prof.recoilProfile;
+
+      recoil = Math.max(0, recoil - clampedDt * recoveryRate);
       if (pumpCycle > 0) {
-        pumpCycle = Math.max(0, pumpCycle - clampedDt * 3.1);
+        const pumpRate = currentMarker === 'pgp' ? 2.15 : 2.75;
+        pumpCycle = Math.max(0, pumpCycle - clampedDt * pumpRate);
       }
       if (visorWipeTimer > 0) {
         visorWipeTimer = Math.max(0, visorWipeTimer - clampedDt);
+      }
+      if (equipTimer > 0) {
+        equipTimer = Math.max(0, equipTimer - clampedDt);
+      }
+      if (co2SwapTimer > 0) {
+        co2SwapTimer = Math.max(0, co2SwapTimer - clampedDt);
+      }
+      if (dryFireTimer > 0) {
+        dryFireTimer = Math.max(0, dryFireTimer - clampedDt);
       }
 
       if (flashTimer > 0) {
@@ -907,35 +1309,96 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
       const bobX = Math.cos(bobPhase) * 0.0085 * speedNorm * (1 - airLift * 0.6);
       const bobY = Math.abs(Math.sin(bobPhase)) * 0.0095 * speedNorm * (1 - airLift * 0.6);
 
-      root.position.set(
-        basePos.x + bobX - duckBlend * 0.018,
-        basePos.y - bobY - duckBlend * 0.022 - airLift * 0.012 + recoil * 0.012,
-        basePos.z + recoil * 0.052,
-      );
-      root.rotation.set(recoil * 0.145 - airLift * 0.025, 0, -duckBlend * 0.12);
+      // 1. Equip / holster draw sweep offset
+      let animPosX = 0;
+      let animPosY = 0;
+      let animPosZ = 0;
+      let animPitch = 0;
+      let animYaw = 0;
+      let animRoll = 0;
 
-      // Authentic mechanical bolt / backblock / pump-handle cycling!
+      if (equipTimer > 0) {
+        const u = 1 - equipTimer / EQUIP_DURATION; // 0 -> 1
+        const inv = 1 - u;
+        const ease = inv * inv * (3 - 2 * inv);
+        animPosX += 0.045 * ease;
+        animPosY -= 0.145 * ease;
+        animPosZ += 0.065 * ease;
+        animPitch -= 0.44 * ease;
+        animRoll += 0.22 * ease;
+      }
+
+      // 2. CO2 tank / 12g cartridge swap dip, twist-lock & recovery
+      if (co2SwapTimer > 0) {
+        const p = 1 - co2SwapTimer / Math.max(0.1, co2SwapDuration); // 0 -> 1
+        const dipWeight =
+          p < 0.26
+            ? p / 0.26
+            : p > 0.74
+              ? Math.max(0, (1 - p) / 0.26)
+              : 1;
+        const smoothDip = dipWeight * dipWeight * (3 - 2 * dipWeight);
+        // Quarter-turn thread-on wrist twist + lock impulse around p=0.66
+        const twistWave = p >= 0.26 && p <= 0.74 ? Math.sin(((p - 0.26) / 0.48) * Math.PI * 4) : 0;
+        const lockPulse = p >= 0.62 && p <= 0.72 ? Math.sin(((p - 0.62) / 0.10) * Math.PI) : 0;
+        if (!co2SwapHissed && p >= 0.64) {
+          co2SwapHissed = true;
+          flashTimer = Math.max(flashTimer, 0.032);
+        }
+
+        animPosX -= 0.055 * smoothDip;
+        animPosY -= 0.155 * smoothDip - lockPulse * 0.014;
+        animPosZ += 0.042 * smoothDip;
+        animPitch += 0.28 * smoothDip + lockPulse * 0.055;
+        animYaw += 0.14 * smoothDip;
+        animRoll += 0.54 * smoothDip + twistWave * 0.095;
+      }
+
+      // 3. Dry-fire `NO AIR` / empty click sharp mechanical jolt
+      if (dryFireTimer > 0) {
+        const d = dryFireTimer / DRY_FIRE_DURATION; // 1 -> 0
+        const snap = Math.sin(d * Math.PI * 2.5) * d;
+        animPosZ -= 0.011 * d;
+        animPitch -= 0.042 * d + snap * 0.018;
+        animRoll += recoilRollSign * 0.058 * snap;
+      }
+
+      root.position.set(
+        basePos.x + bobX - duckBlend * 0.018 + animPosX,
+        basePos.y - bobY - duckBlend * 0.022 - airLift * 0.012 + recoil * 0.012 + animPosY,
+        basePos.z + recoil * kickBack + animPosZ,
+      );
+      root.rotation.set(
+        recoil * pitchMul - airLift * 0.025 + animPitch,
+        animYaw,
+        -duckBlend * 0.12 + recoil * rollJolt * recoilRollSign + animRoll,
+      );
+
+      // Drive real multi-frame MD3 pump animation (`pgp` 10 frames, `trracer` 5 frames)
+      if (activeMd3Slot) {
+        updateMd3PumpFrames(activeMd3Slot);
+      }
+
+      // Procedural mechanical bolt / backblock / pump-handle cycling (always updated for fallback & bolt ref!)
       bolt.position.z = -0.012 + recoil * 0.042;
       cockerRecipChrome.position.z = recoil * 0.042;
       cockingRod.position.z = 0.018 + recoil * 0.034;
       carbineKnob.position.z = -0.11 + recoil * 0.048;
 
-      // Live trigger-finger squeeze synced with marker trigger blade & recoil!
       triggerBlade.rotation.x = -0.25 + recoil * 0.32;
       if (rightGlove.triggerFinger) {
         rightGlove.triggerFinger.rotation.x = -recoil * 0.24;
         rightGlove.triggerFinger.position.z = -0.036 + recoil * 0.007;
       }
 
-      // Smooth sinusoidal back-and-forth hand pump stroke on PGP / Trracer
       const pumpPull = Math.sin(pumpCycle * Math.PI);
       pumpSlide.position.z = pumpPull * 0.062;
       const pumpOffsetZ = MARKER_PROFILES[currentMarker].pumpAction ? pumpPull * 0.062 : 0;
 
-      // Left gloved hand: either locked onto foregrip / pumping PGP slide, OR performing snappy visor wipe!
+      // Left gloved hand: foregrip/pump on procedural rig, OR snappy visor wipe on both procedural & MD3!
       if (visorWipeTimer > 0) {
-        const p = 1 - visorWipeTimer / VISOR_WIPE_DURATION; // 0 -> 1
-        // Smooth lift-in (0..0.22), rapid left-to-right visor swipe (0.22..0.72), return (0.72..1.0)
+        leftGlove.group.visible = true;
+        const p = 1 - visorWipeTimer / VISOR_WIPE_DURATION;
         const liftWeight =
           p < 0.22
             ? p / 0.22
@@ -946,7 +1409,6 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
         const swipeT = p <= 0.22 ? 0 : p >= 0.72 ? 1 : (p - 0.22) / 0.5;
         const easeSwipe = swipeT * swipeT * (3 - 2 * swipeT);
 
-        // Sweep across camera visor cleanly above the marker sightline!
         const wipeX = -0.34 + easeSwipe * 0.38;
         const wipeY = 0.24 - Math.sin(easeSwipe * Math.PI) * 0.055;
         const wipeZ = 0.04 - Math.sin(easeSwipe * Math.PI) * 0.04;
@@ -962,6 +1424,7 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
           leftRestRot.z + (-1.35 + easeSwipe * 0.65 - leftRestRot.z) * easeLift,
         );
       } else {
+        leftGlove.group.visible = activeMd3Slot === null;
         leftGlove.group.position.set(leftRestPos.x, leftRestPos.y, leftRestPos.z + pumpOffsetZ);
         leftGlove.group.rotation.copy(leftRestRot);
       }
@@ -969,21 +1432,70 @@ export function createFirstPersonMarkerRig(initialTeamColor: TeamColor = 'blue')
   };
 }
 
+/** Alias matching Wave 2 contract naming (`createFirstPersonMarker` / `createFirstPersonMarkerRig`). */
+export const createFirstPersonMarker = createFirstPersonMarkerRig;
+
 export function createThirdPersonPlayerRig(color: TeamColor): ThirdPersonPlayerRig {
   return createCharacterRig(color);
 }
 
-export function createWorldFlagMesh(colorHex: number): THREE.Group {
+// ============================================================================
+// WORLD CTF FLAG MESH (ALL 4 TEAM COLORS + NEUTRAL GOLD + REAL MD2 UPGRADE!)
+// ============================================================================
+
+function resolveFlagColorAndTeam(colorHexOrTeam: number | TeamFlagColor): { hex: number; team: TeamFlagColor } {
+  if (typeof colorHexOrTeam === 'string') {
+    const key: TeamFlagColor = colorHexOrTeam in FLAG_COLOR_HEX ? colorHexOrTeam : 'neutral';
+    return { hex: FLAG_COLOR_HEX[key], team: key };
+  }
+  const hex = colorHexOrTeam;
+  if (hex === TEAM_HEX.red) return { hex, team: 'red' };
+  if (hex === TEAM_HEX.blue) return { hex, team: 'blue' };
+  if (hex === TEAM_HEX.purple) return { hex, team: 'purple' };
+  if (hex === TEAM_HEX.yellow) return { hex, team: 'yellow' };
+
+  // Nearest-color fallback for custom team hex tints
+  const c = new THREE.Color(hex);
+  let bestTeam: TeamFlagColor = 'neutral';
+  let bestDist = Infinity;
+  const cmp = new THREE.Color();
+  for (const key of ['red', 'blue', 'yellow', 'purple', 'neutral'] as const) {
+    cmp.setHex(FLAG_COLOR_HEX[key]);
+    const dr = c.r - cmp.r;
+    const dg = c.g - cmp.g;
+    const db = c.b - cmp.b;
+    const d = dr * dr + dg * dg + db * db;
+    if (d < bestDist) {
+      bestDist = d;
+      bestTeam = key;
+    }
+  }
+  return { hex, team: bestTeam };
+}
+
+/**
+ * Builds a competitive CTF world flag supporting all 4 DP2 team colors (`red`, `blue`, `yellow`,
+ * `purple`) plus neutral gold (`neutral` / hex), with crisp procedural pole + reactive cloth TSL
+ * fallback and automatic lazy upgrade to real 6-frame waving `models/items/flag/tris.md2`!
+ */
+export function createWorldFlagMesh(colorHexOrTeam: number | TeamFlagColor): THREE.Group {
+  const { hex: colorHex, team: teamKey } = resolveFlagColorAndTeam(colorHexOrTeam);
+
   const group = new THREE.Group();
+  group.name = `world_flag_${teamKey}`;
+
+  const proceduralWrap = new THREE.Group();
+  proceduralWrap.name = 'flag_procedural';
+
   const poleMat = new THREE.MeshStandardMaterial({ color: 0xe6edf5, metalness: 0.88, roughness: 0.18 });
   const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 2.35, 10), poleMat);
   pole.position.y = 1.175;
   pole.castShadow = true;
-  group.add(pole);
+  proceduralWrap.add(pole);
 
   const finial = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), poleMat);
   finial.position.y = 2.36;
-  group.add(finial);
+  proceduralWrap.add(finial);
 
   const reactiveFlag = createReactiveFlagMaterial(colorHex, {
     waveAmp: 0.085,
@@ -994,8 +1506,8 @@ export function createWorldFlagMesh(colorHex: number): THREE.Group {
   const cloth = new THREE.Mesh(new THREE.PlaneGeometry(0.98, 0.58, 14, 4), reactiveFlag.material);
   cloth.position.set(0.49, 1.98, 0);
   cloth.name = 'flag_cloth';
-  group.add(cloth);
-  group.userData.flagMaterial = reactiveFlag;
+  proceduralWrap.add(cloth);
+  group.add(proceduralWrap);
 
   // Subtle vertical beacon ring for clear competitive sightlines
   const ringMat = new THREE.MeshBasicMaterial({
@@ -1009,6 +1521,207 @@ export function createWorldFlagMesh(colorHex: number): THREE.Group {
   ring.position.y = 0.06;
   ring.userData.dp3NoDynamicShadow = true;
   group.add(ring);
+
+  // Real 6-frame MD2 wave animation handle hooked cleanly into `flagMaterial.update`!
+  let md2Parsed: ParsedMd2 | null = null;
+  let md2Geom: THREE.BufferGeometry | null = null;
+  let md2MatRef: THREE.MeshStandardMaterial | null = null;
+  let md2HasSkinTex = false;
+  let md2WavePhase = 0;
+
+  const baseUpdate = reactiveFlag.update.bind(reactiveFlag);
+  const wrappedHandle: ReactiveFlagMaterialHandle = {
+    material: reactiveFlag.material,
+    uCarrierVel: reactiveFlag.uCarrierVel,
+    update(dt: number, carrierVel?: THREE.Vector3 | [number, number, number]) {
+      baseUpdate(dt, carrierVel);
+      if (md2Parsed && md2Geom && md2Parsed.numFrames > 1) {
+        const speed = carrierVel
+          ? Array.isArray(carrierVel)
+            ? Math.hypot(carrierVel[0], carrierVel[2])
+            : Math.hypot(carrierVel.x, carrierVel.z)
+          : 0;
+        md2WavePhase = (md2WavePhase + Math.min(0.05, Math.max(0, dt)) * (4.2 + speed * 0.48)) % md2Parsed.numFrames;
+        const fA = Math.floor(md2WavePhase) % md2Parsed.numFrames;
+        const fB = (fA + 1) % md2Parsed.numFrames;
+        const alpha = md2WavePhase - Math.floor(md2WavePhase);
+        interpolateMd2Geometry(md2Parsed, fA, fB, alpha, md2Geom);
+      }
+    },
+    setColor(nextHex: number) {
+      reactiveFlag.setColor(nextHex);
+      ringMat.color.setHex(nextHex);
+      if (md2MatRef) {
+        if (md2HasSkinTex) {
+          md2MatRef.color.setHex(0xffffff).lerp(new THREE.Color(nextHex), 0.25);
+        } else {
+          md2MatRef.color.setHex(nextHex);
+        }
+        md2MatRef.emissive.setHex(nextHex);
+      }
+    },
+    dispose() {
+      reactiveFlag.dispose();
+    },
+  };
+  group.userData.flagMaterial = wrappedHandle;
+  group.userData.flagTeam = teamKey;
+
+  // Lazy non-blocking upgrade to real DP3 `models/items/flag/tris.md2` + team skin!
+  if (typeof fetch === 'function') {
+    const skinPath = FLAG_SKIN_PATHS[teamKey];
+    void Promise.all([loadParsedMd2(ITEM_MODEL_PATHS.flag), loadDp3AssetTexture(skinPath, true)])
+      .then(([parsed, skinTex]) => {
+        if (!parsed || parsed.numTriangles === 0) return;
+        const geom = buildMd2Geometry(parsed, 0);
+        const rawHeight = Math.max(0.1, parsed.boundsMax[1] - parsed.boundsMin[1]);
+        const targetScale = 2.35 / rawHeight;
+
+        const md2Mat = new THREE.MeshStandardMaterial({
+          color: skinTex ? new THREE.Color(0xffffff).lerp(new THREE.Color(colorHex), 0.25) : new THREE.Color(colorHex),
+          emissive: new THREE.Color(colorHex),
+          emissiveIntensity: 0.22,
+          roughness: 0.56,
+          metalness: 0.08,
+          side: THREE.DoubleSide,
+        });
+        if (skinTex) md2Mat.map = skinTex;
+        const md2Mesh = new THREE.Mesh(geom, md2Mat);
+        md2Mesh.name = 'flag_md2';
+        md2Mesh.scale.setScalar(targetScale);
+        md2Mesh.castShadow = true;
+        md2Mesh.receiveShadow = true;
+        group.add(md2Mesh);
+
+        md2Parsed = parsed;
+        md2Geom = geom;
+        md2MatRef = md2Mat;
+        md2HasSkinTex = Boolean(skinTex);
+        proceduralWrap.visible = false;
+        group.userData.usesRealMd2 = true;
+      })
+      .catch(() => {
+        // Standalone fallback stays active silently
+      });
+  }
+
+  return group;
+}
+
+// ============================================================================
+// PAINT & SMOKE GRENADE MESH (SHARP PROCEDURAL FALLBACK + REAL MD2 UPGRADE!)
+// ============================================================================
+
+/**
+ * Creates a crisp 3D paint or smoke grenade mesh (`air` flight or `ground` pickup/drop pose).
+ * Renders immediately via an ultra-lean procedural canister and lazily promotes to the real
+ * DP3 `.md2` (`models/items/grenades/{paint,smoke}/{air,ground}.md2`) when assets are available.
+ */
+export function createGrenadeMesh(
+  kind: GrenadeVisualKind = 'paint',
+  teamColorOrHex?: TeamColor | number,
+  pose: GrenadeVisualPose = 'air',
+): THREE.Group {
+  const isSmoke = kind === 'smoke';
+  const bandHex = isSmoke
+    ? 0xd6e1ec
+    : typeof teamColorOrHex === 'string'
+      ? (TEAM_HEX[teamColorOrHex] ?? TEAM_HEX.red)
+      : typeof teamColorOrHex === 'number'
+        ? teamColorOrHex
+        : 0xff6b42;
+
+  const group = new THREE.Group();
+  group.name = `grenade_${kind}_${pose}`;
+  group.userData.dp3NoDynamicShadow = true;
+  group.userData.dp3NoReflection = true;
+
+  const proceduralWrap = new THREE.Group();
+  proceduralWrap.name = 'grenade_procedural';
+
+  const shellMat = new THREE.MeshStandardMaterial({
+    color: isSmoke ? 0x5c6d61 : 0x2a323e,
+    metalness: isSmoke ? 0.36 : 0.44,
+    roughness: isSmoke ? 0.52 : 0.38,
+  });
+  const bandMat = new THREE.MeshStandardMaterial({
+    color: bandHex,
+    emissive: new THREE.Color(bandHex),
+    emissiveIntensity: isSmoke ? 0.14 : 0.34,
+    metalness: 0.16,
+    roughness: 0.28,
+  });
+  const hardwareMat = new THREE.MeshStandardMaterial({
+    color: 0xd8b454,
+    metalness: 0.82,
+    roughness: 0.24,
+  });
+
+  // Compact ribbed canister + hazard/team band + fuse/spoon/pin
+  const body = new THREE.Mesh(
+    new THREE.CylinderGeometry(isSmoke ? 0.036 : 0.042, isSmoke ? 0.036 : 0.042, isSmoke ? 0.14 : 0.115, 10),
+    shellMat,
+  );
+  proceduralWrap.add(body);
+
+  const band = new THREE.Mesh(
+    new THREE.CylinderGeometry(isSmoke ? 0.038 : 0.045, isSmoke ? 0.038 : 0.045, 0.042, 10),
+    bandMat,
+  );
+  proceduralWrap.add(band);
+
+  const fuse = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.018, 0.028, 8), hardwareMat);
+  fuse.position.y = isSmoke ? 0.082 : 0.068;
+  proceduralWrap.add(fuse);
+
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.015, 0.0035, 5, 8), hardwareMat);
+  ring.position.set(-0.022, isSmoke ? 0.084 : 0.072, 0);
+  proceduralWrap.add(ring);
+
+  mergeStaticMeshesByMaterial(proceduralWrap);
+  group.add(proceduralWrap);
+
+  // Lazy non-blocking upgrade to real DP3 `.md2` geometry!
+  if (typeof fetch === 'function') {
+    const relPath = isSmoke
+      ? pose === 'ground'
+        ? ITEM_MODEL_PATHS.grenade_smoke_ground
+        : ITEM_MODEL_PATHS.grenade_smoke_air
+      : pose === 'ground'
+        ? ITEM_MODEL_PATHS.grenade_paint_ground
+        : ITEM_MODEL_PATHS.grenade_paint_air;
+
+    void loadItemMd2(relPath, 0)
+      .then((geom) => {
+        if (!geom) return;
+        const box = geom.boundingBox;
+        const maxDim = box
+          ? Math.max(0.05, box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z)
+          : 0.45;
+        const targetSpan = isSmoke ? 0.22 : 0.18;
+        const scale = targetSpan / maxDim;
+
+        const md2Mat = new THREE.MeshStandardMaterial({
+          color: isSmoke ? 0x6b7c70 : bandHex,
+          emissive: new THREE.Color(bandHex),
+          emissiveIntensity: isSmoke ? 0.10 : 0.22,
+          metalness: isSmoke ? 0.42 : 0.34,
+          roughness: isSmoke ? 0.46 : 0.32,
+        });
+        const md2Mesh = new THREE.Mesh(geom, md2Mat);
+        md2Mesh.name = `grenade_md2_${kind}_${pose}`;
+        md2Mesh.scale.setScalar(scale);
+        md2Mesh.userData.dp3NoDynamicShadow = true;
+        md2Mesh.userData.dp3NoReflection = true;
+        group.add(md2Mesh);
+
+        proceduralWrap.visible = false;
+        group.userData.usesRealMd2 = true;
+      })
+      .catch(() => {
+        // Standalone fallback stays active silently
+      });
+  }
 
   return group;
 }

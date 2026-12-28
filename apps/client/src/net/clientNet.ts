@@ -1,7 +1,9 @@
 import {
   BinaryDecodeContext,
+  ChatMessageEvent,
   ClientMessage,
   DEFAULT_ROOM_SETTINGS,
+  DropItemKind,
   MapVoteState,
   OP_BINARY_PONG,
   OP_BINARY_SNAPSHOT,
@@ -10,6 +12,7 @@ import {
   RoomSettings,
   ServerMessage,
   SpectateMode,
+  TeamId,
   WorldSnapshot,
   decodeBinarySnapshot,
   decodeServerPing,
@@ -23,6 +26,7 @@ export interface NetListeners {
   onClose(): void;
   onMessage(msg: ServerMessage): void;
   onSnapshot(snap: WorldSnapshot): void;
+  onChat?(event: ChatMessageEvent): void;
 }
 
 export interface NetDiagnostics {
@@ -65,14 +69,18 @@ export class Dp3NetClient {
     slotToPlayer: new Map(),
     flagIds: [],
     platIds: [],
+    doorIds: [],
+    breakableIds: [],
     roomId: 'room-1',
     mapName: 'pbcup',
     mapTitle: 'DP3',
     mode: 'ctf',
+    activeTeamCount: 2,
     teamColors: { 1: 'purple', 2: 'blue' },
     settings: { ...DEFAULT_ROOM_SETTINGS },
     matchOver: false,
     voteState: null,
+    mvpId: null,
   };
 
   private readonly pooledSnap: WorldSnapshot = {
@@ -85,8 +93,13 @@ export class Dp3NetClient {
     roundNumber: 1,
     roundState: 'active',
     roundTimerMs: 0,
+    activeTeamCount: 2,
     scores: { 1: 0, 2: 0 },
     teamColors: { 1: 'purple', 2: 'blue' },
+    aliveCounts: { 1: 0, 2: 0 },
+    matchTimeRemainingMs: undefined,
+    roundCountdownMs: 0,
+    mvpId: null,
     players: [],
     projectiles: [],
     flags: [],
@@ -94,6 +107,10 @@ export class Dp3NetClient {
     grenadeEvents: [],
     smokeClouds: [],
     plats: [],
+    droppedItems: [],
+    doors: [],
+    breakables: [],
+    shatterEvents: [],
     shotEvents: [],
     matchOver: false,
     voteState: null,
@@ -153,6 +170,24 @@ export class Dp3NetClient {
 
   setSpectateMode(mode?: SpectateMode): void {
     this.send({ type: 'spectate_mode', mode });
+  }
+
+  sendChat(scope: 'all' | 'team', text: string): void {
+    const clean = text.trim();
+    if (!clean) return;
+    this.send({ type: 'chat', scope, text: clean });
+  }
+
+  joinTeam(team: 0 | TeamId | 'auto'): void {
+    this.send({ type: 'join_team', team });
+  }
+
+  dropItem(kind: DropItemKind): void {
+    this.send({ type: 'drop_item', kind });
+  }
+
+  emptyCo2(): void {
+    this.send({ type: 'empty_co2' });
   }
 
   private sendPing(): void {
@@ -218,10 +253,20 @@ export class Dp3NetClient {
         } else if (msg.type === 'welcome') {
           this.binaryActive = Boolean(msg.binaryEnabled);
           this.latestVoteState = null;
+          this.decodeCtx.activeTeamCount = 2;
+          this.decodeCtx.doorIds = [];
+          this.decodeCtx.breakableIds = [];
           this.decodeCtx.matchOver = false;
           this.decodeCtx.voteState = null;
+          this.decodeCtx.mvpId = null;
+          this.pooledSnap.activeTeamCount = 2;
           this.pooledSnap.matchOver = false;
           this.pooledSnap.voteState = null;
+          this.pooledSnap.mvpId = null;
+          if (this.pooledSnap.droppedItems) this.pooledSnap.droppedItems.length = 0;
+          if (this.pooledSnap.doors) this.pooledSnap.doors.length = 0;
+          if (this.pooledSnap.breakables) this.pooledSnap.breakables.length = 0;
+          if (this.pooledSnap.shatterEvents) this.pooledSnap.shatterEvents.length = 0;
           if (msg.settings) {
             this.roomSettings = { ...msg.settings };
             this.decodeCtx.settings = { ...msg.settings };
@@ -238,6 +283,7 @@ export class Dp3NetClient {
           this.decodeCtx.mapName = msg.mapName;
           this.decodeCtx.mapTitle = msg.mapTitle;
           this.decodeCtx.mode = msg.mode;
+          this.decodeCtx.activeTeamCount = msg.activeTeamCount ?? 2;
           this.decodeCtx.teamColors = { ...msg.teamColors };
           if (msg.settings) {
             this.roomSettings = { ...msg.settings };
@@ -246,20 +292,34 @@ export class Dp3NetClient {
           }
           this.decodeCtx.flagIds = msg.flagIds;
           this.decodeCtx.platIds = msg.platIds ?? [];
+          this.decodeCtx.doorIds = msg.doorIds ?? [];
+          this.decodeCtx.breakableIds = msg.breakableIds ?? [];
           this.decodeCtx.pickupMask = msg.pickupMask;
           this.decodeCtx.matchOver = Boolean(msg.matchOver);
           this.decodeCtx.voteState = msg.voteState ?? null;
+          this.decodeCtx.mvpId = msg.mvpId ?? null;
           this.latestVoteState = msg.voteState ?? null;
           this.decodeCtx.slotToPlayer.clear();
           for (const r of msg.roster) {
             this.decodeCtx.slotToPlayer.set(r.slot, r);
           }
+          this.pooledSnap.activeTeamCount = msg.activeTeamCount ?? 2;
+          if (msg.aliveCounts) this.pooledSnap.aliveCounts = { ...msg.aliveCounts };
+          if (msg.matchTimeRemainingMs !== undefined) {
+            this.pooledSnap.matchTimeRemainingMs = msg.matchTimeRemainingMs;
+          }
+          if (msg.roundCountdownMs !== undefined) {
+            this.pooledSnap.roundCountdownMs = msg.roundCountdownMs;
+          }
+          this.pooledSnap.mvpId = msg.mvpId ?? null;
           this.pooledSnap.kills = msg.kills;
           this.pooledSnap.announcements = msg.announcements;
           this.pooledSnap.rooms = msg.rooms;
           this.pooledSnap.pickupMask = msg.pickupMask;
           this.pooledSnap.matchOver = Boolean(msg.matchOver);
           this.pooledSnap.voteState = msg.voteState ?? null;
+        } else if (msg.type === 'chat') {
+          this.listeners.onChat?.(msg.event);
         } else if (msg.type === 'snapshot') {
           this.recordSnapArrival(now);
           if (msg.snapshot.settings) {

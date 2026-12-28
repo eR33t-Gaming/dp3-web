@@ -4,19 +4,26 @@ import {
   CONTENTS_LADDER,
   MASK_PLAYERSOLID,
   MASK_SHOT,
+  TeamId,
   Vec3,
   createTraceResult,
 } from '@dp3/bsp';
 import {
   BARREL_PROFILES,
+  BARREL_RANK,
   DUCK_EYE_Z,
+  DoorSnapshot,
   MARKER_PROFILES,
+  MARKER_RANK,
   MatchWorld,
   PLAYER_DUCK_MAXS,
   PLAYER_MINS,
   PLAYER_STAND_MAXS,
   SimPlayer,
   STAND_EYE_Z,
+  normalizeBarrelId,
+  normalizeHopperCapacity,
+  normalizeMarkerId,
 } from '@dp3/sim';
 
 // Zero-allocation module-level scratch structures (single-threaded synchronous server tick)
@@ -78,6 +85,84 @@ const COVER_RAY_DIRS: readonly [number, number][] = [
   [0.70710678, -0.70710678],
 ];
 
+const ALL_TEAMS: readonly TeamId[] = [1, 2, 3, 4];
+const EMPTY_DOORS: readonly DoorSnapshot[] = [];
+
+/**
+ * Zero-allocation 3D segment-vs-AABB slab hit test.
+ * Returns earliest intersection fraction in [0..1], or -1 on miss.
+ */
+function segmentHitsAabb(
+  sx: number,
+  sy: number,
+  sz: number,
+  ex: number,
+  ey: number,
+  ez: number,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): number {
+  let tmin = 0;
+  let tmax = 1;
+
+  const dx = ex - sx;
+  if (dx > -1e-6 && dx < 1e-6) {
+    if (sx < minX || sx > maxX) return -1;
+  } else {
+    const inv = 1 / dx;
+    let t1 = (minX - sx) * inv;
+    let t2 = (maxX - sx) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return -1;
+  }
+
+  const dy = ey - sy;
+  if (dy > -1e-6 && dy < 1e-6) {
+    if (sy < minY || sy > maxY) return -1;
+  } else {
+    const inv = 1 / dy;
+    let t1 = (minY - sy) * inv;
+    let t2 = (maxY - sy) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return -1;
+  }
+
+  const dz = ez - sz;
+  if (dz > -1e-6 && dz < 1e-6) {
+    if (sz < minZ || sz > maxZ) return -1;
+  } else {
+    const inv = 1 / dz;
+    let t1 = (minZ - sz) * inv;
+    let t2 = (maxZ - sz) * inv;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return -1;
+  }
+
+  return tmin;
+}
+
 // Share immutable navgraph & A* workspace across rooms on the same cached BspMapData
 const NAV_GRAPH_CACHE = new WeakMap<BspMapData, BspNavGraph>();
 
@@ -135,15 +220,34 @@ export class BspNavGraph {
   private openHeap = new Int32Array(0);
   private searchStamp = 0;
 
-  // Precomputed tactical node indices per lane/zone
+  // Precomputed tactical node indices per lane/zone (supports both 2-team & 4-team maps!)
+  readonly activeTeamCount: 2 | 4;
   readonly midfieldByLane: { [-1]: number[]; 0: number[]; 1: number[] } = { [-1]: [], 0: [], 1: [] };
-  readonly defenseNodes: { 1: number[]; 2: number[] } = { 1: [], 2: [] };
+  readonly defenseNodes: Record<TeamId, number[]> = { 1: [], 2: [], 3: [], 4: [] };
   readonly highGroundNodes: number[] = [];
-  readonly teamAnchors: { 1: Vec3; 2: Vec3 } = { 1: [0, 0, 32], 2: [0, 0, 32] };
+  readonly teamAnchors: Record<TeamId, Vec3> = {
+    1: [0, 0, 32],
+    2: [0, 0, 32],
+    3: [0, 0, 32],
+    4: [0, 0, 32],
+  };
   readonly axisXY: [number, number] = [1, 0];
 
   constructor(map: BspMapData, collider: BspCollider) {
     this.collider = collider;
+    let hasFourTeams = map.activeTeamCount === 4;
+    if (!hasFourTeams) {
+      for (let i = 0; i < map.spawns.length && !hasFourTeams; i++) {
+        if (map.spawns[i].team === 3 || map.spawns[i].team === 4) hasFourTeams = true;
+      }
+      for (let i = 0; i < map.flags.length && !hasFourTeams; i++) {
+        if (map.flags[i].team === 3 || map.flags[i].team === 4) hasFourTeams = true;
+      }
+      for (let i = 0; i < map.bases.length && !hasFourTeams; i++) {
+        if (map.bases[i].team === 3 || map.bases[i].team === 4) hasFourTeams = true;
+      }
+    }
+    this.activeTeamCount = hasFourTeams ? 4 : 2;
     const [minX, minY] = map.bounds.mins;
     const [maxX, maxY] = map.bounds.maxs;
     const spanX = Math.max(256, maxX - minX);
@@ -449,11 +553,15 @@ export class BspNavGraph {
 
     const t1Spawns = map.spawns.filter((s) => s.team === 1 && !isJailOrigin(s.origin) && !isInJailRegion(s.origin));
     const t2Spawns = map.spawns.filter((s) => s.team === 2 && !isJailOrigin(s.origin) && !isInJailRegion(s.origin));
+    const t3Spawns = map.spawns.filter((s) => s.team === 3 && !isJailOrigin(s.origin) && !isInJailRegion(s.origin));
+    const t4Spawns = map.spawns.filter((s) => s.team === 4 && !isJailOrigin(s.origin) && !isInJailRegion(s.origin));
 
-    const maxS = Math.max(t1Spawns.length, t2Spawns.length);
+    const maxS = Math.max(t1Spawns.length, t2Spawns.length, t3Spawns.length, t4Spawns.length);
     for (let i = 0; i < maxS; i++) {
       if (i < t1Spawns.length) seedEntity(t1Spawns[i].origin);
       if (i < t2Spawns.length) seedEntity(t2Spawns[i].origin);
+      if (i < t3Spawns.length) seedEntity(t3Spawns[i].origin);
+      if (i < t4Spawns.length) seedEntity(t4Spawns[i].origin);
     }
     for (const f of map.flags) seedEntity(f.origin);
     for (const b of map.bases) seedEntity(b.center);
@@ -1285,21 +1393,20 @@ export class BspNavGraph {
       return false;
     };
 
-    const t1Pts = [
-      ...map.bases.filter((b) => b.team === 1).map((b) => b.center),
-      ...map.flags.filter((f) => f.team === 1).map((f) => f.origin),
-      ...map.spawns.filter((s) => s.team === 1 && !isJailSpawn(s.origin)).slice(0, 4).map((s) => s.origin),
-    ];
-    const t2Pts = [
-      ...map.bases.filter((b) => b.team === 2).map((b) => b.center),
-      ...map.flags.filter((f) => f.team === 2).map((f) => f.origin),
-      ...map.spawns.filter((s) => s.team === 2 && !isJailSpawn(s.origin)).slice(0, 4).map((s) => s.origin),
+    const collectTeamPts = (teamId: TeamId): Vec3[] => [
+      ...map.bases.filter((b) => b.team === teamId).map((b) => b.center),
+      ...map.flags.filter((f) => f.team === teamId).map((f) => f.origin),
+      ...map.spawns.filter((s) => s.team === teamId && !isJailSpawn(s.origin)).slice(0, 4).map((s) => s.origin),
     ];
 
-    const a1 = avgOrigin(t1Pts, [map.bounds.mins[0], 0, 32]);
-    const a2 = avgOrigin(t2Pts, [map.bounds.maxs[0], 0, 32]);
+    const a1 = avgOrigin(collectTeamPts(1), [map.bounds.mins[0], 0, 32]);
+    const a2 = avgOrigin(collectTeamPts(2), [map.bounds.maxs[0], 0, 32]);
+    const a3 = avgOrigin(collectTeamPts(3), [0, map.bounds.mins[1], 32]);
+    const a4 = avgOrigin(collectTeamPts(4), [0, map.bounds.maxs[1], 32]);
     this.teamAnchors[1] = a1;
     this.teamAnchors[2] = a2;
+    this.teamAnchors[3] = a3;
+    this.teamAnchors[4] = a4;
 
     const abX = a2[0] - a1[0];
     const abY = a2[1] - a1[1];
@@ -1310,6 +1417,20 @@ export class BspNavGraph {
     this.axisXY[1] = ay;
     const latX = -ay;
     const latY = ax;
+
+    const isFourTeam = this.activeTeamCount === 4;
+    const centerX = isFourTeam ? (a1[0] + a2[0] + a3[0] + a4[0]) * 0.25 : (a1[0] + a2[0]) * 0.5;
+    const centerY = isFourTeam ? (a1[1] + a2[1] + a3[1] + a4[1]) * 0.25 : (a1[1] + a2[1]) * 0.5;
+    const avgTeamRadius = isFourTeam
+      ? Math.max(
+          256,
+          (Math.hypot(a1[0] - centerX, a1[1] - centerY) +
+            Math.hypot(a2[0] - centerX, a2[1] - centerY) +
+            Math.hypot(a3[0] - centerX, a3[1] - centerY) +
+            Math.hypot(a4[0] - centerX, a4[1] - centerY)) *
+            0.25,
+        )
+      : abLen * 0.5;
 
     // Measure lateral spread of main-component nodes to calibrate left/mid/right thirds
     const latVals = new Float32Array(n);
@@ -1369,47 +1490,116 @@ export class BspNavGraph {
       }
 
       if (this.componentId[i] !== largestComp) continue;
-      const p = this.progress[i];
-      if (p >= 0.28 && p <= 0.72) {
-        this.midfieldByLane[laneId].push(i);
-      }
-      if (p >= 0.22 && p <= 0.78) {
-        this.highGroundNodes.push(i);
-      }
-      if (p >= 0.22 && p <= 0.44) {
-        this.defenseNodes[1].push(i);
-      } else if (p >= 0.56 && p <= 0.78) {
-        this.defenseNodes[2].push(i);
+      if (isFourTeam) {
+        const dCenter = Math.hypot(nx - centerX, ny - centerY);
+        if (dCenter <= avgTeamRadius * 0.65) {
+          this.midfieldByLane[laneId].push(i);
+        }
+        if (dCenter <= avgTeamRadius * 0.78) {
+          this.highGroundNodes.push(i);
+        }
+        // Assign forward bunker defense zones around each of the 4 team bases (never spawn camping!)
+        let closestTeam: TeamId = 1;
+        let closestDist = Infinity;
+        for (let ti = 0; ti < ALL_TEAMS.length; ti++) {
+          const tid = ALL_TEAMS[ti];
+          const anc = this.teamAnchors[tid];
+          const dT = Math.hypot(nx - anc[0], ny - anc[1]);
+          if (dT < closestDist) {
+            closestDist = dT;
+            closestTeam = tid;
+          }
+        }
+        if (closestDist >= avgTeamRadius * 0.2 && closestDist <= avgTeamRadius * 0.72) {
+          this.defenseNodes[closestTeam].push(i);
+        }
+      } else {
+        const p = this.progress[i];
+        if (p >= 0.28 && p <= 0.72) {
+          this.midfieldByLane[laneId].push(i);
+        }
+        if (p >= 0.22 && p <= 0.78) {
+          this.highGroundNodes.push(i);
+        }
+        if (p >= 0.22 && p <= 0.44) {
+          this.defenseNodes[1].push(i);
+        } else if (p >= 0.56 && p <= 0.78) {
+          this.defenseNodes[2].push(i);
+        }
       }
     }
 
     // Prioritize cover-adjacent bunker positions at the front of each tactical list
-    const sortByBunkerQuality = (list: number[], idealProgress: number) => {
-      list.sort((ia, ib) => {
-        const covA = this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 1 : 0;
-        const covB = this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 1 : 0;
-        if (covA !== covB) return covB - covA;
-        return Math.abs(this.progress[ia] - idealProgress) - Math.abs(this.progress[ib] - idealProgress);
-      });
-    };
-    sortByBunkerQuality(this.midfieldByLane[-1], 0.5);
-    sortByBunkerQuality(this.midfieldByLane[0], 0.5);
-    sortByBunkerQuality(this.midfieldByLane[1], 0.5);
-    sortByBunkerQuality(this.defenseNodes[1], 0.35);
-    sortByBunkerQuality(this.defenseNodes[2], 0.65);
+    if (isFourTeam) {
+      const sortByCenterQuality = (list: number[]) => {
+        list.sort((ia, ib) => {
+          const covA = this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 1 : 0;
+          const covB = this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 1 : 0;
+          if (covA !== covB) return covB - covA;
+          const da = Math.hypot(this.nodeX[ia] - centerX, this.nodeY[ia] - centerY);
+          const db = Math.hypot(this.nodeX[ib] - centerX, this.nodeY[ib] - centerY);
+          return da - db;
+        });
+      };
+      sortByCenterQuality(this.midfieldByLane[-1]);
+      sortByCenterQuality(this.midfieldByLane[0]);
+      sortByCenterQuality(this.midfieldByLane[1]);
 
-    // Rank elevated midfield power angles (height + waist cover + center control) for Duel mode
-    this.highGroundNodes.sort((ia, ib) => {
-      const scoreA =
-        this.nodeZ[ia] +
-        (this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 36 : 0) -
-        Math.abs(this.progress[ia] - 0.5) * 180;
-      const scoreB =
-        this.nodeZ[ib] +
-        (this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 36 : 0) -
-        Math.abs(this.progress[ib] - 0.5) * 180;
-      return scoreB - scoreA;
-    });
+      const idealDefDist = avgTeamRadius * 0.42;
+      for (let ti = 0; ti < ALL_TEAMS.length; ti++) {
+        const tid = ALL_TEAMS[ti];
+        const anc = this.teamAnchors[tid];
+        this.defenseNodes[tid].sort((ia, ib) => {
+          const covA = this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 1 : 0;
+          const covB = this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 1 : 0;
+          if (covA !== covB) return covB - covA;
+          const da = Math.abs(Math.hypot(this.nodeX[ia] - anc[0], this.nodeY[ia] - anc[1]) - idealDefDist);
+          const db = Math.abs(Math.hypot(this.nodeX[ib] - anc[0], this.nodeY[ib] - anc[1]) - idealDefDist);
+          return da - db;
+        });
+      }
+
+      this.highGroundNodes.sort((ia, ib) => {
+        const da = Math.hypot(this.nodeX[ia] - centerX, this.nodeY[ia] - centerY);
+        const db = Math.hypot(this.nodeX[ib] - centerX, this.nodeY[ib] - centerY);
+        const scoreA =
+          this.nodeZ[ia] +
+          (this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 36 : 0) -
+          (da / avgTeamRadius) * 140;
+        const scoreB =
+          this.nodeZ[ib] +
+          (this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 36 : 0) -
+          (db / avgTeamRadius) * 140;
+        return scoreB - scoreA;
+      });
+    } else {
+      const sortByBunkerQuality = (list: number[], idealProgress: number) => {
+        list.sort((ia, ib) => {
+          const covA = this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 1 : 0;
+          const covB = this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 1 : 0;
+          if (covA !== covB) return covB - covA;
+          return Math.abs(this.progress[ia] - idealProgress) - Math.abs(this.progress[ib] - idealProgress);
+        });
+      };
+      sortByBunkerQuality(this.midfieldByLane[-1], 0.5);
+      sortByBunkerQuality(this.midfieldByLane[0], 0.5);
+      sortByBunkerQuality(this.midfieldByLane[1], 0.5);
+      sortByBunkerQuality(this.defenseNodes[1], 0.35);
+      sortByBunkerQuality(this.defenseNodes[2], 0.65);
+
+      // Rank elevated midfield power angles (height + waist cover + center control) for Duel mode
+      this.highGroundNodes.sort((ia, ib) => {
+        const scoreA =
+          this.nodeZ[ia] +
+          (this.coverScore[ia] >= 1 && this.coverScore[ia] <= 4 ? 36 : 0) -
+          Math.abs(this.progress[ia] - 0.5) * 180;
+        const scoreB =
+          this.nodeZ[ib] +
+          (this.coverScore[ib] >= 1 && this.coverScore[ib] <= 4 ? 36 : 0) -
+          Math.abs(this.progress[ib] - 0.5) * 180;
+        return scoreB - scoreA;
+      });
+    }
 
     // Fallback if a map's geometry is asymmetric
     if (this.midfieldByLane[0].length === 0) {
@@ -1420,6 +1610,14 @@ export class BspNavGraph {
     if (this.midfieldByLane[-1].length === 0) this.midfieldByLane[-1].push(...this.midfieldByLane[0]);
     if (this.midfieldByLane[1].length === 0) this.midfieldByLane[1].push(...this.midfieldByLane[0]);
     if (this.highGroundNodes.length === 0) this.highGroundNodes.push(...this.midfieldByLane[0]);
+    if (isFourTeam) {
+      for (let ti = 0; ti < ALL_TEAMS.length; ti++) {
+        const tid = ALL_TEAMS[ti];
+        if (this.defenseNodes[tid].length === 0) {
+          this.defenseNodes[tid].push(...this.midfieldByLane[0].slice(0, 12));
+        }
+      }
+    }
   }
 
   nearestNode(pos: Vec3, requiredComponent = -1): number {
@@ -1802,7 +2000,7 @@ interface BotMemory {
   wasOnGround: boolean;
   slideUntilMs: number;
   slideCooldownMs: number;
-  // Stuck detection over 520ms window + jump-pad / func_plat vertical transit tracking
+  // Stuck detection over 520ms window + jump-pad / func_plat / func_door / func_breakable tracking
   checkX: number;
   checkY: number;
   checkZ: number;
@@ -1810,6 +2008,15 @@ interface BotMemory {
   padFlightUntilMs: number;
   nextStuckCheckMs: number;
   stuckCount: number;
+  // Wave 2: CO2 noAir, dropped gear detour, sliding door pause, and breakable shattering
+  wasNoAir: boolean;
+  detourActive: boolean;
+  doorWaitStartMs: number;
+  breakTargetActive: boolean;
+  breakTargetX: number;
+  breakTargetY: number;
+  breakTargetZ: number;
+  breakWaitStartMs: number;
 }
 
 function wrapAngleDelta(delta: number): number {
@@ -1823,13 +2030,18 @@ export class BotDirector {
   readonly nav: BspNavGraph;
   private readonly memories = new Map<string, BotMemory>();
   private readonly playersBuf: SimPlayer[] = [];
-  private readonly teamAssignCount: { 1: number; 2: number } = { 1: 0, 2: 0 };
+  private readonly teamAssignCount: Record<TeamId, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  private readonly teamBaseCenters: (Vec3 | null)[] = [null, null, null, null, null];
   private botCounter = 0;
 
-  // Per-tick tactical role coordination caches (zero alloc!)
-  private readonly interceptAssigned: { 1: number; 2: number } = { 1: 0, 2: 0 };
-  private readonly escortAssigned: { 1: boolean; 2: boolean } = { 1: false, 2: false };
-  private readonly returnAssigned: { 1: boolean; 2: boolean } = { 1: false, 2: false };
+  // Per-tick tactical role coordination caches (zero alloc, full 4-team support!)
+  private readonly interceptAssigned: Record<TeamId, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  private readonly escortAssigned: Record<TeamId, boolean> = { 1: false, 2: false, 3: false, 4: false };
+  private readonly returnAssigned: Record<TeamId, boolean> = { 1: false, 2: false, 3: false, 4: false };
+  private readonly aliveCounts = new Int32Array(5);
+  private readonly friendlyCarriers: (SimPlayer | null)[] = [null, null, null, null, null];
+  private readonly ourFlagStolenBy: (SimPlayer | null)[] = [null, null, null, null, null];
+  private readonly anyCarriers: SimPlayer[] = [];
 
   constructor(private readonly world: MatchWorld) {
     let cached = NAV_GRAPH_CACHE.get(world.map);
@@ -1838,6 +2050,12 @@ export class BotDirector {
       NAV_GRAPH_CACHE.set(world.map, cached);
     }
     this.nav = cached;
+    for (let i = 0; i < world.map.bases.length; i++) {
+      const b = world.map.bases[i];
+      if (!this.teamBaseCenters[b.team]) {
+        this.teamBaseCenters[b.team] = b.center;
+      }
+    }
   }
 
   nextBotCallsign(): string {
@@ -1894,32 +2112,227 @@ export class BotDirector {
         padFlightUntilMs: 0,
         nextStuckCheckMs: now + 350,
         stuckCount: 0,
+        wasNoAir: false,
+        detourActive: false,
+        doorWaitStartMs: 0,
+        breakTargetActive: false,
+        breakTargetX: 0,
+        breakTargetY: 0,
+        breakTargetZ: 0,
+        breakWaitStartMs: 0,
       };
       this.memories.set(bot.id, mem);
     }
     return mem;
   }
 
-  private hasLineOfSight(eye: Vec3, other: SimPlayer, distSq: number): boolean {
+  private isLineBlockedByDoor(a: Vec3, b: Vec3, doors: readonly DoorSnapshot[]): boolean {
+    const n = doors.length;
+    if (n === 0) return false;
+    const ax = a[0];
+    const ay = a[1];
+    const az = a[2];
+    const bx = b[0];
+    const by = b[1];
+    const bz = b[2];
+    const rMinX = ax < bx ? ax : bx;
+    const rMaxX = ax > bx ? ax : bx;
+    const rMinY = ay < by ? ay : by;
+    const rMaxY = ay > by ? ay : by;
+    for (let i = 0; i < n; i++) {
+      const d = doors[i];
+      if (d.state === 'open') continue;
+      if (rMaxX < d.mins[0] || rMinX > d.maxs[0] || rMaxY < d.mins[1] || rMinY > d.maxs[1]) continue;
+      if (
+        segmentHitsAabb(
+          ax,
+          ay,
+          az,
+          bx,
+          by,
+          bz,
+          d.mins[0],
+          d.mins[1],
+          d.mins[2],
+          d.maxs[0],
+          d.maxs[1],
+          d.maxs[2],
+        ) >= 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasLineOfSight(eye: Vec3, other: SimPlayer, distSq: number, doors: readonly DoorSnapshot[]): boolean {
     const ox = other.pmove.origin[0];
     const oy = other.pmove.origin[1];
     const oz = other.pmove.origin[2];
     SCRATCH_EYE_B[0] = ox;
     SCRATCH_EYE_B[1] = oy;
     SCRATCH_EYE_B[2] = oz + (other.pmove.ducked ? 0 : 14);
-    if (!this.world.isLineBlockedBySmoke(eye, SCRATCH_EYE_B)) {
+    if (
+      !this.world.isLineBlockedBySmoke(eye, SCRATCH_EYE_B) &&
+      !this.isLineBlockedByDoor(eye, SCRATCH_EYE_B, doors)
+    ) {
       const tr = this.world.collider.traceRayInto(eye, SCRATCH_EYE_B, MASK_SHOT, TR_LOS);
       if (!tr.hit) return true;
     }
     // Check head peek over waist-high bunkers within medium range
     if (!other.pmove.ducked && distSq < 1150 * 1150) {
       SCRATCH_EYE_B[2] = oz + STAND_EYE_Z + 4;
-      if (!this.world.isLineBlockedBySmoke(eye, SCRATCH_EYE_B)) {
+      if (
+        !this.world.isLineBlockedBySmoke(eye, SCRATCH_EYE_B) &&
+        !this.isLineBlockedByDoor(eye, SCRATCH_EYE_B, doors)
+      ) {
         const trHead = this.world.collider.traceRayInto(eye, SCRATCH_EYE_B, MASK_SHOT, TR_LOS);
         if (!trHead.hit) return true;
       }
     }
     return false;
+  }
+
+  private findNearestCo2Goal(bot: SimPlayer, myComp: number, now: number, outGoal: Vec3): boolean {
+    const bx = bot.pmove.origin[0];
+    const by = bot.pmove.origin[1];
+    const bz = bot.pmove.origin[2];
+    let bestScore = Infinity;
+    let found = false;
+
+    const pickups = this.world.pickups;
+    for (let i = 0; i < pickups.length; i++) {
+      const pk = pickups[i];
+      if (!pk.available || pk.kind !== 'co2') continue;
+      const pn = this.nav.nearestNode(pk.origin);
+      const reachable = pn < 0 || myComp < 0 || this.nav.componentId[pn] === myComp;
+      const d = Math.hypot(pk.origin[0] - bx, pk.origin[1] - by, (pk.origin[2] - bz) * 1.5);
+      const score = reachable ? d : d + 100000;
+      if (score < bestScore) {
+        bestScore = score;
+        outGoal[0] = pk.origin[0];
+        outGoal[1] = pk.origin[1];
+        outGoal[2] = pk.origin[2];
+        found = true;
+      }
+    }
+
+    const dropped = this.world.droppedItems;
+    for (let i = 0; i < dropped.length; i++) {
+      const item = dropped[i];
+      if (!item.grounded || item.kind !== 'co2') continue;
+      if (item.dropperId === bot.id && now - item.spawnedAtMs < 500) continue;
+      const dn = this.nav.nearestNode(item.origin);
+      const reachable = dn < 0 || myComp < 0 || this.nav.componentId[dn] === myComp;
+      const d = Math.hypot(item.origin[0] - bx, item.origin[1] - by, (item.origin[2] - bz) * 1.5);
+      const score = reachable ? d : d + 100000;
+      if (score < bestScore) {
+        bestScore = score;
+        outGoal[0] = item.origin[0];
+        outGoal[1] = item.origin[1];
+        outGoal[2] = item.origin[2];
+        found = true;
+      }
+    }
+
+    return found && bestScore < 100000;
+  }
+
+  private findNearbyDroppedGearGoal(bot: SimPlayer, now: number, outGoal: Vec3): boolean {
+    const dropped = this.world.droppedItems;
+    const count = dropped.length;
+    if (count === 0) return false;
+
+    const bx = bot.pmove.origin[0];
+    const by = bot.pmove.origin[1];
+    const bz = bot.pmove.origin[2];
+    const curMarkerRank = MARKER_RANK[bot.marker];
+    const curBarrelRank = BARREL_RANK[bot.barrel];
+    const spareTotal =
+      bot.co2Spares.g12 + bot.co2Spares.oz7 + bot.co2Spares.oz12 + bot.co2Spares.oz20;
+    const needCo2 =
+      bot.noAir ||
+      (bot.co2Max > 0 && bot.co2 / bot.co2Max < 0.35) ||
+      spareTotal <= 1;
+
+    let bestDistSq = 160 * 160;
+    let found = false;
+
+    for (let i = 0; i < count; i++) {
+      const item = dropped[i];
+      if (!item.grounded) continue;
+      if (item.dropperId === bot.id && now - item.spawnedAtMs < 600) continue;
+
+      let desirable = false;
+      if (item.kind === 'marker') {
+        desirable = MARKER_RANK[normalizeMarkerId(item.subtype, 'pgp')] > curMarkerRank;
+      } else if (item.kind === 'co2') {
+        desirable = needCo2;
+      } else if (item.kind === 'barrel') {
+        desirable = BARREL_RANK[normalizeBarrelId(item.subtype, 'none')] > curBarrelRank;
+      } else if (item.kind === 'hopper') {
+        desirable = normalizeHopperCapacity(item.subtype) > bot.hopperMax;
+      }
+      if (!desirable) continue;
+
+      const dx = item.origin[0] - bx;
+      const dy = item.origin[1] - by;
+      const dz = item.origin[2] - bz;
+      if (dz > 64 || dz < -64) continue;
+      const dSq = dx * dx + dy * dy;
+      if (dSq >= bestDistSq) continue;
+
+      // Confirm clear path so bots never slam into a wall trying to grab gear behind cover
+      SCRATCH_P0[0] = bx;
+      SCRATCH_P0[1] = by;
+      SCRATCH_P0[2] = bz + 16;
+      SCRATCH_P1[0] = item.origin[0];
+      SCRATCH_P1[1] = item.origin[1];
+      SCRATCH_P1[2] = item.origin[2] + 12;
+      const tr = this.world.collider.traceRayInto(SCRATCH_P0, SCRATCH_P1, MASK_PLAYERSOLID, TR_A);
+      if (tr.hit) continue;
+
+      bestDistSq = dSq;
+      outGoal[0] = item.origin[0];
+      outGoal[1] = item.origin[1];
+      outGoal[2] = item.origin[2];
+      found = true;
+    }
+
+    return found;
+  }
+
+  private pickEnemyCarrierToIntercept(bot: SimPlayer): SimPlayer | null {
+    const team = bot.team;
+    // Priority 1: enemy carrying OUR team's own flag!
+    const thief = this.ourFlagStolenBy[team];
+    if (thief && thief.alive && thief.team !== team) {
+      return thief;
+    }
+
+    // Priority 2: closest enemy carrying any flag (neutral center flag or rival team's flag)
+    const carriers = this.anyCarriers;
+    const count = carriers.length;
+    if (count === 0) return null;
+
+    const bx = bot.pmove.origin[0];
+    const by = bot.pmove.origin[1];
+    const isFourTeam = this.world.activeTeamCount === 4;
+    let best: SimPlayer | null = null;
+    let bestDistSq = isFourTeam ? 950 * 950 : Infinity;
+
+    for (let i = 0; i < count; i++) {
+      const c = carriers[i];
+      if (c.team === team) continue;
+      const dx = c.pmove.origin[0] - bx;
+      const dy = c.pmove.origin[1] - by;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = c;
+      }
+    }
+    return best;
   }
 
   private pickMidfieldNode(lane: -1 | 0 | 1, seed: number): number {
@@ -1957,43 +2370,59 @@ export class BotDirector {
     mem: BotMemory,
     players: SimPlayer[],
     now: number,
-    enemyCarrier1: SimPlayer | null,
-    enemyCarrier2: SimPlayer | null,
-    friendlyCarrier1: SimPlayer | null,
-    friendlyCarrier2: SimPlayer | null,
-    aliveCount1: number,
-    aliveCount2: number,
   ): void {
     const team = bot.team;
     const mode = this.world.mode;
-    const enemyCarrier = team === 1 ? enemyCarrier1 : enemyCarrier2;
-    const friendlyCarrier = team === 1 ? friendlyCarrier1 : friendlyCarrier2;
+    const isInstagib = mode === 'instagib';
+    const isFourTeam = this.world.activeTeamCount === 4;
+    const friendlyCarrier = this.friendlyCarriers[team];
     const bx = bot.pmove.origin[0];
     const by = bot.pmove.origin[1];
+    mem.detourActive = false;
 
-    // 1. Carrying flag -> sprint home to capture!
+    // 1. Carrying flag -> sprint home to OUR team's base to capture!
     if (bot.carryingFlagId) {
-      const homeBase = this.world.map.bases.find((b) => b.team === team);
+      const homeBase = this.teamBaseCenters[team] ?? this.nav.teamAnchors[team];
       if (homeBase) {
-        this.setGoal(mem, homeBase.center[0], homeBase.center[1], homeBase.center[2]);
+        this.setGoal(mem, homeBase[0], homeBase[1], homeBase[2]);
         return;
       }
     }
 
-    // 2. CTF tactical coordination (intercept, escort, return, flag assault)
+    // 1b. Out of CO2 (`noAir`): prioritize nearest available CO2 map pickup or grounded dropped CO2!
+    if (bot.noAir && !isInstagib) {
+      const myNode = this.nav.nearestNode(bot.pmove.origin);
+      const myComp = myNode >= 0 ? this.nav.componentId[myNode] : this.nav.mainComponent;
+      if (this.findNearestCo2Goal(bot, myComp, now, SCRATCH_GOAL)) {
+        this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
+        return;
+      }
+    }
+
+    // 1c. Opportunistic nearby safe dropped upgrade / needed CO2 within ~160u
+    if (!isInstagib && !mem.targetId && this.findNearbyDroppedGearGoal(bot, now, SCRATCH_GOAL)) {
+      mem.detourActive = true;
+      this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
+      return;
+    }
+
+    // 2. CTF tactical coordination (intercept, escort, return, multi-team flag assault)
     if (mode === 'ctf' && this.world.flags.length > 0) {
-      // 2a. Intercept enemy flag carrier! Up to 2 bots cut off the carrier's escape vector
-      if (enemyCarrier && this.interceptAssigned[team] < 2) {
+      // 2a. Intercept enemy flag carrier! (Up to 2 bots in 2-team, 1 bot in 4-team 2v2v2v2)
+      const maxInterceptors = isFourTeam ? 1 : 2;
+      const enemyCarrier =
+        this.interceptAssigned[team] < maxInterceptors ? this.pickEnemyCarrierToIntercept(bot) : null;
+      if (enemyCarrier) {
         this.interceptAssigned[team]++;
         const ex = enemyCarrier.pmove.origin[0];
         const ey = enemyCarrier.pmove.origin[1];
         const ez = enemyCarrier.pmove.origin[2];
         const distToCarrier = Math.hypot(ex - bx, ey - by);
-        const enemyBase = this.world.map.bases.find((b) => b.team === enemyCarrier.team);
+        const enemyBase = this.teamBaseCenters[enemyCarrier.team];
         if (enemyBase && distToCarrier > 360) {
           // Lead intercept point 220u ahead toward enemy capture base!
-          const toBaseX = enemyBase.center[0] - ex;
-          const toBaseY = enemyBase.center[1] - ey;
+          const toBaseX = enemyBase[0] - ex;
+          const toBaseY = enemyBase[1] - ey;
           const toBaseLen = Math.hypot(toBaseX, toBaseY) || 1;
           const lead = Math.min(240, toBaseLen * 0.45);
           this.setGoal(mem, ex + (toBaseX / toBaseLen) * lead, ey + (toBaseY / toBaseLen) * lead, ez);
@@ -2021,10 +2450,10 @@ export class BotDirector {
         const cx = friendlyCarrier.pmove.origin[0];
         const cy = friendlyCarrier.pmove.origin[1];
         const cz = friendlyCarrier.pmove.origin[2];
-        const homeBase = this.world.map.bases.find((b) => b.team === team);
+        const homeBase = this.teamBaseCenters[team];
         if (homeBase) {
-          const dx = homeBase.center[0] - cx;
-          const dy = homeBase.center[1] - cy;
+          const dx = homeBase[0] - cx;
+          const dy = homeBase[1] - cy;
           const len = Math.hypot(dx, dy) || 1;
           const lead = Math.min(180, len * 0.5);
           this.setGoal(mem, cx + (dx / len) * lead, cy + (dy / len) * lead, cz);
@@ -2035,7 +2464,7 @@ export class BotDirector {
       }
 
       // 2d. Opening breakout (first 2.8s after spawn): flankers & anchors burst hard into midfield lanes
-      //     while runners immediately rush center/enemy flag!
+      //     while runners immediately rush center/nearest enemy flag!
       const timeAliveMs = now - mem.spawnTimeMs;
       const isCenterFlag = this.world.flags.length === 1 && this.world.flags[0].team === 0;
       if (timeAliveMs < 2800 && !isCenterFlag && mem.role !== 'runner') {
@@ -2046,14 +2475,14 @@ export class BotDirector {
         }
       }
 
-      // 2e. Anchor pushes to forward midfield bunker (NEVER camps spawn!) and collapses if enemies threaten base
+      // 2e. Anchor pushes to forward midfield bunker (NEVER camps spawn!) and collapses if ANY enemy threatens base
       if (mem.role === 'anchor') {
-        const ownBase = this.world.map.bases.find((b) => b.team === team);
+        const ownBase = this.teamBaseCenters[team];
         if (ownBase) {
           for (let i = 0; i < players.length; i++) {
             const p = players[i];
-            if (!p.alive || p.team === team) continue;
-            const dBase = Math.hypot(p.pmove.origin[0] - ownBase.center[0], p.pmove.origin[1] - ownBase.center[1]);
+            if (!p.alive || p.isSpectator || p.team === team) continue;
+            const dBase = Math.hypot(p.pmove.origin[0] - ownBase[0], p.pmove.origin[1] - ownBase[1]);
             if (dBase < 950) {
               this.setGoal(mem, p.pmove.origin[0], p.pmove.origin[1], p.pmove.origin[2]);
               return;
@@ -2073,7 +2502,7 @@ export class BotDirector {
         }
       }
 
-      // 2f. Runners & Flankers push REACHABLE enemy or neutral center flag!
+      // 2f. Runners & Flankers push nearest REACHABLE enemy (flag.team !== team) or neutral center flag!
       const myNode = this.nav.nearestNode(bot.pmove.origin);
       const myComp = myNode >= 0 ? this.nav.componentId[myNode] : this.nav.mainComponent;
       const bzGoal = bot.pmove.origin[2];
@@ -2099,12 +2528,12 @@ export class BotDirector {
       }
     }
 
-    // Find closest alive enemy (shared zero-alloc lookup for elim / duel / instagib / fallback)
+    // Find closest alive enemy across ANY opposing team (p.team !== team)
     let closestEnemy: SimPlayer | null = null;
     let minSq = Infinity;
     for (let i = 0; i < players.length; i++) {
       const p = players[i];
-      if (!p.alive || p.team === team) continue;
+      if (!p.alive || p.isSpectator || p.team === team) continue;
       const dx = p.pmove.origin[0] - bx;
       const dy = p.pmove.origin[1] - by;
       const dSq = dx * dx + dy * dy;
@@ -2116,7 +2545,7 @@ export class BotDirector {
 
     // 3a. ELIM mode: survival / cover / bunker-peeking (avoid suicidal midfield rushes; focused clutch when last alive!)
     if (mode === 'elim') {
-      const myTeamAlive = team === 1 ? aliveCount1 : aliveCount2;
+      const myTeamAlive = this.aliveCounts[team];
       const isClutch = myTeamAlive === 1;
       const timeAliveMs = now - mem.spawnTimeMs;
 
@@ -2236,28 +2665,37 @@ export class BotDirector {
     const isDuel = mode === 'duel';
     const isInstagib = mode === 'instagib';
 
-    // Reuse scratch player list (ZERO per-tick array allocation!)
+    // Reuse scratch player list & 4-team tactical caches (ZERO per-tick array allocation!)
     const players = this.playersBuf;
     players.length = 0;
-    let enemyCarrierForT1: SimPlayer | null = null;
-    let enemyCarrierForT2: SimPlayer | null = null;
-    let friendlyCarrierT1: SimPlayer | null = null;
-    let friendlyCarrierT2: SimPlayer | null = null;
-    let aliveCount1 = 0;
-    let aliveCount2 = 0;
+    this.aliveCounts.fill(0);
+    for (let t = 1; t <= 4; t++) {
+      this.friendlyCarriers[t] = null;
+      this.ourFlagStolenBy[t] = null;
+    }
+    this.anyCarriers.length = 0;
 
     for (const p of this.world.players.values()) {
       players.push(p);
-      if (p.alive) {
-        if (p.team === 1) aliveCount1++;
-        else aliveCount2++;
+      if (p.alive && !p.isSpectator) {
+        this.aliveCounts[p.team]++;
         if (p.carryingFlagId) {
-          if (p.team === 1) {
-            friendlyCarrierT1 = p;
-            enemyCarrierForT2 = p;
-          } else {
-            friendlyCarrierT2 = p;
-            enemyCarrierForT1 = p;
+          if (!this.friendlyCarriers[p.team]) {
+            this.friendlyCarriers[p.team] = p;
+          }
+          this.anyCarriers.push(p);
+        }
+      }
+    }
+
+    // Map any carried team flag directly to the enemy holding it (for 4-team priority interception!)
+    if (this.anyCarriers.length > 0 && this.world.flags.length > 0) {
+      for (let i = 0; i < this.world.flags.length; i++) {
+        const fl = this.world.flags[i];
+        if (fl.state === 'carried' && fl.team !== 0 && fl.carrierId) {
+          const holder = this.world.players.get(fl.carrierId);
+          if (holder && holder.alive && holder.team !== fl.team) {
+            this.ourFlagStolenBy[fl.team] = holder;
           }
         }
       }
@@ -2270,8 +2708,9 @@ export class BotDirector {
       }
     }
 
-    // Intermission Stand-Down: immediately stop firing/throwing grenades and decelerate cleanly during voting!
-    if (this.world.roundState === 'intermission') {
+    // Intermission Stand-Down & Pre-Round Countdown Hold:
+    // immediately hold fire/grenades and stand cleanly without false stuck counters!
+    if (this.world.roundState === 'intermission' || (this.world.roundCountdownMs ?? 0) > 0) {
       for (let pi = 0; pi < players.length; pi++) {
         const bot = players[pi];
         if (!bot.isBot) continue;
@@ -2291,6 +2730,10 @@ export class BotDirector {
           mem.lastSeenMs = -10000;
           mem.stuckCount = 0;
           mem.padFlightUntilMs = 0;
+          mem.doorWaitStartMs = 0;
+          mem.breakTargetActive = false;
+          mem.breakWaitStartMs = 0;
+          mem.spawnTimeMs = now;
           mem.checkX = bot.pmove.origin[0];
           mem.checkY = bot.pmove.origin[1];
           mem.checkZ = bot.pmove.origin[2];
@@ -2303,10 +2746,35 @@ export class BotDirector {
 
     this.interceptAssigned[1] = 0;
     this.interceptAssigned[2] = 0;
+    this.interceptAssigned[3] = 0;
+    this.interceptAssigned[4] = 0;
     this.escortAssigned[1] = false;
     this.escortAssigned[2] = false;
+    this.escortAssigned[3] = false;
+    this.escortAssigned[4] = false;
     this.returnAssigned[1] = false;
     this.returnAssigned[2] = false;
+    this.returnAssigned[3] = false;
+    this.returnAssigned[4] = false;
+
+    // Dynamic world doors & breakables (zero-GC pooled references!)
+    const doors = this.world.dynamics.getDoorSnapshots();
+    let hasClosedDoors = false;
+    for (let di = 0; di < doors.length; di++) {
+      if (doors[di].state !== 'open') {
+        hasClosedDoors = true;
+        break;
+      }
+    }
+    const activeDoors: readonly DoorSnapshot[] = hasClosedDoors ? doors : EMPTY_DOORS;
+    const breakables = this.world.dynamics.getBreakableSnapshots();
+    let hasIntactBreakables = false;
+    for (let bi = 0; bi < breakables.length; bi++) {
+      if (!breakables[bi].broken) {
+        hasIntactBreakables = true;
+        break;
+      }
+    }
 
     const scanMask = isDuel ? 1 : 3;
     const maxAcquireDistSq = isInstagib ? 3000 * 3000 : 2600 * 2600;
@@ -2318,10 +2786,15 @@ export class BotDirector {
       if (!bot.isBot) continue;
 
       const mem = this.getMemory(bot, now);
-      if (!bot.alive) {
+      if (!bot.alive || bot.isSpectator) {
         mem.wasAlive = false;
         mem.targetId = null;
         mem.padFlightUntilMs = 0;
+        mem.doorWaitStartMs = 0;
+        mem.breakTargetActive = false;
+        mem.breakWaitStartMs = 0;
+        mem.detourActive = false;
+        mem.wasNoAir = false;
         bot.firing = false;
         bot.wantThrowGrenade = false;
         bot.wantThrowSmoke = false;
@@ -2348,10 +2821,21 @@ export class BotDirector {
         mem.checkZ = bot.pmove.origin[2];
         mem.prevZ = bot.pmove.origin[2];
         mem.padFlightUntilMs = 0;
+        mem.doorWaitStartMs = 0;
+        mem.breakTargetActive = false;
+        mem.breakWaitStartMs = 0;
+        mem.detourActive = false;
+        mem.wasNoAir = false;
         mem.nextStuckCheckMs = now + 350;
       }
 
-      const myTeamAlive = bot.team === 1 ? aliveCount1 : aliveCount2;
+      // Trigger immediate CO2 search on transition into `noAir`!
+      if (bot.noAir && !mem.wasNoAir) {
+        mem.nextRepathMs = 0;
+      }
+      mem.wasNoAir = bot.noAir;
+
+      const myTeamAlive = this.aliveCounts[bot.team];
       const isClutch = isElim && myTeamAlive === 1;
 
       const bx = bot.pmove.origin[0];
@@ -2379,12 +2863,12 @@ export class BotDirector {
       SCRATCH_EYE_A[2] = eyeZ;
 
       // -----------------------------------------------------------------------
-      // 1. Staggered zero-alloc enemy LOS acquisition & target tracking (smoke-aware!)
+      // 1. Staggered zero-alloc enemy LOS acquisition & target tracking (smoke & door aware!)
       // -----------------------------------------------------------------------
       let target: SimPlayer | null = null;
       if (mem.targetId) {
         const cur = this.world.players.get(mem.targetId);
-        if (cur && cur.alive && cur.team !== bot.team) {
+        if (cur && cur.alive && !cur.isSpectator && cur.team !== bot.team) {
           const dx = cur.pmove.origin[0] - bx;
           const dy = cur.pmove.origin[1] - by;
           const dz = cur.pmove.origin[2] - bz;
@@ -2392,7 +2876,7 @@ export class BotDirector {
           if (dSq < maxAcquireDistSq) {
             // Re-verify locked target LOS at 32Hz (every 2nd tick) + instant smoke check every tick
             if (((tick + mem.stagger) & 1) === 0) {
-              if (this.hasLineOfSight(SCRATCH_EYE_A, cur, dSq)) {
+              if (this.hasLineOfSight(SCRATCH_EYE_A, cur, dSq, activeDoors)) {
                 target = cur;
                 mem.targetDistSq = dSq;
               } else {
@@ -2403,8 +2887,9 @@ export class BotDirector {
               SCRATCH_EYE_B[1] = cur.pmove.origin[1];
               SCRATCH_EYE_B[2] = cur.pmove.origin[2] + (cur.pmove.ducked ? 0 : 14);
               if (
-                this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) &&
-                !this.hasLineOfSight(SCRATCH_EYE_A, cur, dSq)
+                (this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) ||
+                  this.isLineBlockedByDoor(SCRATCH_EYE_A, SCRATCH_EYE_B, activeDoors)) &&
+                !this.hasLineOfSight(SCRATCH_EYE_A, cur, dSq, activeDoors)
               ) {
                 mem.targetId = null;
               } else {
@@ -2428,7 +2913,7 @@ export class BotDirector {
 
         for (let oi = 0; oi < players.length; oi++) {
           const other = players[oi];
-          if (!other.alive || other.team === bot.team) continue;
+          if (!other.alive || other.isSpectator || other.team === bot.team) continue;
           const dx = other.pmove.origin[0] - bx;
           const dy = other.pmove.origin[1] - by;
           const dz = other.pmove.origin[2] - bz;
@@ -2436,7 +2921,7 @@ export class BotDirector {
           // Prioritize enemy flag carriers heavily!
           const score = other.carryingFlagId ? dSq * 0.45 : dSq;
           if (score >= bestScore) continue;
-          if (this.hasLineOfSight(SCRATCH_EYE_A, other, dSq)) {
+          if (this.hasLineOfSight(SCRATCH_EYE_A, other, dSq, activeDoors)) {
             bestScore = score;
             bestRawDistSq = dSq;
             bestEnemy = other;
@@ -2470,37 +2955,51 @@ export class BotDirector {
       // -----------------------------------------------------------------------
       // 2. Objective selection & zero-GC binary-heap A* navigation
       // -----------------------------------------------------------------------
-      if (now >= mem.nextRepathMs || mem.pathLen === 0) {
-        this.chooseGoalInto(
-          bot,
-          mem,
-          players,
-          now,
-          enemyCarrierForT1,
-          enemyCarrierForT2,
-          friendlyCarrierT1,
-          friendlyCarrierT2,
-          aliveCount1,
-          aliveCount2,
-        );
+      // Quick staggered opportunistic detour for grounded dropped upgrades / CO2 within ~160u
+      if (
+        !target &&
+        !bot.carryingFlagId &&
+        !bot.noAir &&
+        !isInstagib &&
+        !mem.detourActive &&
+        this.world.droppedItems.length > 0 &&
+        ((tick + mem.stagger) & 7) === 0 &&
+        this.findNearbyDroppedGearGoal(bot, now, SCRATCH_GOAL)
+      ) {
+        mem.detourActive = true;
+        this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
+        mem.pathLen = 0;
+        mem.pathIdx = 0;
+        mem.nextRepathMs = now + 750;
+      }
+
+      if (now >= mem.nextRepathMs || (mem.pathLen === 0 && !mem.detourActive)) {
+        this.chooseGoalInto(bot, mem, players, now);
         SCRATCH_P0[0] = mem.goalX;
         SCRATCH_P0[1] = mem.goalY;
         SCRATCH_P0[2] = mem.goalZ;
 
-        // Runners carrying flags & 1v1 duelists take absolute fastest route; otherwise apply lane cohesion
-        const lanePref = bot.carryingFlagId || isDuel ? 99 : mem.lane;
-        mem.pathLen = this.nav.findPathInto(bot.pmove.origin, SCRATCH_P0, mem.pathIds, mem.pathFlags, lanePref);
-        mem.pathIdx = 0;
-        // Stagger repath intervals so multiple bots never spike A* on the same tick
-        const baseRepath =
-          this.nav.nodes.length > 1000
-            ? isDuel || isInstagib
-              ? 1450
-              : 1850
-            : isDuel || isInstagib
-              ? 850
-              : 1100;
-        mem.nextRepathMs = now + baseRepath + ((bot.slot * 173 + tick * 7) % 600);
+        if (mem.detourActive) {
+          // Short direct LOS walk to nearby dropped gear (~160u)
+          mem.pathLen = 0;
+          mem.pathIdx = 0;
+          mem.nextRepathMs = now + 750;
+        } else {
+          // Runners carrying flags, noAir CO2 sprints & 1v1 duelists take fastest route; else lane cohesion
+          const lanePref = bot.carryingFlagId || bot.noAir || isDuel ? 99 : mem.lane;
+          mem.pathLen = this.nav.findPathInto(bot.pmove.origin, SCRATCH_P0, mem.pathIds, mem.pathFlags, lanePref);
+          mem.pathIdx = 0;
+          // Stagger repath intervals so multiple bots never spike A* on the same tick
+          const baseRepath =
+            this.nav.nodes.length > 1000
+              ? isDuel || isInstagib
+                ? 1450
+                : 1850
+              : isDuel || isInstagib
+                ? 850
+                : 1100;
+          mem.nextRepathMs = now + baseRepath + ((bot.slot * 173 + tick * 7) % 600);
+        }
       }
 
       // Advance reached waypoints cleanly + hull-verified string-pulling (never cuts through gateposts or jump pads!)
@@ -2593,6 +3092,10 @@ export class BotDirector {
       if (bot.carryingFlagId && directGoalDist < 180 && Math.abs(mem.goalZ - bz) < 84) {
         mem.pathIdx = mem.pathLen;
       }
+      if (mem.detourActive && directGoalDist < 36) {
+        mem.detourActive = false;
+        mem.nextRepathMs = 0;
+      }
 
       let wpX = mem.goalX;
       let wpY = mem.goalY;
@@ -2609,7 +3112,104 @@ export class BotDirector {
       }
 
       // -----------------------------------------------------------------------
-      // 3. Net-progress stuck detection & escape (jump-pad & func_plat aware!)
+      // 2b. Sliding func_door & intact func_breakable doorway probes (zero-GC!)
+      // -----------------------------------------------------------------------
+      const toWpX = wpX - bx;
+      const toWpY = wpY - by;
+      const distToWp = Math.hypot(toWpX, toWpY);
+      const moveYaw = distToWp > 1 ? Math.atan2(toWpY, toWpX) : bot.yaw;
+      const moveDirX = distToWp > 1 ? toWpX / distToWp : Math.cos(moveYaw);
+      const moveDirY = distToWp > 1 ? toWpY / distToWp : Math.sin(moveYaw);
+
+      let waitingDoor: DoorSnapshot | null = null;
+      if (hasClosedDoors) {
+        const probeEx = bx + moveDirX * 88;
+        const probeEy = by + moveDirY * 88;
+        const probeZ = bz + 18;
+        let bestDoorFrac = 2;
+        for (let di = 0; di < doors.length; di++) {
+          const d = doors[di];
+          if (d.state === 'open') continue;
+          if (
+            bx < d.mins[0] - 110 ||
+            bx > d.maxs[0] + 110 ||
+            by < d.mins[1] - 110 ||
+            by > d.maxs[1] + 110
+          ) {
+            continue;
+          }
+          const frac = segmentHitsAabb(
+            bx,
+            by,
+            probeZ,
+            probeEx,
+            probeEy,
+            probeZ,
+            d.mins[0] - 18,
+            d.mins[1] - 18,
+            d.mins[2] - 24,
+            d.maxs[0] + 18,
+            d.maxs[1] + 18,
+            d.maxs[2] + 24,
+          );
+          if (frac >= 0 && frac < bestDoorFrac) {
+            bestDoorFrac = frac;
+            waitingDoor = d;
+          }
+        }
+      }
+      if (waitingDoor) {
+        if (mem.doorWaitStartMs === 0) mem.doorWaitStartMs = now;
+      } else {
+        mem.doorWaitStartMs = 0;
+      }
+      const pauseForDoor = waitingDoor !== null && now - mem.doorWaitStartMs < 2400;
+
+      // Check for intact func_breakable (glass / crate) blocking our doorway/path when not dueling an enemy
+      if (hasIntactBreakables && !target && !bot.noAir) {
+        if (mem.breakTargetActive || ((tick + mem.stagger) & 1) === 0) {
+          const reach = Math.min(180, Math.max(84, distToWp));
+          SCRATCH_P0[0] = bx;
+          SCRATCH_P0[1] = by;
+          SCRATCH_P0[2] = eyeZ;
+          SCRATCH_P1[0] = bx + moveDirX * reach;
+          SCRATCH_P1[1] = by + moveDirY * reach;
+          SCRATCH_P1[2] = Math.abs(wpZ - bz) < 48 ? eyeZ : wpZ + 18;
+          let brkHit = this.world.dynamics.raycastIntactBreakable(SCRATCH_P0, SCRATCH_P1);
+          if (!brkHit) {
+            // Also check knee/waist level for low crates sitting across a doorway
+            SCRATCH_P0[2] = bz + 4;
+            SCRATCH_P1[0] = bx + moveDirX * Math.min(128, reach);
+            SCRATCH_P1[1] = by + moveDirY * Math.min(128, reach);
+            SCRATCH_P1[2] = bz + 4;
+            brkHit = this.world.dynamics.raycastIntactBreakable(SCRATCH_P0, SCRATCH_P1);
+          }
+          if (brkHit) {
+            // Confirm no solid BSP wall sits in front of the breakable
+            const wallTr = this.world.collider.traceRayInto(SCRATCH_P0, brkHit.hitPos, MASK_SHOT, TR_LOS);
+            if (!wallTr.hit || wallTr.fraction > 0.92) {
+              mem.breakTargetActive = true;
+              mem.breakTargetX = brkHit.hitPos[0];
+              mem.breakTargetY = brkHit.hitPos[1];
+              mem.breakTargetZ = brkHit.hitPos[2];
+              if (mem.breakWaitStartMs === 0) mem.breakWaitStartMs = now;
+            } else {
+              mem.breakTargetActive = false;
+              mem.breakWaitStartMs = 0;
+            }
+          } else {
+            mem.breakTargetActive = false;
+            mem.breakWaitStartMs = 0;
+          }
+        }
+      } else {
+        mem.breakTargetActive = false;
+        mem.breakWaitStartMs = 0;
+      }
+      const breakingDoorway = mem.breakTargetActive && now - mem.breakWaitStartMs < 1400;
+
+      // -----------------------------------------------------------------------
+      // 3. Net-progress stuck detection & escape (jump-pad, func_plat, func_door & breakable aware!)
       // -----------------------------------------------------------------------
       const speed2d = Math.hypot(bot.pmove.velocity[0], bot.pmove.velocity[1]);
       if (now >= mem.nextStuckCheckMs) {
@@ -2620,11 +3220,11 @@ export class BotDirector {
         mem.checkZ = bz;
         mem.nextStuckCheckMs = now + 520;
 
-        // Only count as stuck if we're trying to navigate (not holding cover, flying off jump pad, or riding func_plat)
+        // Only count as stuck if we're trying to navigate (not holding cover, flying off jump pad, riding func_plat, or waiting on a sliding door / breaking glass)
         const distToGoal = Math.hypot(mem.goalX - bx, mem.goalY - by);
         const verticalTransit = isJumpPadAirborne || isRidingPlat || dispZ >= 20;
-        if (verticalTransit) {
-          if (isJumpPadAirborne || dispZ >= 28) {
+        if (verticalTransit || pauseForDoor || breakingDoorway) {
+          if (isJumpPadAirborne || dispZ >= 28 || pauseForDoor || breakingDoorway) {
             mem.stuckCount = 0;
           }
         } else if (disp < 52 && distToGoal > 90 && !target) {
@@ -2643,6 +3243,7 @@ export class BotDirector {
               const altLane: -1 | 0 | 1 = mem.lane === 0 ? (mem.strafeSign > 0 ? 1 : -1) : 0;
               const altIdx = this.pickMidfieldNode(altLane, tick + bot.slot * 5);
               if (altIdx >= 0) {
+                mem.detourActive = false;
                 this.setGoal(mem, this.nav.nodeX[altIdx], this.nav.nodeY[altIdx], this.nav.nodeZ[altIdx]);
                 SCRATCH_P0[0] = mem.goalX;
                 SCRATCH_P0[1] = mem.goalY;
@@ -2674,23 +3275,21 @@ export class BotDirector {
       mem.wasOnGround = bot.pmove.onGround;
 
       // -----------------------------------------------------------------------
-      // 4. Aiming, Ballistic Lead & Smoke-Gated Suppressive Pre-Fire
+      // 4. Aiming, Ballistic Lead, Breakable Shattering & Smoke-Gated Pre-Fire
       // -----------------------------------------------------------------------
-      const toWpX = wpX - bx;
-      const toWpY = wpY - by;
-      const distToWp = Math.hypot(toWpX, toWpY);
-      const moveYaw = distToWp > 1 ? Math.atan2(toWpY, toWpX) : bot.yaw;
-
       let desiredYaw = moveYaw;
       let desiredPitch = 0;
       let wantFire = false;
       let wantGrenade = false;
-      let suppressing = !target && now - mem.lastSeenMs < suppressWindowMs;
+      let suppressing = !target && !bot.noAir && !breakingDoorway && now - mem.lastSeenMs < suppressWindowMs;
       if (suppressing) {
         SCRATCH_EYE_B[0] = mem.lastSeenX;
         SCRATCH_EYE_B[1] = mem.lastSeenY;
         SCRATCH_EYE_B[2] = mem.lastSeenZ;
-        if (this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B)) {
+        if (
+          this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) ||
+          this.isLineBlockedByDoor(SCRATCH_EYE_A, SCRATCH_EYE_B, activeDoors)
+        ) {
           suppressing = false;
         }
       }
@@ -2750,11 +3349,20 @@ export class BotDirector {
         desiredYaw = Math.atan2(dy, dx) + mem.aimErrorYaw;
         desiredPitch = Math.max(-1.15, Math.min(1.15, Math.atan2(dz, horiz) + mem.aimErrorPitch));
 
-        // Mode-tuned reaction delay on brand-new target acquisition
+        // Mode-tuned reaction delay on brand-new target acquisition (skip firing when out of CO2)
         const reactionMs = isInstagib ? 35 : isDuel ? 40 : isClutch ? 55 : 75;
-        if (dist < maxFireDist && now - mem.firstSeenMs >= reactionMs) {
+        if (!bot.noAir && dist < maxFireDist && now - mem.firstSeenMs >= reactionMs) {
           wantFire = true;
         }
+      } else if (breakingDoorway) {
+        // Shatter intact glass/crate sitting across our doorway cleanly!
+        const dx = mem.breakTargetX - bx;
+        const dy = mem.breakTargetY - by;
+        const dz = mem.breakTargetZ - eyeZ;
+        const horiz = Math.hypot(dx, dy) || 1;
+        desiredYaw = Math.atan2(dy, dx);
+        desiredPitch = Math.max(-1.0, Math.min(1.0, Math.atan2(dz, horiz)));
+        wantFire = true;
       } else if (suppressing) {
         // Authentic DP2 lane-holding: rope paint across the bunker edge where enemy just ducked,
         // and occasionally lob a bouncing paint grenade to flush them out of cover (never through smoke!)
@@ -2875,10 +3483,10 @@ export class BotDirector {
               ? 440 * 440
               : 340 * 340;
 
-        if (bot.carryingFlagId) {
-          // Flag carrier NEVER stops to duel: bunny-hop sprint straight home while firing defensively!
+        if (bot.carryingFlagId || bot.noAir) {
+          // Flag carrier or CO2-starved bot NEVER stops to duel: bunny-hop sprint straight to objective!
           right = Math.max(-1, Math.min(1, right + mem.strafeSign * 0.25));
-          if (bot.pmove.onGround && !bot.pmove.jumpHeld && speed2d > 240 && distToWp > 90) {
+          if (bot.pmove.onGround && !bot.pmove.jumpHeld && speed2d > 240 && distToWp > 90 && !pauseForDoor) {
             wantJump = true;
           }
         } else if (nearCover >= 1 && mem.targetDistSq > bunkerPeekDistSq) {
@@ -2959,7 +3567,7 @@ export class BotDirector {
           (wpFlags & (EDGE_CROUCH | EDGE_LADDER)) === 0 &&
           wpZ <= bz + 28;
 
-        if (onFlatOpenRun && !isRidingPlat) {
+        if (onFlatOpenRun && !isRidingPlat && !pauseForDoor && !breakingDoorway) {
           const strafeCap = this.nav.cellSize >= 104 ? 450 : 405;
           if (bot.pmove.onGround && !bot.pmove.jumpHeld && speed2d >= 265) {
             // Take off once at sprint momentum (or chaining >300 u/s hops!)
@@ -2982,10 +3590,27 @@ export class BotDirector {
           }
         }
 
+        // Sliding func_door pause: ease into the 56u proximity trigger when closed, pause smoothly while opening!
+        if (pauseForDoor && waitingDoor) {
+          const doorScale = waitingDoor.state === 'opening' ? 0.14 : 0.62;
+          forward *= doorScale;
+          right *= 0.15;
+          wantJump = false;
+          wantCrouch = false;
+        } else if (breakingDoorway) {
+          // Hold steady at doorway while firing a crisp burst to shatter glass/crate!
+          forward *= 0.2;
+          right = 0;
+          wantJump = false;
+          wantCrouch = false;
+        }
+
         // Crouch-slide into flag pickups or bunker corners at high speed!
         if (
           bot.pmove.onGround &&
           !isRidingPlat &&
+          !pauseForDoor &&
+          !breakingDoorway &&
           speed2d > 260 &&
           distToGoal < 165 &&
           distToGoal > 45 &&

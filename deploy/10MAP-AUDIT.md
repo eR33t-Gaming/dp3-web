@@ -1,10 +1,10 @@
 # DP3-Web 10-Map Featured DP2 Corpus Audit
 
-- **Generated:** `2026-12-28T16:19:06.780Z`
+- **Generated:** `2026-12-28T18:12:44.221Z`
 - **DP2/DP3 Asset Source:** Mounted read-only (`pball`)
 - **Maps Audited:** 10 / 10 (`pbcup`, `blitz`, `castle1`, `shazam33`, `midnight`, `midnight2`, `propaint1`, `pbcup_sassault`, `airtime`, `builtin_speedball`)
 - **Overall Status:** **PASS** (10 PASS · 0 WARN · 0 FAIL)
-- **Simulation Budget:** 64 Hz × 20s (1280 ticks, 8 bots/map) — max avg tick **0.101 ms/tick** (budget < 2.0 ms), **0 NaN/void faults**
+- **Simulation Budget:** 64 Hz × 20s (1280 ticks, 8 bots/map) — max avg tick **0.124 ms/tick** (budget < 2.0 ms), **0 NaN/void faults**
 
 ## 1. Geometry, Lump 7 Lightmaps, Spawns & Open Doors
 
@@ -42,31 +42,31 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
 
 | Map | Build (ms) | Nodes | Directed Edges | Components | Main Comp % | Spawns in Main | Goal | T1 -> Goal | T2 -> Goal |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :--- | :---: | :---: |
-| `pbcup` | 25.5 | 333 | 2418 | 1 | 100% | 14/14 | `enemy_flag` | PASS (34wp) | PASS (30wp) |
-| `blitz` | 10.8 | 284 | 1698 | 1 | 100% | 20/20 | `center_flag` | PASS (11wp) | PASS (10wp) |
-| `castle1` | 50.8 | 1271 | 8799 | 1 | 100% | 22/22 | `enemy_flag` | PASS (146wp) | PASS (148wp) |
-| `shazam33` | 21.1 | 1042 | 8462 | 1 | 100% | 22/22 | `enemy_flag` | PASS (4wp) | PASS (53wp) |
-| `midnight` | 30.3 | 615 | 4219 | 1 | 100% | 65/65 | `enemy_flag` | PASS (38wp) | PASS (36wp) |
-| `midnight2` | 63.7 | 739 | 5665 | 1 | 100% | 72/72 | `enemy_flag` | PASS (46wp) | PASS (55wp) |
-| `propaint1` | 35 | 1316 | 10599 | 1 | 100% | 18/18 | `enemy_flag` | PASS (65wp) | PASS (64wp) |
-| `pbcup_sassault` | 60.7 | 1094 | 8481 | 1 | 100% | 16/16 | `enemy_flag` | PASS (40wp) | PASS (49wp) |
-| `airtime` | 36.3 | 907 | 7446 | 1 | 100% | 16/16 | `enemy_flag` | PASS (41wp) | PASS (40wp) |
-| `builtin_speedball` | 8.8 | 713 | 5969 | 1 | 100% | 10/10 | `enemy_flag` | PASS (27wp) | PASS (28wp) |
+| `pbcup` | 27.6 | 333 | 2418 | 1 | 100% | 14/14 | `enemy_flag` | PASS (34wp) | PASS (30wp) |
+| `blitz` | 9.9 | 284 | 1698 | 1 | 100% | 20/20 | `center_flag` | PASS (11wp) | PASS (10wp) |
+| `castle1` | 51.8 | 1271 | 8799 | 1 | 100% | 22/22 | `enemy_flag` | PASS (146wp) | PASS (148wp) |
+| `shazam33` | 21.8 | 1042 | 8462 | 1 | 100% | 22/22 | `enemy_flag` | PASS (4wp) | PASS (53wp) |
+| `midnight` | 31.3 | 615 | 4219 | 1 | 100% | 65/65 | `enemy_flag` | PASS (38wp) | PASS (36wp) |
+| `midnight2` | 78.3 | 739 | 5665 | 1 | 100% | 72/72 | `enemy_flag` | PASS (46wp) | PASS (55wp) |
+| `propaint1` | 38 | 1316 | 10599 | 1 | 100% | 18/18 | `enemy_flag` | PASS (65wp) | PASS (64wp) |
+| `pbcup_sassault` | 60.9 | 1094 | 8481 | 1 | 100% | 16/16 | `enemy_flag` | PASS (40wp) | PASS (49wp) |
+| `airtime` | 32.4 | 907 | 7446 | 1 | 100% | 16/16 | `enemy_flag` | PASS (41wp) | PASS (40wp) |
+| `builtin_speedball` | 8.2 | 713 | 5969 | 1 | 100% | 10/10 | `enemy_flag` | PASS (27wp) | PASS (28wp) |
 
 ## 4. 64 Hz 8-Bot CTF Soak (20s = 1280 Ticks/Map)
 
 | Map | Mode | Avg ms/tick | p99 ms | Splats | Kills | Captures | Score | Moved Bots | NaN / Void | Status |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: |
-| `pbcup` | `ctf` | 0.071 | 0.373 | 374 | 19 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `blitz` | `ctf` | 0.052 | 0.134 | 516 | 28 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `castle1` | `ctf` | 0.052 | 0.281 | 151 | 6 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `shazam33` | `ctf` | 0.039 | 0.168 | 105 | 7 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `midnight` | `ctf` | 0.056 | 0.161 | 127 | 1 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `midnight2` | `ctf` | 0.098 | 0.248 | 163 | 8 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `propaint1` | `ctf` | 0.035 | 0.135 | 183 | 5 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `pbcup_sassault` | `ctf` | 0.101 | 0.226 | 62 | 6 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `airtime` | `ctf` | 0.038 | 0.186 | 266 | 14 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
-| `builtin_speedball` | `ctf` | 0.017 | 0.044 | 436 | 32 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `pbcup` | `ctf` | 0.096 | 0.463 | 302 | 17 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `blitz` | `ctf` | 0.057 | 0.148 | 578 | 33 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `castle1` | `ctf` | 0.087 | 0.354 | 124 | 4 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `shazam33` | `ctf` | 0.047 | 0.193 | 105 | 7 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `midnight` | `ctf` | 0.059 | 0.158 | 127 | 1 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `midnight2` | `ctf` | 0.124 | 0.358 | 163 | 8 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `propaint1` | `ctf` | 0.057 | 0.235 | 168 | 5 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `pbcup_sassault` | `ctf` | 0.106 | 0.232 | 67 | 6 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `airtime` | `ctf` | 0.035 | 0.180 | 266 | 14 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
+| `builtin_speedball` | `ctf` | 0.022 | 0.057 | 387 | 32 | 0 | 0–0 | 8/8 | 0/0 | **PASS** |
 
 ## 5. Actionable Round 6 Fix List
 
@@ -77,14 +77,14 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
 ```json
 {
   "version": 1,
-  "generatedAt": "2026-12-28T16:19:06.780Z",
+  "generatedAt": "2026-12-28T18:12:44.221Z",
   "pballMounted": true,
   "pballDir": "pball",
   "overallStatus": "PASS",
   "passCount": 10,
   "warnCount": 0,
   "failCount": 0,
-  "maxAvgTickMs": 0.101,
+  "maxAvgTickMs": 0.124,
   "totalNanOrVoid": 0,
   "maps": [
     {
@@ -132,7 +132,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 25.5,
+        "buildMs": 27.6,
         "nodes": 333,
         "edges": 2418,
         "components": 1,
@@ -157,11 +157,11 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 90.8,
-        "avgMsPerTick": 0.071,
-        "p99TickMs": 0.373,
-        "splats": 374,
-        "kills": 19,
+        "elapsedMs": 122.6,
+        "avgMsPerTick": 0.096,
+        "p99TickMs": 0.463,
+        "splats": 302,
+        "kills": 17,
         "captures": 0,
         "scores": [
           0,
@@ -217,7 +217,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 10.8,
+        "buildMs": 9.9,
         "nodes": 284,
         "edges": 1698,
         "components": 1,
@@ -242,11 +242,11 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 67.1,
-        "avgMsPerTick": 0.052,
-        "p99TickMs": 0.134,
-        "splats": 516,
-        "kills": 28,
+        "elapsedMs": 73.3,
+        "avgMsPerTick": 0.057,
+        "p99TickMs": 0.148,
+        "splats": 578,
+        "kills": 33,
         "captures": 0,
         "scores": [
           0,
@@ -302,7 +302,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 50.8,
+        "buildMs": 51.8,
         "nodes": 1271,
         "edges": 8799,
         "components": 1,
@@ -327,11 +327,11 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 67.1,
-        "avgMsPerTick": 0.052,
-        "p99TickMs": 0.281,
-        "splats": 151,
-        "kills": 6,
+        "elapsedMs": 111.5,
+        "avgMsPerTick": 0.087,
+        "p99TickMs": 0.354,
+        "splats": 124,
+        "kills": 4,
         "captures": 0,
         "scores": [
           0,
@@ -387,7 +387,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 21.1,
+        "buildMs": 21.8,
         "nodes": 1042,
         "edges": 8462,
         "components": 1,
@@ -412,9 +412,9 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 49.7,
-        "avgMsPerTick": 0.039,
-        "p99TickMs": 0.168,
+        "elapsedMs": 59.6,
+        "avgMsPerTick": 0.047,
+        "p99TickMs": 0.193,
         "splats": 105,
         "kills": 7,
         "captures": 0,
@@ -472,7 +472,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 30.3,
+        "buildMs": 31.3,
         "nodes": 615,
         "edges": 4219,
         "components": 1,
@@ -497,9 +497,9 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 71.5,
-        "avgMsPerTick": 0.056,
-        "p99TickMs": 0.161,
+        "elapsedMs": 75.4,
+        "avgMsPerTick": 0.059,
+        "p99TickMs": 0.158,
         "splats": 127,
         "kills": 1,
         "captures": 0,
@@ -557,7 +557,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 63.7,
+        "buildMs": 78.3,
         "nodes": 739,
         "edges": 5665,
         "components": 1,
@@ -582,9 +582,9 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 125.7,
-        "avgMsPerTick": 0.098,
-        "p99TickMs": 0.248,
+        "elapsedMs": 158.7,
+        "avgMsPerTick": 0.124,
+        "p99TickMs": 0.358,
         "splats": 163,
         "kills": 8,
         "captures": 0,
@@ -642,7 +642,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 35,
+        "buildMs": 38,
         "nodes": 1316,
         "edges": 10599,
         "components": 1,
@@ -667,10 +667,10 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 44.5,
-        "avgMsPerTick": 0.035,
-        "p99TickMs": 0.135,
-        "splats": 183,
+        "elapsedMs": 72.8,
+        "avgMsPerTick": 0.057,
+        "p99TickMs": 0.235,
+        "splats": 168,
         "kills": 5,
         "captures": 0,
         "scores": [
@@ -727,7 +727,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 60.7,
+        "buildMs": 60.9,
         "nodes": 1094,
         "edges": 8481,
         "components": 1,
@@ -752,10 +752,10 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 129.2,
-        "avgMsPerTick": 0.101,
-        "p99TickMs": 0.226,
-        "splats": 62,
+        "elapsedMs": 135.3,
+        "avgMsPerTick": 0.106,
+        "p99TickMs": 0.232,
+        "splats": 67,
         "kills": 6,
         "captures": 0,
         "scores": [
@@ -812,7 +812,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "pball"
       },
       "nav": {
-        "buildMs": 36.3,
+        "buildMs": 32.4,
         "nodes": 907,
         "edges": 7446,
         "components": 1,
@@ -837,9 +837,9 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 48.8,
-        "avgMsPerTick": 0.038,
-        "p99TickMs": 0.186,
+        "elapsedMs": 45.3,
+        "avgMsPerTick": 0.035,
+        "p99TickMs": 0.18,
         "splats": 266,
         "kills": 14,
         "captures": 0,
@@ -897,7 +897,7 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "procedural"
       },
       "nav": {
-        "buildMs": 8.8,
+        "buildMs": 8.2,
         "nodes": 713,
         "edges": 5969,
         "components": 1,
@@ -922,10 +922,10 @@ _Zero unresolved retail/PBR textures across all 10 audited maps!_
         "mode": "ctf",
         "ticks": 1280,
         "simSeconds": 20,
-        "elapsedMs": 21.6,
-        "avgMsPerTick": 0.017,
-        "p99TickMs": 0.044,
-        "splats": 436,
+        "elapsedMs": 27.9,
+        "avgMsPerTick": 0.022,
+        "p99TickMs": 0.057,
+        "splats": 387,
         "kills": 32,
         "captures": 0,
         "scores": [

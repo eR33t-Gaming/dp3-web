@@ -1,12 +1,114 @@
-import { BspPickupKind, TeamColor, Vec3 } from '@dp3/bsp';
-import { PlatSnapshot, SplatSurface } from './mapDynamics.js';
-import { BarrelId, MarkerId } from './markers.js';
-import { RoomSettings } from './presets.js';
+import {
+  DEFAULT_TEAM_COLORS,
+  getTeamColor,
+  isTeamId,
+  type BreakableMaterial,
+  type BspPickupKind,
+  type TeamAliveMap,
+  type TeamColor,
+  type TeamColorsMap,
+  type TeamId,
+  type TeamScoresMap,
+  type Vec3,
+} from '@dp3/bsp';
+import type { PlatSnapshot, SplatSurface } from './mapDynamics.js';
+import type { BarrelId, MarkerId } from './markers.js';
+import type { RoomSettings } from './presets.js';
+
+export { DEFAULT_TEAM_COLORS, getTeamColor, isTeamId };
+export type {
+  BreakableMaterial,
+  TeamAliveMap,
+  TeamColorsMap,
+  TeamId,
+  TeamScoresMap,
+};
+
+export function getTeamScore(scores: TeamScoresMap | undefined, team: TeamId): number {
+  return scores?.[team] ?? 0;
+}
+
+export function getTeamAlive(alive: TeamAliveMap | undefined, team: TeamId): number {
+  return alive?.[team] ?? 0;
+}
 
 export type GameMode = 'ctf' | 'elim' | 'duel' | 'instagib';
 export type ProjectileKind = 'ball' | 'grenade' | 'smoke';
 export type SpectateMode = 'none' | 'chase' | 'free';
 export type PickupKind = BspPickupKind;
+
+export type ChatScope = 'all' | 'team' | 'system';
+
+export interface ChatMessageEvent {
+  id: number;
+  senderId: string;
+  senderName: string;
+  team: 0 | TeamId;
+  teamColor: TeamColor | 'neutral';
+  scope: ChatScope;
+  text: string;
+  timeMs: number;
+}
+
+export type Co2BottleSize = '12g' | '7oz' | '12oz' | '20oz';
+
+export interface Co2SpareInventory {
+  g12: number;
+  oz7: number;
+  oz12: number;
+  oz20: number;
+}
+
+export type DropItemKind = 'gun' | 'flag' | 'co2' | 'hopper' | 'barrel';
+export type DroppedItemKind = 'marker' | 'hopper' | 'barrel' | 'co2' | 'grenade' | 'smoke' | 'flag';
+export type EliminatedPose = 'none' | 'hands_up' | 'kneel';
+
+export interface DroppedItemSnapshot {
+  id: number;
+  kind: DroppedItemKind;
+  subtype: string;
+  team?: 0 | TeamId;
+  color?: TeamColor;
+  origin: Vec3;
+  velocity: Vec3;
+  yaw: number;
+  grounded: boolean;
+  ttlMs?: number;
+}
+
+export type DoorState = 'closed' | 'opening' | 'open' | 'closing';
+
+export interface DoorSnapshot {
+  id: string;
+  modelIndex: number;
+  originOffset: Vec3;
+  mins: Vec3;
+  maxs: Vec3;
+  state: DoorState;
+}
+
+export interface BreakableSnapshot {
+  id: string;
+  modelIndex: number;
+  mins: Vec3;
+  maxs: Vec3;
+  broken: boolean;
+  health: number;
+  maxHealth: number;
+  material: BreakableMaterial;
+}
+
+export interface BreakableShatterEvent {
+  id: number;
+  breakableId: string;
+  modelIndex: number;
+  origin: Vec3;
+  mins: Vec3;
+  maxs: Vec3;
+  material: BreakableMaterial;
+  shooterId?: string;
+  color?: TeamColor;
+}
 
 export function isGameMode(value: unknown): value is GameMode {
   return value === 'ctf' || value === 'elim' || value === 'duel' || value === 'instagib';
@@ -37,8 +139,9 @@ export interface PlayerSnapshot {
   id: string;
   name: string;
   isBot: boolean;
-  team: 1 | 2;
+  team: TeamId;
   alive: boolean;
+  isSpectator?: boolean;
   origin: Vec3;
   velocity: Vec3;
   yaw: number;
@@ -53,6 +156,11 @@ export interface PlayerSnapshot {
   ammo: number;
   hopperMax: number;
   co2Percent: number;
+  co2Size?: Co2BottleSize;
+  co2Spares?: Co2SpareInventory;
+  noAir?: boolean;
+  co2SwappingMs?: number;
+  eliminatedPose?: EliminatedPose;
   grenades?: number;
   smokeGrenades?: number;
   spectateMode?: SpectateMode;
@@ -60,6 +168,10 @@ export interface PlayerSnapshot {
   kills: number;
   deaths: number;
   captures: number;
+  returns?: number;
+  assists?: number;
+  streak?: number;
+  bestStreak?: number;
   pingMs: number;
   lastAckSeq: number;
   carryingFlagId: string | null;
@@ -69,7 +181,7 @@ export interface PlayerSnapshot {
 export interface ProjectileSnapshot {
   id: number;
   ownerId: string;
-  team: 1 | 2;
+  team: TeamId;
   color: TeamColor;
   origin: Vec3;
   velocity: Vec3;
@@ -94,7 +206,7 @@ export function isPickupAvailable(pickupMask: number[] | undefined, index: numbe
 
 export interface FlagSnapshot {
   id: string;
-  team: 0 | 1 | 2;
+  team: 0 | TeamId;
   origin: Vec3;
   state: 'home' | 'carried' | 'dropped';
   carrierId: string | null;
@@ -136,7 +248,7 @@ export interface SmokeCloudSnapshot {
   maxRadius: number;
   remainingMs: number;
   totalMs: number;
-  team: 1 | 2;
+  team: TeamId;
   color: TeamColor;
 }
 
@@ -164,9 +276,9 @@ export interface MapVoteState {
 export interface KillFeedEvent {
   id: number;
   killerName: string;
-  killerTeam: 1 | 2;
+  killerTeam: TeamId;
   victimName: string;
-  victimTeam: 1 | 2;
+  victimTeam: TeamId;
   marker: MarkerId;
   cause?: 'marker' | 'grenade';
   timestampMs: number;
@@ -192,8 +304,9 @@ export interface RoomSummary {
   maxPlayers: number;
   humanCount: number;
   botCount: number;
-  scores: { 1: number; 2: number };
-  teamColors: { 1: TeamColor; 2: TeamColor };
+  activeTeamCount?: 2 | 4;
+  scores: TeamScoresMap;
+  teamColors: TeamColorsMap;
   roundNumber?: number;
   roundState?: 'active' | 'intermission';
   tick?: number;
@@ -207,7 +320,8 @@ export interface MapCatalogEntry {
   title: string;
   source: 'bsp' | 'builtin';
   gamemodeHint: 'ctf' | 'center_ctf' | 'elim';
-  teamColors: { 1: TeamColor; 2: TeamColor };
+  activeTeamCount?: 2 | 4;
+  teamColors: TeamColorsMap;
   hasRemasteredMat: boolean;
   recommendedSky?: string;
   /** Resolved once from the server's read-only mount. Older servers omit this. */
@@ -229,8 +343,13 @@ export interface WorldSnapshot {
   roundNumber: number;
   roundState: 'active' | 'intermission';
   roundTimerMs: number;
-  scores: { 1: number; 2: number };
-  teamColors: { 1: TeamColor; 2: TeamColor };
+  activeTeamCount?: 2 | 4;
+  scores: TeamScoresMap;
+  teamColors: TeamColorsMap;
+  aliveCounts?: TeamAliveMap;
+  matchTimeRemainingMs?: number;
+  roundCountdownMs?: number;
+  mvpId?: string | null;
   players: PlayerSnapshot[];
   projectiles: ProjectileSnapshot[];
   flags: FlagSnapshot[];
@@ -238,6 +357,10 @@ export interface WorldSnapshot {
   grenadeEvents: GrenadeEvent[];
   smokeClouds?: SmokeCloudSnapshot[];
   plats?: PlatSnapshot[];
+  droppedItems?: DroppedItemSnapshot[];
+  doors?: DoorSnapshot[];
+  breakables?: BreakableSnapshot[];
+  shatterEvents?: BreakableShatterEvent[];
   shotEvents?: ShotEvent[];
   matchOver?: boolean;
   voteState?: MapVoteState | null;
@@ -253,6 +376,10 @@ export type ClientMessage =
   | { type: 'input'; input: PlayerInputPacket }
   | { type: 'switch_marker'; marker: MarkerId }
   | { type: 'switch_team' }
+  | { type: 'join_team'; team: 0 | TeamId | 'auto' }
+  | { type: 'chat'; scope: 'all' | 'team'; text: string }
+  | { type: 'drop_item'; kind: DropItemKind }
+  | { type: 'empty_co2' }
   | { type: 'switch_map'; mapName: string; mode?: GameMode }
   | { type: 'create_room'; mapName: string; mode: GameMode }
   | { type: 'update_settings'; settings: Partial<RoomSettings> }
@@ -268,11 +395,16 @@ export interface RosterMetaItem {
   id: string;
   name: string;
   isBot: boolean;
-  team: 1 | 2;
+  team: TeamId;
+  isSpectator?: boolean;
   hopperMax: number;
   kills: number;
   deaths: number;
   captures: number;
+  returns?: number;
+  assists?: number;
+  streak?: number;
+  bestStreak?: number;
   pingMs: number;
 }
 
@@ -295,10 +427,17 @@ export type ServerMessage =
       mapName: string;
       mapTitle: string;
       mode: GameMode;
-      teamColors: { 1: TeamColor; 2: TeamColor };
+      activeTeamCount?: 2 | 4;
+      teamColors: TeamColorsMap;
+      aliveCounts?: TeamAliveMap;
+      matchTimeRemainingMs?: number;
+      roundCountdownMs?: number;
+      mvpId?: string | null;
       settings: RoomSettings;
       flagIds: string[];
       platIds?: string[];
+      doorIds?: string[];
+      breakableIds?: string[];
       roster: RosterMetaItem[];
       kills: KillFeedEvent[];
       announcements: AnnouncementEvent[];
@@ -308,6 +447,7 @@ export type ServerMessage =
       voteState?: MapVoteState | null;
     }
   | { type: 'snapshot'; snapshot: WorldSnapshot }
+  | { type: 'chat'; event: ChatMessageEvent }
   | { type: 'pong'; clientTimeMs: number; serverTimeMs: number }
   | { type: 'server_ping'; nonce: number; serverTimeMs: number }
   | { type: 'error'; message: string };

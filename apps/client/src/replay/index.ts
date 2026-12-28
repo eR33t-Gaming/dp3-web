@@ -1,11 +1,14 @@
 import type { WorldSnapshot } from '@dp3/sim';
 import {
   encodeDemoContainer,
+  isDp3DemoBuffer,
   type DemoHeader,
   type ParsedDemo,
 } from './demoFormat.js';
 import {
   DemoPlayer,
+  toReplayCameraMode,
+  type ReplayCameraMode,
   type ReplayPovMode,
 } from './demoPlayer.js';
 import {
@@ -18,12 +21,39 @@ export * from './demoFormat.js';
 export * from './demoRecorder.js';
 export * from './demoPlayer.js';
 export * from './replayUi.js';
+export * from './dm2Parser.js';
+export * from './dm2Converter.js';
+
+export interface ServerDemoEntry {
+  id: string;
+  filename: string;
+  name: string;
+  mapName?: string;
+  mode?: string;
+  sizeBytes: number;
+  modifiedIso: string;
+  format: 'dm2' | 'dp3demo';
+  url: string;
+}
+
+export interface ServerDemoCatalogResponse {
+  demos: ServerDemoEntry[];
+  pballMounted: boolean;
+}
+
+export interface DemoDeepLink {
+  filename: string;
+  assetUrl: string;
+  timeSec?: number;
+  cam?: ReplayCameraMode;
+}
 
 export interface DemoStudioBridge {
   onReplayStart?: (header: DemoHeader) => void;
   onReplayFrame?: (snap: WorldSnapshot, povPlayerId: string | null, povMode: ReplayPovMode) => void;
   onReplayStop?: () => void;
   onDownloadDemo?: (bytes: Uint8Array, filename: string) => void;
+  onCopyShareLink?: (url: string) => void;
   onToast?: (msg: string) => void;
   getMountRoot?: () => HTMLElement | null;
 }
@@ -38,6 +68,7 @@ export interface CreateDemoStudioOptions {
 export interface LoadDemoOptions {
   autoPlay?: boolean;
   showUi?: boolean;
+  filename?: string;
 }
 
 export interface DemoStudioHandle {
@@ -49,6 +80,12 @@ export interface DemoStudioHandle {
   captureHighlight(seconds?: number): Uint8Array | null;
   pushLiveSnapshot(snap: WorldSnapshot, nowMs?: number): void;
   loadDemo(bytesOrDemo: Uint8Array | ParsedDemo, opts?: LoadDemoOptions): DemoHeader;
+  loadDemoUrl(url: string, opts?: LoadDemoOptions): Promise<DemoHeader>;
+  loadDemoFile(file: File | Blob, opts?: LoadDemoOptions): Promise<DemoHeader>;
+  loadDeepLink(link: DemoDeepLink, opts?: LoadDemoOptions): Promise<DemoHeader>;
+  getShareUrl(originOrBaseUrl?: string): string | null;
+  setCameraMode(mode: ReplayPovMode | ReplayCameraMode): ReplayPovMode;
+  cycleCameraMode(): ReplayPovMode;
   exitReplay(): void;
   update(dtSec: number): WorldSnapshot | null;
   isReplaying(): boolean;
@@ -56,6 +93,210 @@ export interface DemoStudioHandle {
   downloadDemo(bytes?: Uint8Array | null, filename?: string): boolean;
   getLoadedDemoBytes(): Uint8Array | null;
   dispose(): void;
+}
+
+/**
+ * Strict single-segment demo filename validator for `?demo=` / `?watch=` deep-links.
+ * Permits only clean `.dm2` or `.dp3demo` filenames; rejects `..`, `/`, `\`, encoded traversal,
+ * dotfiles, whitespace, control characters, and non-demo extensions.
+ */
+export function isSafeDemoFilename(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (s.length === 0 || s.length > 160) return false;
+  if (s.startsWith('.') || s.includes('..') || s.includes('/') || s.includes('\\')) return false;
+  if (/[%?#\s\0-\x1f]/.test(s)) return false;
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:dm2|dp3demo)$/i.test(s);
+}
+
+function parseDeepLinkCamera(raw: string | null): ReplayCameraMode | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim().toLowerCase();
+  if (s === 'first' || s === 'first_person' || s === '1p' || s === 'pov') return 'first';
+  if (s === 'third' || s === 'third_person' || s === '3p' || s === 'chase') return 'third';
+  if (s === 'free' || s === 'freecam') return 'free';
+  return undefined;
+}
+
+/**
+ * Parses shareable replay deep-links from a query string (e.g. `?demo=reel1_dop_vs_er33t_m1.dm2&t=42&cam=third`
+ * or `?watch=reel2_dop_vs_er33t_m3.dm2`). Returns `null` if missing or unsafe.
+ */
+export function parseDemoDeepLink(search: string): DemoDeepLink | null {
+  if (typeof search !== 'string' || search.length === 0) return null;
+  let query = search.trim();
+  const qIdx = query.indexOf('?');
+  if (qIdx >= 0) {
+    query = query.slice(qIdx + 1);
+  }
+  const hashIdx = query.indexOf('#');
+  if (hashIdx >= 0) {
+    query = query.slice(0, hashIdx);
+  }
+  if (query.length === 0) return null;
+
+  // Reject raw percent-encoded traversal sequences before decoding (`%2f`, `%5c`, `%2e`)
+  const rawMatch = /(?:^|&)(?:demo|watch)=([^&]*)/i.exec(query);
+  if (!rawMatch) return null;
+  const rawEncoded = rawMatch[1];
+  if (/%2f|%5c|%2e|%00/i.test(rawEncoded)) return null;
+
+  const params = new URLSearchParams(query);
+  const candidate = params.get('demo') ?? params.get('watch');
+  if (!candidate || !isSafeDemoFilename(candidate)) return null;
+  const filename = candidate.trim();
+
+  const out: DemoDeepLink = {
+    filename,
+    assetUrl: `/assets/pball/demos/${encodeURIComponent(filename)}`,
+  };
+
+  const rawTime = params.get('t');
+  if (rawTime !== null && rawTime.trim() !== '') {
+    const parsedTime = Number(rawTime);
+    if (Number.isFinite(parsedTime) && parsedTime >= 0) {
+      out.timeSec = parsedTime;
+    }
+  }
+
+  const cam = parseDeepLinkCamera(params.get('cam'));
+  if (cam !== undefined) {
+    out.cam = cam;
+  }
+
+  return out;
+}
+
+/**
+ * Builds a clean shareable `?demo=<filename>` URL with optional `&t=<roundedSec>` (> 0) and `&cam=<first|third|free>`.
+ * Returns `null` if `filename` fails `isSafeDemoFilename`.
+ */
+export function buildDemoShareUrl(
+  originOrBaseUrl: string,
+  filename: string,
+  timeSec?: number,
+  cam?: ReplayCameraMode | ReplayPovMode,
+): string | null {
+  if (!isSafeDemoFilename(filename)) return null;
+  const cleanName = filename.trim();
+  const parts: string[] = [`demo=${encodeURIComponent(cleanName)}`];
+
+  if (timeSec !== undefined && Number.isFinite(timeSec) && timeSec > 0) {
+    const rounded = Math.round(timeSec);
+    if (rounded > 0) {
+      parts.push(`t=${rounded}`);
+    }
+  }
+  if (cam !== undefined) {
+    parts.push(`cam=${toReplayCameraMode(cam)}`);
+  }
+
+  const base = (originOrBaseUrl || '').split('?')[0].split('#')[0].trim();
+  let prefix = '/';
+  if (base) {
+    if (/^https?:\/\//i.test(base)) {
+      try {
+        const u = new URL(base);
+        const p = u.pathname || '/';
+        prefix = `${u.origin}${p}`;
+      } catch {
+        prefix = base.endsWith('/') ? base : `${base}/`;
+      }
+    } else {
+      prefix = base;
+    }
+  }
+  return `${prefix}?${parts.join('&')}`;
+}
+
+function extractFilenameFromUrl(url: string): string | undefined {
+  try {
+    const clean = url.split('?')[0].split('#')[0];
+    const seg = clean.substring(clean.lastIndexOf('/') + 1);
+    return seg ? decodeURIComponent(seg) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fetches the server's read-only demo catalog (`GET /api/demos`) matching Team 2's locked contract.
+ */
+export async function fetchServerDemos(
+  baseUrl = '',
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<ServerDemoCatalogResponse> {
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('fetch API is unavailable in this environment.');
+  }
+  const root = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
+  const res = await fetchImpl(`${root}/api/demos`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch /api/demos (HTTP ${res.status}).`);
+  }
+  const raw = (await res.json()) as Partial<ServerDemoCatalogResponse> | null;
+  const rawList = Array.isArray(raw?.demos) ? raw.demos : [];
+  const demos: ServerDemoEntry[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i];
+    if (!entry || typeof entry.url !== 'string' || typeof entry.filename !== 'string') continue;
+    const format: 'dm2' | 'dp3demo' =
+      entry.format === 'dp3demo' || entry.filename.toLowerCase().endsWith('.dp3demo')
+        ? 'dp3demo'
+        : 'dm2';
+    demos.push({
+      id: typeof entry.id === 'string' && entry.id ? entry.id : entry.filename,
+      filename: entry.filename,
+      name:
+        typeof entry.name === 'string' && entry.name
+          ? entry.name
+          : entry.filename.replace(/\.(?:dm2|dp3demo)$/i, ''),
+      mapName: typeof entry.mapName === 'string' && entry.mapName ? entry.mapName : undefined,
+      mode: typeof entry.mode === 'string' && entry.mode ? entry.mode : undefined,
+      sizeBytes: typeof entry.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes) ? entry.sizeBytes : 0,
+      modifiedIso: typeof entry.modifiedIso === 'string' ? entry.modifiedIso : '',
+      format,
+      url: entry.url,
+    });
+  }
+  return {
+    demos,
+    pballMounted: Boolean(raw?.pballMounted),
+  };
+}
+
+/**
+ * Downloads raw `.dp3demo` or classic `.dm2` bytes from a server URL.
+ */
+export async function fetchDemoBytes(
+  url: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<Uint8Array> {
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('fetch API is unavailable in this environment.');
+  }
+  const res = await fetchImpl(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch demo "${url}" (HTTP ${res.status}).`);
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength === 0) {
+    throw new Error(`Demo "${url}" returned 0 bytes.`);
+  }
+  return new Uint8Array(buf);
+}
+
+/**
+ * Convenience helper to fetch and launch any `.dp3demo` or `.dm2` URL directly inside a `DemoStudioHandle`.
+ */
+export async function loadDemoFromUrl(
+  studio: DemoStudioHandle,
+  url: string,
+  opts?: LoadDemoOptions,
+): Promise<DemoHeader> {
+  return studio.loadDemoUrl(url, opts);
 }
 
 function sanitizeSlug(raw: string): string {
@@ -126,11 +367,29 @@ export function createDemoStudio(
     onDownload: () => {
       handle.downloadDemo();
     },
-    onLoadBytes: (bytes) => {
+    onCopyLink: () => {
+      const origin = typeof window !== 'undefined' && window.location ? `${window.location.origin}${window.location.pathname}` : '/';
+      const shareUrl = handle.getShareUrl(origin);
+      if (!shareUrl) return;
+      if (bridge.onCopyShareLink) {
+        bridge.onCopyShareLink(shareUrl);
+        bridge.onToast?.('COPIED REPLAY LINK');
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(shareUrl).then(
+          () => bridge.onToast?.('COPIED REPLAY LINK'),
+          () => bridge.onToast?.(shareUrl),
+        );
+      } else {
+        bridge.onToast?.(shareUrl);
+      }
+    },
+    onLoadBytes: (bytes, filename) => {
       try {
-        handle.loadDemo(bytes);
+        handle.loadDemo(bytes, { filename });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Invalid .dp3demo file';
+        const msg = err instanceof Error ? err.message : 'Invalid demo file';
         bridge.onToast?.(`DEMO LOAD FAILED: ${msg}`);
       }
     },
@@ -181,7 +440,7 @@ export function createDemoStudio(
       if (disposed) {
         throw new Error('DemoStudio has been disposed.');
       }
-      const header = player.load(bytesOrDemo);
+      const header = player.load(bytesOrDemo, { filename: opts.filename });
       loadedBytes = bytesOrDemo instanceof Uint8Array ? bytesOrDemo : null;
 
       if (opts.autoPlay ?? autoPlayOnLoad) {
@@ -203,6 +462,81 @@ export function createDemoStudio(
       }
 
       return header;
+    },
+
+    async loadDemoUrl(url: string, opts: LoadDemoOptions = {}): Promise<DemoHeader> {
+      if (disposed) {
+        throw new Error('DemoStudio has been disposed.');
+      }
+      const bytes = await fetchDemoBytes(url);
+      const filename = opts.filename ?? extractFilenameFromUrl(url);
+      return handle.loadDemo(bytes, { ...opts, filename });
+    },
+
+    async loadDemoFile(file: File | Blob, opts: LoadDemoOptions = {}): Promise<DemoHeader> {
+      if (disposed) {
+        throw new Error('DemoStudio has been disposed.');
+      }
+      const buf = await file.arrayBuffer();
+      const rawName = 'name' in file && typeof file.name === 'string' ? file.name : undefined;
+      const filename = opts.filename ?? rawName;
+      return handle.loadDemo(new Uint8Array(buf), { ...opts, filename });
+    },
+
+    async loadDeepLink(link: DemoDeepLink, opts: LoadDemoOptions = {}): Promise<DemoHeader> {
+      if (disposed) {
+        throw new Error('DemoStudio has been disposed.');
+      }
+      if (!isSafeDemoFilename(link.filename)) {
+        throw new Error(`Refusing unsafe demo deep-link filename: "${link.filename}".`);
+      }
+      const header = await handle.loadDemoUrl(link.assetUrl, {
+        ...opts,
+        filename: link.filename,
+      });
+      if (link.cam) {
+        player.setCameraMode(link.cam);
+      }
+      if (link.timeSec !== undefined && Number.isFinite(link.timeSec) && link.timeSec > 0) {
+        const targetMs = Math.max(0, Math.min(header.durationMs, link.timeSec * 1000));
+        player.seekTime(targetMs);
+      }
+      emitCurrentFrame();
+      if (ui.isVisible()) {
+        ui.syncFromPlayer();
+      }
+      return header;
+    },
+
+    getShareUrl(originOrBaseUrl?: string): string | null {
+      const demo = player.getDemo();
+      const filename = demo?.header.sourceFilename;
+      if (!demo || !filename || !isSafeDemoFilename(filename)) return null;
+      const st = player.getState();
+      const base =
+        originOrBaseUrl ??
+        (typeof window !== 'undefined' && window.location
+          ? `${window.location.origin}${window.location.pathname}`
+          : '/');
+      return buildDemoShareUrl(base, filename, st.currentTimeMs / 1000, st.cameraMode);
+    },
+
+    setCameraMode(mode: ReplayPovMode | ReplayCameraMode): ReplayPovMode {
+      const next = player.setCameraMode(mode);
+      emitCurrentFrame();
+      if (ui.isVisible()) {
+        ui.syncFromPlayer();
+      }
+      return next;
+    },
+
+    cycleCameraMode(): ReplayPovMode {
+      const next = player.cyclePovMode();
+      emitCurrentFrame();
+      if (ui.isVisible()) {
+        ui.syncFromPlayer();
+      }
+      return next;
     },
 
     exitReplay(): void {
@@ -237,11 +571,11 @@ export function createDemoStudio(
 
     downloadDemo(bytes?: Uint8Array | null, filename?: string): boolean {
       if (disposed) return false;
-      let payload = bytes ?? loadedBytes ?? null;
+      let payload = bytes ?? (loadedBytes && isDp3DemoBuffer(loadedBytes) ? loadedBytes : null);
       const demo = player.getDemo();
       if (!payload && demo) {
         payload = encodeDemoContainer(demo.header, demo.frames);
-        loadedBytes = payload;
+        if (!loadedBytes) loadedBytes = payload;
       }
       if (!payload) {
         payload = lastExportedBytes;

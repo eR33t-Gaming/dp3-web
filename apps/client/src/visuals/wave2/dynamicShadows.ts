@@ -124,6 +124,19 @@ export interface PcssFilterOptions {
   /** Optional 4-tap ESPORTS fast-PCF filter radius in texels (default `1.35`). */
   esportsPcfRadiusTexels?: number;
   /**
+   * Enables raw `textureLoad(depthTexture, ivec2(...))` Vogel-disk PCSS blocker search in `ULTRA`.
+   * Defaults to `true` (native WebGPU). Set to `false` on WebGL2 (GLSL ES 3.00 has no
+   * `texelFetch(sampler2DShadow)` overload!), emitting pure hardware-bilinear
+   * `texture(depthTexture, uv).compare(z)` PCF (`4`-tap IGN in `esports`, `8`-tap IGN Vogel-disk
+   * in `ultra` — strictly 0 `textureLoad` / 0 `texelFetch` in emitted shader code!).
+   */
+  allowBlockerSearch?: boolean;
+  /**
+   * Optional PCF filter radius (in texels) for the `ULTRA` hardware-bilinear Vogel-disk path when
+   * `allowBlockerSearch === false` (default `2.75`).
+   */
+  fallbackUltraPcfRadiusTexels?: number;
+  /**
    * Optional live scalar uniform (`> 0.5` = full IGN Vogel-disk PCSS, `<= 0.5` = 4-tap IGN bilinear hardware PCF).
    * Enables zero-recompile live `[F2]` switching between `180Hz ESPORTS` (4 taps, 0 blocker loads) and `ULTRA` (full PCSS)!
    */
@@ -151,6 +164,12 @@ export interface SplitActorShadowOptions {
   enablePcss?: boolean;
   /** Initial PCSS quality preset (default `'esports'`). */
   pcssPreset?: 'esports' | 'ultra';
+  /**
+   * Allows raw `textureLoad(depthTexture)` PCSS blocker search in `ULTRA` (default `true` for WebGPU).
+   * Set to `false` on WebGL2 (or call `setBlockerSearchAllowed(false)` before first render) so ZERO
+   * `texelFetch(sampler2DShadow)` calls are emitted into GLSL ES 3.00 shaders.
+   */
+  allowBlockerSearch?: boolean;
   /** Shadow bias for dynamic actor pass (default `-0.00035`). */
   dynamicBias?: number;
   /** Normal bias for dynamic actor pass (default `0.025`). */
@@ -170,6 +189,7 @@ export interface SplitShadowStats {
   pcssActive: boolean;
   preset: ShadowQualityPreset;
   pcssEnabled: boolean;
+  allowBlockerSearch: boolean;
   staticBounds: StaticShadowBounds | null;
 }
 
@@ -382,7 +402,7 @@ class SplitSunShadowNode extends THREE.ShadowBaseNode {
       // - `RAW` (`uShadows <= 0.5`): 0 shadow fetches, returns vec3(1.0)
       // - `ESPORTS` (`uShadows > 0.5 && uDynEnabled <= 0.5`): 1-tap static shadow only, 0 dynamic fetches!
       // - `ULTRA` (`uShadows > 0.5 && uDynEnabled > 0.5`): static 2K + dynamic 1K actor shadow composite!
-      const outShadow = vec3(1.0, 1.0, 1.0).toVar('dp3SplitShadow');
+      const outShadow = vec3(1.0, 1.0, 1.0).toVar();
 
       If(uShadows.greaterThan(0.5), () => {
         outShadow.assign(staticNode.rgb);
@@ -689,16 +709,35 @@ export function untagDynamicShadowCaster(root: THREE.Object3D): void {
 // ============================================================================
 
 /**
+ * Detects Three.js's WebGL2 (`GLSLNodeBuilder`) backend at TSL graph build time as defense-in-depth
+ * alongside explicit `allowBlockerSearch: false`, guaranteeing `texelFetch(sampler2DShadow)` is
+ * NEVER emitted into GLSL ES 3.00 shaders even if constructed prior to `renderer.init()`.
+ */
+function isWebGlNodeBuilder(builder: unknown): boolean {
+  if (!builder || typeof builder !== 'object') return false;
+  const candidate = builder as {
+    renderer?: { backend?: { isWebGLBackend?: boolean } };
+    constructor?: { name?: string };
+  };
+  if (candidate.renderer?.backend?.isWebGLBackend === true) return true;
+  if (candidate.constructor?.name === 'GLSLNodeBuilder') return true;
+  return false;
+}
+
+/**
  * Builds a contact-hardening TSL PCSS shadow filter (`LightShadow.filterNode`) using:
  * 1. **Interleaved Gradient Noise (IGN)** per-pixel spiral rotation (zero banding at 8 taps!).
- * 2. **Vogel-disk blocker search** via raw `textureLoad(depthTexture, ivec2(...))` (valid alongside
- *    `sampler_comparison` on WebGPU `texture_depth_2d`!).
- * 3. **Contact-hardening penumbra scaling:** razor-sharp under boots/crates, naturally softer with distance.
+ * 2. **Vogel-disk blocker search** via raw `textureLoad(depthTexture, ivec2(...))` on native WebGPU
+ *    (`allowBlockerSearch: true`, valid alongside `sampler_comparison` on WebGPU `texture_depth_2d`!).
+ * 3. **WebGL2-safe pure hardware PCF mode (`allowBlockerSearch: false` or `GLSLNodeBuilder`):**
+ *    omits ALL `textureLoad` / `texelFetch` nodes from the TSL graph entirely, using pure
+ *    `texture(depthTexture, uv).compare(z)` (`4`-tap IGN in `esports`, `8`-tap IGN Vogel-disk in `ultra`).
  * 4. **100% Uniform-Control-Flow Vogel-disk PCF** (`texture(depthTexture, uv).compare(z)`) — passes
- *    strict WebGPU WGSL uniformity analysis across Dawn/Chrome, wgpu/Firefox, and Safari!
+ *    strict WebGPU WGSL uniformity analysis across Dawn/Chrome, wgpu/Firefox, Safari, and WebGL2!
  */
 export function createPcssFilterNode(options: PcssFilterOptions = {}): ShadowFilterFn {
   const isUltra = options.preset === 'ultra';
+  const allowBlockerSearch = options.allowBlockerSearch ?? true;
   const blockerSamples = Math.max(2, Math.min(12, Math.round(options.blockerSamples ?? (isUltra ? 6 : 4))));
   const pcfSamples = Math.max(4, Math.min(24, Math.round(options.pcfSamples ?? (isUltra ? 16 : 8))));
   const lightSizeTexels = Math.max(1.0, options.lightSizeTexels ?? (isUltra ? 14.0 : 11.0));
@@ -707,6 +746,11 @@ export function createPcssFilterNode(options: PcssFilterOptions = {}): ShadowFil
   const maxPenumbraTexels = Math.max(minPenumbraTexels, options.maxPenumbraTexels ?? (isUltra ? 11.0 : 8.5));
   const blockerBias = Math.max(0.0, options.blockerBias ?? 0.0004);
   const esportsPcfRadiusTexels = Math.max(0.5, options.esportsPcfRadiusTexels ?? 1.35);
+  const fallbackUltraPcfSamples = Math.max(4, Math.min(16, Math.round(options.pcfSamples ?? 8)));
+  const fallbackUltraPcfRadiusTexels = Math.max(
+    minPenumbraTexels,
+    Math.min(maxPenumbraTexels, options.fallbackUltraPcfRadiusTexels ?? 2.75),
+  );
 
   // Precompute normalized Vogel spiral offsets once at shader construction time
   const blockerDisk: Array<{ r: number; angle: number }> = [];
@@ -725,6 +769,14 @@ export function createPcssFilterNode(options: PcssFilterOptions = {}): ShadowFil
     });
   }
 
+  // Pure hardware-bilinear 8-tap IGN Vogel disk for WebGL2 / blocker-free ULTRA (0 textureLoad / texelFetch!)
+  const fallbackUltraDisk: Array<{ ox: number; oy: number }> = [];
+  for (let i = 0; i < fallbackUltraPcfSamples; i++) {
+    const r = Math.sqrt((i + 0.5) / fallbackUltraPcfSamples) * fallbackUltraPcfRadiusTexels;
+    const angle = i * GOLDEN_ANGLE;
+    fallbackUltraDisk.push({ ox: Math.cos(angle) * r, oy: Math.sin(angle) * r });
+  }
+
   // Lean 4-tap Vogel disk for silky 180Hz ESPORTS hardware-bilinear PCF (0 textureLoad blocker taps!)
   const esportsDisk: Array<{ ox: number; oy: number }> = [];
   for (let i = 0; i < 4; i++) {
@@ -735,12 +787,13 @@ export function createPcssFilterNode(options: PcssFilterOptions = {}): ShadowFil
 
   const uPcssEnabled = options.enabledUniform ?? uniform(1.0);
 
-  const filterFn = Fn((rawInputs: { readonly [key: string]: unknown }) => {
+  const filterFn = Fn((rawInputs: { readonly [key: string]: unknown }, builder?: unknown) => {
     const { depthTexture, shadowCoord, shadow } = rawInputs as unknown as ShadowFilterInputs;
+    const useBlockerSearch = allowBlockerSearch && !isWebGlNodeBuilder(builder);
 
     // CRITICAL (`three@0.175.0` `DepthTexture.js:26` defaults to `NearestFilter`):
-    // Enable `LinearFilter` on the shadow comparison sampler so WebGPU performs FREE hardware 2x2
-    // bilinear PCF on every `textureSampleCompare` tap — eliminating hard binary sawtooth blocks!
+    // Enable `LinearFilter` on the shadow comparison sampler so WebGPU & WebGL2 perform FREE hardware
+    // 2x2 bilinear PCF on every `textureSampleCompare`/`texture(sampler2DShadow)` tap!
     if (depthTexture && depthTexture.isDepthTexture && depthTexture.compareFunction !== null) {
       depthTexture.magFilter = THREE.LinearFilter;
       depthTexture.minFilter = THREE.LinearFilter;
@@ -752,7 +805,7 @@ export function createPcssFilterNode(options: PcssFilterOptions = {}): ShadowFil
     const mapSize = typeof rawMapSizeRef.setGroup === 'function' ? rawMapSizeRef.setGroup(renderGroup) : rawMapSizeRef;
     const texelSize = vec2(1.0, 1.0).div(mapSize).toVar();
 
-    // Jimenez (2014) Interleaved Gradient Noise rotated to [0, 2*PI) — shared by ESPORTS 4-tap PCF & ULTRA PCSS
+    // Jimenez (2014) Interleaved Gradient Noise rotated to [0, 2*PI) — shared by ESPORTS 4-tap PCF & ULTRA
     const ignSeed = dot(screenCoordinate.xy, vec2(0.06711056, 0.00583715));
     const ignAngle = fract(float(52.9829189).mul(fract(ignSeed))).mul(Math.PI * 2.0);
     const rotCos = cos(ignAngle).toVar();
@@ -763,81 +816,96 @@ export function createPcssFilterNode(options: PcssFilterOptions = {}): ShadowFil
     const outVis = float(1.0).toVar();
 
     // Uniform-control-flow quality switch (zero shader recompiles on [F2]!):
-    // - `uPcssEnabled > 0.5` (`ULTRA`): full IGN Vogel-disk blocker search + contact-hardening hardware-bilinear PCF
-    // - `uPcssEnabled <= 0.5` (`180Hz ESPORTS`): silky 4-tap IGN-rotated hardware-bilinear PCF (0 blocker textureLoads, <0.04ms!)
+    // - `uPcssEnabled > 0.5` (`ULTRA`):
+    //     * WebGPU (`useBlockerSearch === true`): full IGN Vogel-disk blocker search + contact-hardening PCF
+    //     * WebGL2 (`useBlockerSearch === false`): pure 8-tap IGN Vogel-disk hardware-bilinear PCF (0 texelFetch!)
+    // - `uPcssEnabled <= 0.5` (`180Hz ESPORTS`): silky 4-tap IGN-rotated hardware-bilinear PCF (0 blocker loads!)
     If(uPcssEnabled.greaterThan(0.5), () => {
-      const maxTexelIdx = mapSize.sub(vec2(1.0, 1.0));
+      if (useBlockerSearch) {
+        const maxTexelIdx = mapSize.sub(vec2(1.0, 1.0));
 
-      // 1. Branchless Vogel-disk blocker search via raw `textureLoad`
-      let blockerSum: ShaderNodeObject<THREE.Node> = float(0.0);
-      let blockerCount: ShaderNodeObject<THREE.Node> = float(0.0);
+        // 1. Branchless Vogel-disk blocker search via raw `textureLoad`
+        let blockerSum: ShaderNodeObject<THREE.Node> = float(0.0);
+        let blockerCount: ShaderNodeObject<THREE.Node> = float(0.0);
 
-      for (let i = 0; i < blockerSamples; i++) {
-        const pt = blockerDisk[i];
-        const ox = Math.cos(pt.angle) * pt.r;
-        const oy = Math.sin(pt.angle) * pt.r;
-        const rotX = rotCos.mul(ox).sub(rotSin.mul(oy));
-        const rotY = rotSin.mul(ox).add(rotCos.mul(oy));
+        for (let i = 0; i < blockerSamples; i++) {
+          const pt = blockerDisk[i];
+          const ox = Math.cos(pt.angle) * pt.r;
+          const oy = Math.sin(pt.angle) * pt.r;
+          const rotX = rotCos.mul(ox).sub(rotSin.mul(oy));
+          const rotY = rotSin.mul(ox).add(rotCos.mul(oy));
 
-        const sampleUv = clamp(
-          baseUv.add(vec2(rotX, rotY).mul(texelSize).mul(blockerSearchTexels)),
-          vec2(0.0, 0.0),
-          vec2(1.0, 1.0),
-        );
-        const texelFloat = clamp(floor(sampleUv.mul(mapSize)), vec2(0.0, 0.0), maxTexelIdx);
-        const texelCoord = ivec2(int(texelFloat.x), int(texelFloat.y));
-        const sampledDepthTex = textureLoad(depthTexture, texelCoord);
-        const depthMutable = sampledDepthTex as unknown as {
-          setUpdateMatrix?: (v: boolean) => void;
-          updateMatrix?: boolean;
-          updateType?: string;
-        };
-        if (typeof depthMutable.setUpdateMatrix === 'function') {
-          depthMutable.setUpdateMatrix(false);
-        } else {
-          depthMutable.updateMatrix = false;
-          depthMutable.updateType = NodeUpdateType.NONE;
+          const sampleUv = clamp(
+            baseUv.add(vec2(rotX, rotY).mul(texelSize).mul(blockerSearchTexels)),
+            vec2(0.0, 0.0),
+            vec2(1.0, 1.0),
+          );
+          const texelFloat = clamp(floor(sampleUv.mul(mapSize)), vec2(0.0, 0.0), maxTexelIdx);
+          const texelCoord = ivec2(int(texelFloat.x), int(texelFloat.y));
+          const sampledDepthTex = textureLoad(depthTexture, texelCoord);
+          const depthMutable = sampledDepthTex as unknown as {
+            setUpdateMatrix?: (v: boolean) => void;
+            updateMatrix?: boolean;
+            updateType?: string;
+          };
+          if (typeof depthMutable.setUpdateMatrix === 'function') {
+            depthMutable.setUpdateMatrix(false);
+          } else {
+            depthMutable.updateMatrix = false;
+            depthMutable.updateType = NodeUpdateType.NONE;
+          }
+          const sampledDepth = sampledDepthTex.toVar();
+
+          const isBlocker = select(
+            sampledDepth.add(blockerBias).lessThan(receiverZ),
+            float(1.0),
+            float(0.0),
+          ).toVar();
+          blockerSum = blockerSum.add(sampledDepth.mul(isBlocker));
+          blockerCount = blockerCount.add(isBlocker);
         }
-        const sampledDepth = sampledDepthTex.toVar();
 
-        const isBlocker = select(
-          sampledDepth.add(blockerBias).lessThan(receiverZ),
-          float(1.0),
-          float(0.0),
-        ).toVar();
-        blockerSum = blockerSum.add(sampledDepth.mul(isBlocker));
-        blockerCount = blockerCount.add(isBlocker);
+        // 2. Contact-hardening penumbra radius (in shadow-map texels)
+        const hasBlocker = blockerCount.greaterThan(0.5);
+        const avgBlockerDepth = blockerSum.div(max(blockerCount, float(1.0)));
+        const blockerDelta = max(receiverZ.sub(avgBlockerDepth), float(0.0));
+        const rawPenumbra = float(lightSizeTexels)
+          .mul(blockerDelta)
+          .div(max(avgBlockerDepth, float(0.08)));
+        const penumbraTexels = select(
+          hasBlocker,
+          clamp(rawPenumbra, float(minPenumbraTexels), float(maxPenumbraTexels)),
+          float(minPenumbraTexels),
+        );
+
+        // 3. Uniform-control-flow Vogel-disk hardware-bilinear comparison PCF
+        const filterRadiusUv = texelSize.mul(penumbraTexels).toVar();
+        let visibility: ShaderNodeObject<THREE.Node> = float(0.0);
+
+        for (let i = 0; i < pcfSamples; i++) {
+          const pt = pcfDisk[i];
+          const ox = Math.cos(pt.angle) * pt.r;
+          const oy = Math.sin(pt.angle) * pt.r;
+          const rotX = rotCos.mul(ox).sub(rotSin.mul(oy));
+          const rotY = rotSin.mul(ox).add(rotCos.mul(oy));
+
+          const sampleUv = baseUv.add(vec2(rotX, rotY).mul(filterRadiusUv));
+          visibility = visibility.add(texture(depthTexture, sampleUv).compare(receiverZ));
+        }
+
+        outVis.assign(visibility.div(float(pcfSamples)));
+      } else {
+        // WebGL2-safe pure hardware-bilinear 8-tap IGN Vogel-disk PCF (ZERO textureLoad / texelFetch!)
+        let ultraVis: ShaderNodeObject<THREE.Node> = float(0.0);
+        for (let i = 0; i < fallbackUltraPcfSamples; i++) {
+          const pt = fallbackUltraDisk[i];
+          const rotX = rotCos.mul(pt.ox).sub(rotSin.mul(pt.oy));
+          const rotY = rotSin.mul(pt.ox).add(rotCos.mul(pt.oy));
+          const sampleUv = baseUv.add(vec2(rotX, rotY).mul(texelSize));
+          ultraVis = ultraVis.add(texture(depthTexture, sampleUv).compare(receiverZ));
+        }
+        outVis.assign(ultraVis.div(float(fallbackUltraPcfSamples)));
       }
-
-      // 2. Contact-hardening penumbra radius (in shadow-map texels)
-      const hasBlocker = blockerCount.greaterThan(0.5);
-      const avgBlockerDepth = blockerSum.div(max(blockerCount, float(1.0)));
-      const blockerDelta = max(receiverZ.sub(avgBlockerDepth), float(0.0));
-      const rawPenumbra = float(lightSizeTexels)
-        .mul(blockerDelta)
-        .div(max(avgBlockerDepth, float(0.08)));
-      const penumbraTexels = select(
-        hasBlocker,
-        clamp(rawPenumbra, float(minPenumbraTexels), float(maxPenumbraTexels)),
-        float(minPenumbraTexels),
-      );
-
-      // 3. Uniform-control-flow Vogel-disk hardware-bilinear comparison PCF
-      const filterRadiusUv = texelSize.mul(penumbraTexels).toVar();
-      let visibility: ShaderNodeObject<THREE.Node> = float(0.0);
-
-      for (let i = 0; i < pcfSamples; i++) {
-        const pt = pcfDisk[i];
-        const ox = Math.cos(pt.angle) * pt.r;
-        const oy = Math.sin(pt.angle) * pt.r;
-        const rotX = rotCos.mul(ox).sub(rotSin.mul(oy));
-        const rotY = rotSin.mul(ox).add(rotCos.mul(oy));
-
-        const sampleUv = baseUv.add(vec2(rotX, rotY).mul(filterRadiusUv));
-        visibility = visibility.add(texture(depthTexture, sampleUv).compare(receiverZ));
-      }
-
-      outVis.assign(visibility.div(float(pcfSamples)));
     }).Else(() => {
       // Silky 4-tap IGN-rotated hardware-bilinear PCF (~16 effective taps, 0 blocker textureLoads, <0.04ms @ 180Hz!)
       let fastVis: ShaderNodeObject<THREE.Node> = float(0.0);
@@ -888,6 +956,10 @@ export class SplitActorShadowSystem {
   private readonly trackedActors = new Set<THREE.Object3D>();
   private readonly sunDirection = new THREE.Vector3(0.56, 0.72, 0.41).normalize();
   private readonly snappedFocus = new THREE.Vector3();
+  private readonly pcssPreset: 'esports' | 'ultra';
+  private allowBlockerSearch: boolean;
+  private staticFilterNode: ShadowFilterFn | null = null;
+  private dynamicFilterNode: ShadowFilterFn | null = null;
   private preset: ShadowQualityPreset = 'esports';
   private dynamicEnabled = true;
   private pcssOverrideEnabled = true;
@@ -907,6 +979,8 @@ export class SplitActorShadowSystem {
     this.dynamicMapSize = options.dynamicMapSize ?? DYNAMIC_SHADOW_MAP_SIZE;
     this.dynamicLightOffsetM = Math.max(24, options.dynamicLightOffsetM ?? 48);
     this.pcssEnabled = options.enablePcss ?? true;
+    this.pcssPreset = options.pcssPreset ?? 'esports';
+    this.allowBlockerSearch = options.allowBlockerSearch ?? true;
 
     // Enforce constant 2048x2048 static shadow map size once on construction (never resized on preset toggle!)
     if (
@@ -930,24 +1004,7 @@ export class SplitActorShadowSystem {
     this.scene.add(this.dynamicCaster.target);
 
     if (this.pcssEnabled) {
-      const pcssPreset = options.pcssPreset ?? 'esports';
-      const staticFilter = createPcssFilterNode({
-        preset: pcssPreset,
-        lightSizeTexels: pcssPreset === 'ultra' ? 14.0 : 10.5,
-        minPenumbraTexels: 1.0,
-        maxPenumbraTexels: pcssPreset === 'ultra' ? 10.5 : 8.0,
-        enabledUniform: this.uPcssEnabled,
-      });
-      const dynamicFilter = createPcssFilterNode({
-        preset: pcssPreset,
-        lightSizeTexels: pcssPreset === 'ultra' ? 11.0 : 8.5,
-        minPenumbraTexels: 0.85,
-        maxPenumbraTexels: pcssPreset === 'ultra' ? 8.5 : 6.0,
-        enabledUniform: this.uPcssEnabled,
-      });
-
-      (this.staticSunLight.shadow as WebGpuLightShadowExt).filterNode = staticFilter;
-      (this.dynamicCaster.shadow as WebGpuLightShadowExt).filterNode = dynamicFilter;
+      this.applyShadowFilterNodes();
     }
 
     this.splitShadowNode = new SplitSunShadowNode(
@@ -958,8 +1015,52 @@ export class SplitActorShadowSystem {
     (this.staticSunLight.shadow as WebGpuLightShadowExt).shadowNode = this.splitShadowNode;
 
     this.syncSunDirectionFromStaticLight();
-    // Apply initial `esports` fast-path uniforms (1-tap static shadow, 0 dynamic passes/fetches)
+    // Apply initial `esports` fast-path uniforms (4-tap bilinear PCF static shadow, 0 dynamic passes/fetches)
     this.setPreset('esports');
+  }
+
+  private applyShadowFilterNodes(): void {
+    if (!this.pcssEnabled) return;
+    const pcssPreset = this.pcssPreset;
+    const staticFilter = createPcssFilterNode({
+      preset: pcssPreset,
+      lightSizeTexels: pcssPreset === 'ultra' ? 14.0 : 10.5,
+      minPenumbraTexels: 1.0,
+      maxPenumbraTexels: pcssPreset === 'ultra' ? 10.5 : 8.0,
+      enabledUniform: this.uPcssEnabled,
+      allowBlockerSearch: this.allowBlockerSearch,
+    });
+    const dynamicFilter = createPcssFilterNode({
+      preset: pcssPreset,
+      lightSizeTexels: pcssPreset === 'ultra' ? 11.0 : 8.5,
+      minPenumbraTexels: 0.85,
+      maxPenumbraTexels: pcssPreset === 'ultra' ? 8.5 : 6.0,
+      enabledUniform: this.uPcssEnabled,
+      allowBlockerSearch: this.allowBlockerSearch,
+    });
+
+    this.staticFilterNode = staticFilter;
+    this.dynamicFilterNode = dynamicFilter;
+    (this.staticSunLight.shadow as WebGpuLightShadowExt).filterNode = staticFilter;
+    (this.dynamicCaster.shadow as WebGpuLightShadowExt).filterNode = dynamicFilter;
+  }
+
+  /**
+   * Controls whether `ULTRA` shadows may emit raw `textureLoad(depthTexture)` PCSS blocker search.
+   * Call with `false` right after `renderer.init()` detects WebGL2 fallback (before the first frame
+   * compiles shaders!) so GLSL ES 3.00 emits pure `texture(sampler2DShadow, ...)` hardware PCF with
+   * ZERO `texelFetch` calls.
+   */
+  setBlockerSearchAllowed(allowed: boolean): void {
+    const next = Boolean(allowed);
+    if (this.allowBlockerSearch === next) return;
+    this.allowBlockerSearch = next;
+    this.applyShadowFilterNodes();
+  }
+
+  /** Returns true when raw `textureLoad` PCSS blocker search is enabled (native WebGPU mode). */
+  isBlockerSearchAllowed(): boolean {
+    return this.allowBlockerSearch;
   }
 
   /**
@@ -1133,6 +1234,7 @@ export class SplitActorShadowSystem {
       pcssActive: isUltra && this.pcssEnabled && this.pcssOverrideEnabled,
       preset: this.preset,
       pcssEnabled: this.pcssEnabled,
+      allowBlockerSearch: this.allowBlockerSearch,
       staticBounds: this.lastStaticBounds,
     };
   }
@@ -1156,6 +1258,15 @@ export class SplitActorShadowSystem {
     if (ext.shadowNode === this.splitShadowNode) {
       delete ext.shadowNode;
     }
+    if (this.staticFilterNode && ext.filterNode === this.staticFilterNode) {
+      delete ext.filterNode;
+    }
+    const dynExt = this.dynamicCaster.shadow as WebGpuLightShadowExt;
+    if (this.dynamicFilterNode && dynExt.filterNode === this.dynamicFilterNode) {
+      delete dynExt.filterNode;
+    }
+    this.staticFilterNode = null;
+    this.dynamicFilterNode = null;
 
     this.splitShadowNode.dispose();
   }

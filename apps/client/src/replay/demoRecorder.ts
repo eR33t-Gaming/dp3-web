@@ -1,4 +1,4 @@
-import { TeamColor } from '@dp3/bsp';
+import { TeamColor, TeamColorsMap, TeamId, getTeamColor } from '@dp3/bsp';
 import {
   DEFAULT_ROOM_SETTINGS,
   GameMode,
@@ -73,7 +73,7 @@ interface InternalMarker {
   absFrameSeq: number;
   kind: DemoMarkerKind;
   label: string;
-  team?: 1 | 2;
+  team?: TeamId;
   actorId?: string;
 }
 
@@ -127,7 +127,8 @@ export class DemoRecorder {
   private lagCompMode: LagCompMode = DEFAULT_ROOM_SETTINGS.lagCompMode;
   private tickRate = 64;
   private localPlayerId: string | null = null;
-  private teamColors: { 1: TeamColor; 2: TeamColor } = { 1: 'purple', 2: 'blue' };
+  private activeTeamCount: 2 | 4 | undefined = undefined;
+  private teamColors: TeamColorsMap = { 1: 'purple', 2: 'blue' };
 
   // Marker extraction & deduplication state
   private readonly seenKillIds = new Set<number>();
@@ -136,6 +137,8 @@ export class DemoRecorder {
   private hasBaselineSnap = false;
   private lastScore1 = 0;
   private lastScore2 = 0;
+  private lastScore3 = 0;
+  private lastScore4 = 0;
   private lastRoundNumber = 0;
   private lastEffectiveTimeMs = 0;
   private lastRawServerTimeMs = -1;
@@ -364,6 +367,9 @@ export class DemoRecorder {
     this.hasBaselineSnap = false;
     this.lastScore1 = 0;
     this.lastScore2 = 0;
+    this.lastScore3 = 0;
+    this.lastScore4 = 0;
+    this.activeTeamCount = undefined;
     this.lastRoundNumber = 0;
     this.lastEffectiveTimeMs = 0;
     this.lastRawServerTimeMs = -1;
@@ -421,9 +427,12 @@ export class DemoRecorder {
     if (snap.mapName) this.mapName = snap.mapName;
     if (snap.mapTitle) this.mapTitle = snap.mapTitle;
     if (snap.mode) this.mode = snap.mode;
+    if (snap.activeTeamCount) this.activeTeamCount = snap.activeTeamCount;
     if (snap.teamColors) {
       this.teamColors[1] = snap.teamColors[1];
       this.teamColors[2] = snap.teamColors[2];
+      if (snap.teamColors[3]) this.teamColors[3] = snap.teamColors[3];
+      if (snap.teamColors[4]) this.teamColors[4] = snap.teamColors[4];
     }
     if (snap.settings) {
       this.ruleset = snap.settings.ruleset;
@@ -444,7 +453,7 @@ export class DemoRecorder {
           id: p.id,
           name: p.name,
           isBot: p.isBot,
-          team: p.team,
+          team: p.team as RosterSlotMeta['team'],
           hopperMax: p.hopperMax,
           kills: p.kills,
           deaths: p.deaths,
@@ -455,7 +464,7 @@ export class DemoRecorder {
       } else {
         meta.name = p.name;
         meta.isBot = p.isBot;
-        meta.team = p.team;
+        meta.team = p.team as RosterSlotMeta['team'];
         meta.hopperMax = p.hopperMax;
         meta.kills = p.kills;
         meta.deaths = p.deaths;
@@ -586,7 +595,7 @@ export class DemoRecorder {
     absFrameSeq: number,
     kind: DemoMarkerKind,
     label: string,
-    team?: 1 | 2,
+    team?: TeamId,
     actorId?: string,
   ): void {
     const marker: InternalMarker = {
@@ -636,6 +645,8 @@ export class DemoRecorder {
     // 2. Flag captures, flag grabs & round transitions from new `snap.announcements`
     let sawCaptureTeam1 = false;
     let sawCaptureTeam2 = false;
+    let sawCaptureTeam3 = false;
+    let sawCaptureTeam4 = false;
     let sawRoundAnn = false;
 
     const anns = snap.announcements;
@@ -665,13 +676,17 @@ export class DemoRecorder {
 
         if (!kind) continue;
 
-        let team: 1 | 2 | undefined;
+        let team: TeamId | undefined;
         if (ann.accent === this.teamColors[1]) team = 1;
         else if (ann.accent === this.teamColors[2]) team = 2;
+        else if (this.teamColors[3] && ann.accent === this.teamColors[3]) team = 3;
+        else if (this.teamColors[4] && ann.accent === this.teamColors[4]) team = 4;
 
         if (kind === 'capture') {
           if (team === 1) sawCaptureTeam1 = true;
           else if (team === 2) sawCaptureTeam2 = true;
+          else if (team === 3) sawCaptureTeam3 = true;
+          else if (team === 4) sawCaptureTeam4 = true;
         } else if (kind === 'round') {
           sawRoundAnn = true;
         }
@@ -686,7 +701,9 @@ export class DemoRecorder {
       }
     }
 
-    // 3. Score-increment & round-increment fallbacks (catches captures/rounds even without announcements)
+    // 3. Score-increment & round-increment fallbacks (catches captures/rounds across 2 or 4 teams!)
+    const score3 = snap.scores[3] ?? 0;
+    const score4 = snap.scores[4] ?? 0;
     if (this.hasBaselineSnap) {
       if (snap.scores[1] > this.lastScore1 && !sawCaptureTeam1) {
         this.pushMarker(
@@ -694,7 +711,7 @@ export class DemoRecorder {
           tick,
           absFrameSeq,
           'capture',
-          `${this.teamColors[1].toUpperCase()} scored (${snap.scores[1]}-${snap.scores[2]})`,
+          `${getTeamColor(this.teamColors, 1).toUpperCase()} scored (${snap.scores[1]}-${snap.scores[2]})`,
           1,
         );
       }
@@ -704,8 +721,28 @@ export class DemoRecorder {
           tick,
           absFrameSeq,
           'capture',
-          `${this.teamColors[2].toUpperCase()} scored (${snap.scores[1]}-${snap.scores[2]})`,
+          `${getTeamColor(this.teamColors, 2).toUpperCase()} scored (${snap.scores[1]}-${snap.scores[2]})`,
           2,
+        );
+      }
+      if (score3 > this.lastScore3 && !sawCaptureTeam3) {
+        this.pushMarker(
+          effectiveTimeMs,
+          tick,
+          absFrameSeq,
+          'capture',
+          `${getTeamColor(this.teamColors, 3).toUpperCase()} scored (${score3})`,
+          3,
+        );
+      }
+      if (score4 > this.lastScore4 && !sawCaptureTeam4) {
+        this.pushMarker(
+          effectiveTimeMs,
+          tick,
+          absFrameSeq,
+          'capture',
+          `${getTeamColor(this.teamColors, 4).toUpperCase()} scored (${score4})`,
+          4,
         );
       }
       if (snap.roundNumber > this.lastRoundNumber && !sawRoundAnn) {
@@ -722,6 +759,8 @@ export class DemoRecorder {
     this.hasBaselineSnap = true;
     this.lastScore1 = snap.scores[1];
     this.lastScore2 = snap.scores[2];
+    this.lastScore3 = score3;
+    this.lastScore4 = score4;
     this.lastRoundNumber = snap.roundNumber;
   }
 
@@ -778,7 +817,13 @@ export class DemoRecorder {
       physicsPreset: this.physicsPreset,
       lagCompMode: this.lagCompMode,
       tickRate: this.tickRate,
-      teamColors: { 1: this.teamColors[1], 2: this.teamColors[2] },
+      ...(this.activeTeamCount ? { activeTeamCount: this.activeTeamCount } : {}),
+      teamColors: {
+        1: this.teamColors[1],
+        2: this.teamColors[2],
+        ...(this.teamColors[3] ? { 3: this.teamColors[3] } : {}),
+        ...(this.teamColors[4] ? { 4: this.teamColors[4] } : {}),
+      },
       flagIds: [...this.flagIds],
       platIds: [...this.platIds],
       roster,

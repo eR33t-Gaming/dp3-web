@@ -2,6 +2,69 @@ export type Vec3 = [number, number, number];
 
 export type TeamColor = 'red' | 'blue' | 'purple' | 'yellow';
 
+export type TeamId = 1 | 2 | 3 | 4;
+export type TeamColorsMap = { 1: TeamColor; 2: TeamColor; 3?: TeamColor; 4?: TeamColor };
+export type TeamScoresMap = { 1: number; 2: number; 3?: number; 4?: number };
+export type TeamAliveMap = { 1: number; 2: number; 3?: number; 4?: number };
+
+export const DEFAULT_TEAM_COLORS: Readonly<Record<TeamId, TeamColor>> = Object.freeze({
+  1: 'red',
+  2: 'blue',
+  3: 'yellow',
+  4: 'purple',
+});
+
+export function isTeamId(v: unknown): v is TeamId {
+  return v === 1 || v === 2 || v === 3 || v === 4;
+}
+
+export function getTeamColor(colors: TeamColorsMap | undefined, team: TeamId): TeamColor {
+  return colors?.[team] ?? DEFAULT_TEAM_COLORS[team];
+}
+
+export type BreakableMaterial = 'glass' | 'crate' | 'wood' | 'metal' | 'stone' | 'default';
+
+export interface BspDoorEntity {
+  id: string;
+  modelIndex: number;
+  mins: Vec3;
+  maxs: Vec3;
+  origin: Vec3;
+  moveDir: Vec3;
+  travelDist: number;
+  speed: number;
+  lip: number;
+  waitMs: number;
+  startOpen: boolean;
+  targetname?: string;
+}
+
+export interface BspBreakableEntity {
+  id: string;
+  modelIndex: number;
+  mins: Vec3;
+  maxs: Vec3;
+  origin: Vec3;
+  health: number;
+  material: BreakableMaterial;
+  texture: string;
+  targetname?: string;
+}
+
+export interface BspFuncModelEntity {
+  id: string;
+  origin: Vec3;
+  angles: Vec3;
+  model: string;
+  skin?: string;
+  scale?: number;
+}
+
+export interface BspIntermissionPoint {
+  origin: Vec3;
+  angles: Vec3;
+}
+
 export const CONTENTS_SOLID = 0x1;
 export const CONTENTS_WINDOW = 0x2;
 export const CONTENTS_LAVA = 0x8;
@@ -103,18 +166,18 @@ export interface SpawnLoadout {
 export interface BspSpawnPoint {
   origin: Vec3;
   yaw: number; // radians, Q2 Z-up (+X = 0, +Y = PI/2)
-  team: 1 | 2;
+  team: TeamId;
   loadout?: SpawnLoadout;
 }
 
 export interface BspFlagPoint {
   id: string;
   origin: Vec3;
-  team: 0 | 1 | 2; // 0 = neutral center flag (e.g., blitz)
+  team: 0 | TeamId; // 0 = neutral center flag (e.g., blitz)
 }
 
 export interface BspBaseZone {
-  team: 1 | 2;
+  team: TeamId;
   mins: Vec3;
   maxs: Vec3;
   center: Vec3;
@@ -171,7 +234,8 @@ export interface BspMapData {
   source: 'bsp' | 'builtin';
   sky: string;
   gamemodeHint: 'ctf' | 'center_ctf' | 'elim';
-  teamColors: { 1: TeamColor; 2: TeamColor };
+  teamColors: TeamColorsMap;
+  activeTeamCount?: 2 | 4;
   bounds: { mins: Vec3; maxs: Vec3 };
   faces: BspFace[];
   brushes: BspBrush[];
@@ -181,6 +245,10 @@ export interface BspMapData {
   flags: BspFlagPoint[];
   bases: BspBaseZone[];
   pickups: BspPickupPoint[];
+  doors?: BspDoorEntity[];
+  breakables?: BspBreakableEntity[];
+  funcModels?: BspFuncModelEntity[];
+  intermission?: BspIntermissionPoint;
   sunDir?: Vec3;
   sunColor?: [number, number, number];
   ambientLight?: number;

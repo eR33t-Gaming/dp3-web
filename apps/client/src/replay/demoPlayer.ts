@@ -1,4 +1,4 @@
-import type { Vec3 } from '@dp3/bsp';
+import type { TeamId, Vec3 } from '@dp3/bsp';
 import type {
   BinaryDecodeContext,
   FlagSnapshot,
@@ -13,24 +13,40 @@ import {
   DemoHeader,
   DemoMarker,
   DemoMarkerKind,
+  DemoSourceFormat,
   ParsedDemo,
   buildDemoDecodeContext,
-  decodeDemoContainer,
   decodeDemoFrameAt,
   findFrameIndexForTime,
 } from './demoFormat.js';
+import { decodeAnyDemo } from './dm2Converter.js';
 
 export const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2] as const;
 export type PlaybackSpeed = (typeof PLAYBACK_SPEEDS)[number];
 export const MIN_PLAYBACK_SPEED = 0.25;
 export const MAX_PLAYBACK_SPEED = 2;
 
-export type ReplayPovMode = 'first_person' | 'free';
+export type ReplayPovMode = 'first_person' | 'third_person' | 'free';
+export type ReplayCameraMode = 'first' | 'third' | 'free';
+
+export const REPLAY_POV_MODES: readonly ReplayPovMode[] = ['first_person', 'third_person', 'free'] as const;
+
+export function toReplayCameraMode(mode: ReplayPovMode | ReplayCameraMode): ReplayCameraMode {
+  if (mode === 'third_person' || mode === 'third') return 'third';
+  if (mode === 'free') return 'free';
+  return 'first';
+}
+
+export function toReplayPovMode(mode: ReplayPovMode | ReplayCameraMode): ReplayPovMode {
+  if (mode === 'third_person' || mode === 'third') return 'third_person';
+  if (mode === 'free') return 'free';
+  return 'first_person';
+}
 
 export interface ReplayPovTarget {
   id: string;
   name: string;
-  team: 1 | 2;
+  team: TeamId;
   isBot: boolean;
   alive: boolean;
 }
@@ -48,6 +64,8 @@ export interface DemoPlayerState {
   povPlayerId: string | null;
   povPlayerName: string;
   povMode: ReplayPovMode;
+  cameraMode: ReplayCameraMode;
+  sourceFormat: DemoSourceFormat;
   mapName: string;
   mode: GameMode;
   markers: readonly DemoMarker[];
@@ -59,6 +77,8 @@ export type DemoPlayerListener = (state: DemoPlayerState) => void;
 const TWO_PI = Math.PI * 2;
 /** Distances larger than 384 Q2 units (12m) in a single tick indicate a respawn/flag-return teleport. */
 const TELEPORT_SNAP_DIST_SQ = 384 * 384;
+/** Projectile snap threshold (640u handles >6000 u/s balls in 100ms while blocking edict-reuse streaks). */
+const PROJECTILE_SNAP_DIST_SQ = 640 * 640;
 
 /** Clamps arbitrary playback speed cleanly to `[0.25, 2]`. */
 export function clampPlaybackSpeed(speed: number): number {
@@ -303,8 +323,19 @@ export function interpolateWorldSnapshots(
     roundNumber: discrete.roundNumber,
     roundState: discrete.roundState,
     roundTimerMs: discrete.roundTimerMs,
-    scores: { 1: discrete.scores[1], 2: discrete.scores[2] },
-    teamColors: { 1: discrete.teamColors[1], 2: discrete.teamColors[2] },
+    activeTeamCount: discrete.activeTeamCount,
+    scores: {
+      1: discrete.scores[1],
+      2: discrete.scores[2],
+      ...(discrete.scores[3] !== undefined ? { 3: discrete.scores[3] } : {}),
+      ...(discrete.scores[4] !== undefined ? { 4: discrete.scores[4] } : {}),
+    },
+    teamColors: {
+      1: discrete.teamColors[1],
+      2: discrete.teamColors[2],
+      ...(discrete.teamColors[3] ? { 3: discrete.teamColors[3] } : {}),
+      ...(discrete.teamColors[4] ? { 4: discrete.teamColors[4] } : {}),
+    },
     players: [],
     projectiles: [],
     flags: [],
@@ -331,10 +362,15 @@ export function interpolateWorldSnapshots(
   dst.roundNumber = discrete.roundNumber;
   dst.roundState = discrete.roundState;
   dst.roundTimerMs = a.roundTimerMs + (b.roundTimerMs - a.roundTimerMs) * t;
+  dst.activeTeamCount = discrete.activeTeamCount;
   dst.scores[1] = discrete.scores[1];
   dst.scores[2] = discrete.scores[2];
+  dst.scores[3] = discrete.scores[3];
+  dst.scores[4] = discrete.scores[4];
   dst.teamColors[1] = discrete.teamColors[1];
   dst.teamColors[2] = discrete.teamColors[2];
+  dst.teamColors[3] = discrete.teamColors[3];
+  dst.teamColors[4] = discrete.teamColors[4];
   dst.splats = discrete.splats;
   dst.grenadeEvents = discrete.grenadeEvents;
   dst.shotEvents = discrete.shotEvents;
@@ -369,9 +405,10 @@ export function interpolateWorldSnapshots(
     }
   }
 
-  // --- 2. Projectiles (origin, velocity, fuseMs) ---
+  // --- 2. Projectiles (origin, velocity, fuseMs; snap-guarded & smooth 10Hz->180Hz single-frame extrapolation!) ---
   const baseProjs = t >= 1 ? b.projectiles : a.projectiles;
   const prLen = baseProjs.length;
+  const frameDtSec = (b.serverTimeMs - a.serverTimeMs) / 1000;
   dst.projectiles.length = prLen;
   for (let i = 0; i < prLen; i++) {
     const src = baseProjs[i];
@@ -380,11 +417,22 @@ export function interpolateWorldSnapshots(
     if (t > 0 && t < 1) {
       const prB = findProjectileById(b.projectiles, src.id, i);
       if (prB) {
-        lerpVec3Into(src.origin, prB.origin, t, prDst.origin);
-        lerpVec3Into(src.velocity, prB.velocity, t, prDst.velocity);
+        if (distSqVec3(src.origin, prB.origin) < PROJECTILE_SNAP_DIST_SQ) {
+          lerpVec3Into(src.origin, prB.origin, t, prDst.origin);
+          lerpVec3Into(src.velocity, prB.velocity, t, prDst.velocity);
+        }
         if (src.fuseMs !== undefined && prB.fuseMs !== undefined) {
           prDst.fuseMs = src.fuseMs + (prB.fuseMs - src.fuseMs) * t;
         }
+      } else if (
+        frameDtSec > 0 &&
+        frameDtSec <= 0.15 &&
+        (src.kind === undefined || src.kind === 'ball')
+      ) {
+        const stepSec = frameDtSec * t;
+        prDst.origin[0] = src.origin[0] + src.velocity[0] * stepSec;
+        prDst.origin[1] = src.origin[1] + src.velocity[1] * stepSec;
+        prDst.origin[2] = src.origin[2] + src.velocity[2] * stepSec;
       }
     }
   }
@@ -484,9 +532,15 @@ export class DemoPlayer {
 
   private readonly listeners = new Set<DemoPlayerListener>();
 
-  /** Loads raw `.dp3demo` bytes or an already-parsed `ParsedDemo`, defaulting POV to local player or first roster slot. */
-  load(bytesOrDemo: Uint8Array | ParsedDemo): DemoHeader {
-    const parsed = bytesOrDemo instanceof Uint8Array ? decodeDemoContainer(bytesOrDemo) : bytesOrDemo;
+  /**
+   * Loads raw `.dp3demo` bytes, classic Protocol-34 `.dm2` bytes (auto-detected!), or an
+   * already-parsed `ParsedDemo`, defaulting POV to local player or first roster slot.
+   */
+  load(bytesOrDemo: Uint8Array | ParsedDemo, opts?: { filename?: string }): DemoHeader {
+    const parsed =
+      bytesOrDemo instanceof Uint8Array
+        ? decodeAnyDemo(bytesOrDemo, { filename: opts?.filename })
+        : bytesOrDemo;
     this.demo = parsed;
 
     const builtA = buildDemoDecodeContext(parsed.header);
@@ -784,7 +838,9 @@ export class DemoPlayer {
     const match = targets.find((t) => t.id === playerId);
     if (!match) return false;
     this.povPlayerId = match.id;
-    this.povMode = 'first_person';
+    if (this.povMode === 'free') {
+      this.povMode = 'first_person';
+    }
     this.emitState();
     return true;
   }
@@ -806,21 +862,44 @@ export class DemoPlayer {
         : (curIdx + step + targets.length) % targets.length;
 
     this.povPlayerId = targets[nextIdx].id;
-    this.povMode = 'first_person';
+    if (this.povMode === 'free') {
+      this.povMode = 'first_person';
+    }
     this.emitState();
     return this.povPlayerId;
   }
 
-  setPovMode(mode: ReplayPovMode): void {
+  setPovMode(mode: ReplayPovMode | ReplayCameraMode): void {
     if (!this.demo) return;
-    this.povMode = mode;
-    if (mode === 'first_person' && !this.povPlayerId) {
+    const next = toReplayPovMode(mode);
+    this.povMode = next;
+    if (next !== 'free' && !this.povPlayerId) {
       const targets = this.getAvailablePovs();
       if (targets.length > 0) {
         this.povPlayerId = targets[0].id;
       }
     }
     this.emitState();
+  }
+
+  /** Sets camera mode accepting either short (`'first' | 'third' | 'free'`) or canonical `ReplayPovMode`. */
+  setCameraMode(mode: ReplayCameraMode | ReplayPovMode): ReplayPovMode {
+    this.setPovMode(mode);
+    return this.povMode;
+  }
+
+  /** Returns the concise camera mode (`'first' | 'third' | 'free'`). */
+  getCameraMode(): ReplayCameraMode {
+    return toReplayCameraMode(this.povMode);
+  }
+
+  /** Cycles camera mode cleanly: `first_person -> third_person -> free -> first_person`. */
+  cyclePovMode(): ReplayPovMode {
+    if (!this.demo) return this.povMode;
+    const idx = REPLAY_POV_MODES.indexOf(this.povMode);
+    const next = REPLAY_POV_MODES[(idx + 1) % REPLAY_POV_MODES.length];
+    this.setPovMode(next);
+    return this.povMode;
   }
 
   getActivePovPlayer(): PlayerSnapshot | null {
@@ -872,6 +951,8 @@ export class DemoPlayer {
       povPlayerId: this.povPlayerId,
       povPlayerName,
       povMode: this.povMode,
+      cameraMode: toReplayCameraMode(this.povMode),
+      sourceFormat: this.demo?.header.sourceFormat ?? 'dp3demo',
       mapName: this.demo?.header.mapName ?? '',
       mode: this.demo?.header.mode ?? 'ctf',
       markers: this.demo?.header.markers ?? [],

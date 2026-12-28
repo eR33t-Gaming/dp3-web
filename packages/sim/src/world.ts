@@ -4,9 +4,15 @@ import {
   BspMapData,
   MASK_SHOT,
   SURF_SKY,
+  TeamAliveMap,
   TeamColor,
+  TeamColorsMap,
+  TeamId,
+  TeamScoresMap,
   Vec3,
   createTraceResult,
+  getTeamColor,
+  isTeamId,
 } from '@dp3/bsp';
 import {
   DynamicPlayerRef,
@@ -18,14 +24,18 @@ import {
   BARREL_PROFILES,
   BARREL_RANK,
   BarrelId,
+  CO2_BOTTLE_PROFILES,
   MARKER_PROFILES,
   MARKER_RANK,
   MAX_GRENADES,
   MarkerId,
   QUICK_SLOTS,
+  co2SizeToSpareKey,
+  computeLowCo2VelocityMult,
+  createDefaultCo2Spares,
   normalizeAmmoAmount,
   normalizeBarrelId,
-  normalizeCo2Capacity,
+  normalizeCo2BottleSize,
   normalizeHopperCapacity,
   normalizeMarkerId,
 } from './markers.js';
@@ -54,6 +64,13 @@ import {
 } from './presets.js';
 import {
   AnnouncementEvent,
+  BreakableShatterEvent,
+  Co2BottleSize,
+  Co2SpareInventory,
+  DropItemKind,
+  DroppedItemKind,
+  DroppedItemSnapshot,
+  EliminatedPose,
   FlagSnapshot,
   GameMode,
   GrenadeEvent,
@@ -72,6 +89,7 @@ import {
   SplatEvent,
   VoteCandidate,
   WorldSnapshot,
+  getTeamScore,
   isGameMode,
   isSpectateMode,
 } from './protocol.js';
@@ -82,6 +100,14 @@ const SCRATCH_PROBE_A: Vec3 = [0, 0, 0];
 const SCRATCH_PROBE_B: Vec3 = [0, 0, 0];
 const SCRATCH_HIST_ORIGIN: Vec3 = [0, 0, 0];
 const SCRATCH_HIST_STATE = { origin: SCRATCH_HIST_ORIGIN, ducked: false, alive: false };
+const SCRATCH_FROZEN_INPUT: PmoveInput = {
+  forward: 0,
+  right: 0,
+  yaw: 0,
+  pitch: 0,
+  jump: false,
+  crouch: false,
+};
 
 export const SIM_TICK_RATE = 64;
 export const SIM_DT = 1 / SIM_TICK_RATE;
@@ -108,6 +134,27 @@ export const INSTAGIB_RESPAWN_MS = 1000;
 export const INSTAGIB_AMMO = 999;
 export const INTERMISSION_VOTE_MS = 15_000;
 export const CALLVOTE_DURATION_MS = 20_000;
+export const ROUND_COUNTDOWN_MS = 3000;
+export const MAX_DROPPED_ITEMS = 48;
+export const DROPPED_ITEM_TTL_MS = 25_000;
+
+const DROPPED_ITEM_SELF_GRACE_MS = 350;
+const DROPPED_ITEM_GRAVITY = 800;
+const DROPPED_ITEM_RESTITUTION = 0.35;
+const DROPPED_ITEM_MINS: Vec3 = [-6, -6, -6];
+const DROPPED_ITEM_MAXS: Vec3 = [6, 6, 6];
+const DROPPED_ITEM_TOUCH_RADIUS = 42;
+const DROPPED_ITEM_TOUCH_RAD_SQ = DROPPED_ITEM_TOUCH_RADIUS * DROPPED_ITEM_TOUCH_RADIUS;
+const DROPPED_ITEM_TOUCH_Z = 52;
+
+const ASSIST_TAG_WINDOW_MS = 3000;
+const ASSIST_ESCORT_WINDOW_MS = 4000;
+const ASSIST_NEAR_SPLAT_RAD_SQ = 96 * 96;
+const ASSIST_GRENADE_RAD_SQ = 240 * 240;
+const ASSIST_ESCORT_RAD_SQ = 340 * 340;
+const BREAKABLE_GRENADE_RADIUS = 192;
+const CO2_SPARE_ORDER: readonly Co2BottleSize[] = ['20oz', '12oz', '7oz', '12g'];
+const MAX_CO2_SPARES_PER_TIER = 6;
 
 const FALLBACK_VOTE_MAPS: readonly { name: string; title: string }[] = [
   { name: 'pbcup', title: 'PB Cup' },
@@ -151,11 +198,27 @@ export interface SimPickup {
   respawnMs: number;
 }
 
+export interface SimDroppedItem {
+  id: number;
+  kind: DroppedItemKind;
+  subtype: string;
+  team?: 0 | TeamId;
+  color?: TeamColor;
+  origin: Vec3;
+  velocity: Vec3;
+  yaw: number;
+  grounded: boolean;
+  spawnedAtMs: number;
+  expiresAtMs: number;
+  dropperId: string | null;
+  flagId?: string;
+}
+
 export interface SimGrenade {
   id: number;
   kind: 'grenade' | 'smoke';
   ownerId: string;
-  team: 1 | 2;
+  team: TeamId;
   color: TeamColor;
   marker: MarkerId;
   origin: Vec3;
@@ -177,7 +240,7 @@ export interface SimSmokeCloud {
   spawnTimeMs: number;
   expiresAtMs: number;
   totalMs: number;
-  team: 1 | 2;
+  team: TeamId;
   color: TeamColor;
 }
 
@@ -224,7 +287,7 @@ export function isSegmentBlockedBySmoke(
 
 interface PendingGrenadeBurst {
   ownerId: string;
-  team: 1 | 2;
+  team: TeamId;
   color: TeamColor;
   marker: MarkerId;
   origin: Vec3;
@@ -241,8 +304,9 @@ export interface SimPlayer {
   id: string;
   name: string;
   isBot: boolean;
-  team: 1 | 2;
+  team: TeamId;
   alive: boolean;
+  isSpectator: boolean;
   pmove: PmoveState;
   yaw: number;
   pitch: number;
@@ -254,6 +318,12 @@ export interface SimPlayer {
   hopperMax: number;
   co2: number;
   co2Max: number;
+  co2Size: Co2BottleSize;
+  co2Spares: Co2SpareInventory;
+  co2SwappingMs: number;
+  pendingCo2SwapSize: Co2BottleSize | null;
+  noAir: boolean;
+  eliminatedPose: EliminatedPose;
   gunHeat: number;
   grenades: number;
   smokeGrenades: number;
@@ -263,6 +333,10 @@ export interface SimPlayer {
   kills: number;
   deaths: number;
   captures: number;
+  returns: number;
+  assists: number;
+  streak: number;
+  bestStreak: number;
   pingMs: number;
   pingMeasured: boolean;
   lastAckSeq: number;
@@ -277,12 +351,16 @@ export interface SimPlayer {
   pendingInput: PmoveInput;
   firing: boolean;
   wantThrowGrenade: boolean;
+  latestThrowGrenade: boolean;
   pendingGrenadeCookMs: number;
   grenadeHeld: boolean;
   wantThrowSmoke: boolean;
+  latestThrowSmoke: boolean;
   smokeHeld: boolean;
   shotSeq: number;
   dynRef: DynamicPlayerRef;
+  recentTaggedBy: Map<string, number>;
+  escortBy: Map<string, number>;
   // Fixed-capacity typed-array lag-comp history ring (ZERO per-tick allocations!)
   histTime: Int32Array;
   histX: Float32Array;
@@ -296,7 +374,7 @@ export interface SimPlayer {
 interface SimProjectile {
   id: number;
   ownerId: string;
-  team: 1 | 2;
+  team: TeamId;
   color: TeamColor;
   marker: MarkerId;
   fromGrenade: boolean;
@@ -315,12 +393,14 @@ interface SimProjectile {
 
 interface SimFlag {
   id: string;
-  team: 0 | 1 | 2;
+  team: 0 | TeamId;
   homeOrigin: Vec3;
   origin: Vec3;
   state: 'home' | 'carried' | 'dropped';
   carrierId: string | null;
   droppedAtMs: number;
+  dropperId: string | null;
+  dropperGraceUntilMs: number;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -426,6 +506,8 @@ export class MatchWorld {
   readonly collider: BspCollider;
   readonly surfaceIndex: MapSurfaceIndex;
   readonly dynamics: MapDynamicsController;
+  readonly activeTeamCount: 2 | 4;
+  readonly teamColors: TeamColorsMap;
   mode: GameMode;
   settings: RoomSettings = { ...DEFAULT_ROOM_SETTINGS };
   tick = 0;
@@ -434,9 +516,11 @@ export class MatchWorld {
   roundNumber = 1;
   roundState: 'active' | 'intermission' = 'active';
   roundEndMs = 0;
+  roundCountdownMs = 0;
   matchOver = false;
+  mvpId: string | null = null;
   voteState: MapVoteState | null = null;
-  scores: { 1: number; 2: number } = { 1: 0, 2: 0 };
+  scores: TeamScoresMap;
 
   readonly players = new Map<string, SimPlayer>();
   readonly playerIdToSlot = new Map<string, number>();
@@ -445,13 +529,14 @@ export class MatchWorld {
   readonly smokeClouds: SimSmokeCloud[] = [];
   readonly flags: SimFlag[] = [];
   readonly pickups: SimPickup[] = [];
+  readonly droppedItems: SimDroppedItem[] = [];
   metaVersion = 1;
 
   // Dense hot-loop arrays & spatial structures (zero iterator/GC overhead!)
   private readonly playerList: SimPlayer[] = [];
   private readonly dynPlayerRefs: DynamicPlayerRef[] = [];
   private readonly usedSlots = new Uint8Array(256);
-  private readonly baseByTeam: Record<1 | 2, BspBaseZone | undefined> = { 1: undefined, 2: undefined };
+  private readonly baseByTeam: Partial<Record<TeamId, BspBaseZone>> = {};
   private readonly pickupMask: number[] = [];
   private readonly unavailablePickups: number[] = [];
   private readonly pendingGrenadeBursts: PendingGrenadeBurst[] = [];
@@ -474,8 +559,9 @@ export class MatchWorld {
   private nextSplatId = 1;
   private nextShotId = 1;
   private nextSmokeCloudId = 1;
+  private nextDroppedItemId = 1;
   private nextEventId = 1;
-  private spawnCounters: { 1: number; 2: number } = { 1: 0, 2: 0 };
+  private spawnCounters: Record<TeamId, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
   private recentSplats: SplatEvent[] = [];
   private recentKills: KillFeedEvent[] = [];
   private recentAnnouncements: AnnouncementEvent[] = [];
@@ -496,17 +582,96 @@ export class MatchWorld {
     this.dynamics = new MapDynamicsController(map);
     this.mode = mode;
     this.settings = normalizeRoomSettings(settings);
+
+    const hasTeam34 =
+      map.spawns.some((s) => s.team === 3 || s.team === 4) ||
+      map.flags.some((f) => f.team === 3 || f.team === 4) ||
+      map.bases.some((b) => b.team === 3 || b.team === 4);
+    this.activeTeamCount = map.activeTeamCount ?? (hasTeam34 ? 4 : 2);
+    this.teamColors =
+      this.activeTeamCount === 4
+        ? {
+            1: getTeamColor(map.teamColors, 1),
+            2: getTeamColor(map.teamColors, 2),
+            3: getTeamColor(map.teamColors, 3),
+            4: getTeamColor(map.teamColors, 4),
+          }
+        : {
+            1: getTeamColor(map.teamColors, 1),
+            2: getTeamColor(map.teamColors, 2),
+          };
+    this.scores = this.activeTeamCount === 4 ? { 1: 0, 2: 0, 3: 0, 4: 0 } : { 1: 0, 2: 0 };
+
     if (mapPool && mapPool.length > 0) {
       this.mapPool = mapPool.map((m) => ({ name: m.name, title: m.title }));
     }
     this.hasMarkerPickups = map.pickups.some((pk) => pk.kind === 'marker');
     for (const b of map.bases) {
-      if (b.team === 1 || b.team === 2) {
+      if (isTeamId(b.team)) {
         this.baseByTeam[b.team] = b;
       }
     }
     this.resetFlags();
     this.initPickups();
+  }
+
+  getTeamColorFor(team: TeamId): TeamColor {
+    return getTeamColor(this.teamColors, team);
+  }
+
+  startRoundCountdown(ms = ROUND_COUNTDOWN_MS): void {
+    this.roundCountdownMs = Math.max(0, Math.round(ms));
+    this.metaVersion++;
+  }
+
+  recordAssistTag(victimId: string, attackerId: string): void {
+    if (victimId === attackerId) return;
+    const victim = this.players.get(victimId);
+    const attacker = this.players.get(attackerId);
+    if (!victim || !attacker || !victim.alive || victim.team === attacker.team) return;
+    victim.recentTaggedBy.set(attackerId, this.serverTimeMs);
+  }
+
+  computeAliveCounts(): TeamAliveMap {
+    let a1 = 0;
+    let a2 = 0;
+    let a3 = 0;
+    let a4 = 0;
+    for (let i = 0; i < this.playerList.length; i++) {
+      const p = this.playerList[i];
+      if (!p.alive || p.isSpectator || p.manualSpectate) continue;
+      if (p.team === 1) a1++;
+      else if (p.team === 2) a2++;
+      else if (p.team === 3) a3++;
+      else if (p.team === 4) a4++;
+    }
+    return this.activeTeamCount === 4
+      ? { 1: a1, 2: a2, 3: a3, 4: a4 }
+      : { 1: a1, 2: a2 };
+  }
+
+  getMatchTimeRemainingMs(): number {
+    const timeLimitSec = getEffectiveTimeLimitSec(this.settings);
+    return timeLimitSec > 0 ? Math.max(0, Math.round(timeLimitSec * 1000 - this.matchElapsedMs)) : 0;
+  }
+
+  computeMvpId(): string | null {
+    let best: SimPlayer | null = null;
+    let bestWeight = -1;
+    for (let i = 0; i < this.playerList.length; i++) {
+      const p = this.playerList[i];
+      const weight = p.captures * 4 + p.kills * 2 + p.returns * 2 + p.assists;
+      if (
+        !best ||
+        weight > bestWeight ||
+        (weight === bestWeight && p.deaths < best.deaths) ||
+        (weight === bestWeight && p.deaths === best.deaths && !p.isBot && best.isBot)
+      ) {
+        best = p;
+        bestWeight = weight;
+      }
+    }
+    return best ? best.id : null;
   }
 
   setMapPool(entries: readonly { name: string; title: string }[]): void {
@@ -564,6 +729,7 @@ export class MatchWorld {
     this.flags.length = 0;
     if (this.mode === 'duel' || this.mode === 'instagib') return;
     for (const f of this.map.flags) {
+      if (f.team > this.activeTeamCount) continue;
       this.flags.push({
         id: f.id,
         team: f.team,
@@ -572,6 +738,8 @@ export class MatchWorld {
         state: 'home',
         carrierId: null,
         droppedAtMs: 0,
+        dropperId: null,
+        dropperGraceUntilMs: 0,
       });
     }
   }
@@ -738,27 +906,32 @@ export class MatchWorld {
     return fallback;
   }
 
-  chooseBalancedTeam(): 1 | 2 {
-    let h1 = 0;
-    let h2 = 0;
-    let t1 = 0;
-    let t2 = 0;
+  chooseBalancedTeam(excludePlayerId?: string): TeamId {
+    const humans: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    const totals: [number, number, number, number, number] = [0, 0, 0, 0, 0];
     for (let i = 0; i < this.playerList.length; i++) {
       const p = this.playerList[i];
-      if (p.team === 1) {
-        t1++;
-        if (!p.isBot) h1++;
-      } else {
-        t2++;
-        if (!p.isBot) h2++;
+      if (p.id === excludePlayerId || p.isSpectator || p.manualSpectate) continue;
+      totals[p.team]++;
+      if (!p.isBot) humans[p.team]++;
+    }
+    let best: TeamId = 1;
+    for (let t = 2 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+      if (
+        humans[t] < humans[best] ||
+        (humans[t] === humans[best] && totals[t] < totals[best])
+      ) {
+        best = t;
       }
     }
-    if (h1 !== h2) return h1 < h2 ? 1 : 2;
-    return t1 <= t2 ? 1 : 2;
+    return best;
   }
 
-  addPlayer(id: string, name: string, isBot: boolean, preferredTeam?: 1 | 2): SimPlayer {
-    const team = preferredTeam ?? this.chooseBalancedTeam();
+  addPlayer(id: string, name: string, isBot: boolean, preferredTeam?: TeamId): SimPlayer {
+    const team: TeamId =
+      preferredTeam && isTeamId(preferredTeam) && preferredTeam <= this.activeTeamCount
+        ? preferredTeam
+        : this.chooseBalancedTeam();
     const slot = this.allocateSlot();
     const initialOrigin: Vec3 = [0, 0, 64];
     const initialVelocity: Vec3 = [0, 0, 0];
@@ -770,6 +943,8 @@ export class MatchWorld {
       ducked: false,
       onGround: false,
     };
+    const defaultCo2Size: Co2BottleSize = '12oz';
+    const defaultCo2Cap = CO2_BOTTLE_PROFILES[defaultCo2Size].capacity;
     const player: SimPlayer = {
       slot,
       id,
@@ -777,6 +952,7 @@ export class MatchWorld {
       isBot,
       team,
       alive: false,
+      isSpectator: false,
       pmove: {
         origin: initialOrigin,
         velocity: initialVelocity,
@@ -795,8 +971,14 @@ export class MatchWorld {
       lastInputMarker: undefined,
       ammo: this.mode === 'instagib' ? INSTAGIB_AMMO : 200,
       hopperMax: this.mode === 'instagib' ? INSTAGIB_AMMO : 200,
-      co2: 300,
-      co2Max: 300,
+      co2: defaultCo2Cap,
+      co2Max: defaultCo2Cap,
+      co2Size: defaultCo2Size,
+      co2Spares: createDefaultCo2Spares(),
+      co2SwappingMs: 0,
+      pendingCo2SwapSize: null,
+      noAir: false,
+      eliminatedPose: 'none',
       gunHeat: 0,
       grenades: MAX_GRENADES,
       smokeGrenades: getEffectiveSmokeGrenadesEnabled(this.settings) ? SMOKE_START_COUNT : 0,
@@ -806,6 +988,10 @@ export class MatchWorld {
       kills: 0,
       deaths: 0,
       captures: 0,
+      returns: 0,
+      assists: 0,
+      streak: 0,
+      bestStreak: 0,
       pingMs: 0,
       pingMeasured: isBot,
       lastAckSeq: 0,
@@ -820,12 +1006,16 @@ export class MatchWorld {
       pendingInput: { forward: 0, right: 0, yaw: 0, pitch: 0, jump: false, crouch: false },
       firing: false,
       wantThrowGrenade: false,
+      latestThrowGrenade: false,
       pendingGrenadeCookMs: 0,
       grenadeHeld: false,
       wantThrowSmoke: false,
+      latestThrowSmoke: false,
       smokeHeld: false,
       shotSeq: 0,
       dynRef,
+      recentTaggedBy: new Map(),
+      escortBy: new Map(),
       histTime: new Int32Array(HIST_CAP),
       histX: new Float32Array(HIST_CAP),
       histY: new Float32Array(HIST_CAP),
@@ -844,19 +1034,21 @@ export class MatchWorld {
     let midRoundInProgress = false;
     if (this.isEliminationStyleMode() && this.roundState === 'active' && this.tick > 0) {
       let anyDead = false;
-      let alive1 = 0;
-      let alive2 = 0;
+      const aliveByTeam: [number, number, number, number, number] = [0, 0, 0, 0, 0];
       for (let i = 0; i < this.playerList.length; i++) {
         const other = this.playerList[i];
         if (other.id === id) continue;
         if (other.alive) {
-          if (other.team === 1) alive1++;
-          else alive2++;
-        } else if (!other.manualSpectate) {
+          aliveByTeam[other.team]++;
+        } else if (!other.manualSpectate && !other.isSpectator) {
           anyDead = true;
         }
       }
-      midRoundInProgress = anyDead && alive1 > 0 && alive2 > 0;
+      let aliveTeams = 0;
+      for (let t = 1 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+        if (aliveByTeam[t] > 0) aliveTeams++;
+      }
+      midRoundInProgress = anyDead && aliveTeams >= 2;
     }
 
     if (midRoundInProgress || this.matchOver) {
@@ -917,15 +1109,35 @@ export class MatchWorld {
   }
 
   /**
-   * Retires one bot cleanly when a human joins — prioritizes bots on the target team
-   * that aren't carrying a flag (and prefers already-eliminated bots first).
+   * Retires one bot cleanly when a human joins or teams rebalance — prioritizes bots on the target
+   * (or heaviest active) team that aren't carrying a flag (and prefers already-eliminated bots first).
    */
-  retireOneBot(preferredTeam?: 1 | 2): SimPlayer | null {
+  retireOneBot(preferredTeam?: TeamId): SimPlayer | null {
     const bots = this.playerList.filter((p) => p.isBot);
     if (bots.length === 0) return null;
+
+    let targetTeam = preferredTeam;
+    if (!targetTeam) {
+      const counts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+      const botCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+      for (let i = 0; i < this.playerList.length; i++) {
+        const pl = this.playerList[i];
+        if (pl.isSpectator || pl.manualSpectate) continue;
+        counts[pl.team]++;
+        if (pl.isBot) botCounts[pl.team]++;
+      }
+      let maxCnt = -1;
+      for (let t = 1 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+        if (botCounts[t] > 0 && counts[t] > maxCnt) {
+          maxCnt = counts[t];
+          targetTeam = t;
+        }
+      }
+    }
+
     bots.sort((a, b) => {
-      const aTeamMatch = preferredTeam && a.team === preferredTeam ? 0 : 1;
-      const bTeamMatch = preferredTeam && b.team === preferredTeam ? 0 : 1;
+      const aTeamMatch = targetTeam && a.team === targetTeam ? 0 : 1;
+      const bTeamMatch = targetTeam && b.team === targetTeam ? 0 : 1;
       if (aTeamMatch !== bTeamMatch) return aTeamMatch - bTeamMatch;
       const aCarry = a.carryingFlagId ? 1 : 0;
       const bCarry = b.carryingFlagId ? 1 : 0;
@@ -945,8 +1157,22 @@ export class MatchWorld {
     const idx = this.spawnCounters[p.team]++ % Math.max(1, pool.length);
     const sp = pool[idx];
 
-    const origin: Vec3 = sp ? [sp.origin[0], sp.origin[1], sp.origin[2]] : [p.team === 1 ? -400 : 400, 0, 64];
-    const yaw = sp ? sp.yaw : p.team === 1 ? 0 : Math.PI;
+    const fallbackOrigins: Record<TeamId, Vec3> = {
+      1: [-400, 0, 64],
+      2: [400, 0, 64],
+      3: [0, 400, 64],
+      4: [0, -400, 64],
+    };
+    const fallbackYaws: Record<TeamId, number> = {
+      1: 0,
+      2: Math.PI,
+      3: -Math.PI / 2,
+      4: Math.PI / 2,
+    };
+    const origin: Vec3 = sp
+      ? [sp.origin[0], sp.origin[1], sp.origin[2]]
+      : [...fallbackOrigins[p.team]];
+    const yaw = sp ? sp.yaw : fallbackYaws[p.team];
 
     // Settle onto floor cleanly if spawn floats slightly above geometry
     const floorTr = this.collider.traceBox(
@@ -960,11 +1186,13 @@ export class MatchWorld {
     }
 
     p.alive = true;
+    p.isSpectator = false;
     p.respawnAtMs = 0;
     p.carryingFlagId = null;
     p.spectateMode = 'none';
     p.spectateTargetId = null;
     p.manualSpectate = false;
+    p.eliminatedPose = 'none';
     p.prevFireHeld = false;
     p.prevJumpHeld = false;
     p.yaw = yaw;
@@ -989,12 +1217,17 @@ export class MatchWorld {
     p.ownedMarkers.clear();
     p.gunHeat = 0;
 
+    const loadoutCo2Size: Co2BottleSize = sp?.loadout?.co2
+      ? normalizeCo2BottleSize(sp.loadout.co2)
+      : '12oz';
+
     if (this.mode === 'instagib') {
       p.marker = 'pgp';
       p.barrel = 'steel';
       p.hopperMax = INSTAGIB_AMMO;
       p.ammo = INSTAGIB_AMMO;
-      p.co2Max = 300;
+      p.co2Size = '12oz';
+      p.co2Max = CO2_BOTTLE_PROFILES['12oz'].capacity;
       p.ownedMarkers.add('pgp');
     } else if (sp?.loadout) {
       // Apply authentic DP2 map GiveGun / LoadedCo2 spawn loadout if authored (e.g., blitz!)
@@ -1002,7 +1235,8 @@ export class MatchWorld {
       p.barrel = normalizeBarrelId(sp.loadout.barrel, p.barrel);
       p.hopperMax = sp.loadout.hopper && sp.loadout.hopper > 0 ? sp.loadout.hopper : 200;
       p.ammo = sp.loadout.ammo && sp.loadout.ammo > 0 ? Math.min(sp.loadout.ammo, p.hopperMax) : p.hopperMax;
-      p.co2Max = sp.loadout.co2 ? normalizeCo2Capacity(sp.loadout.co2) : 300;
+      p.co2Size = loadoutCo2Size;
+      p.co2Max = CO2_BOTTLE_PROFILES[loadoutCo2Size].capacity;
       p.ownedMarkers.add(p.marker);
       p.ownedMarkers.add('pgp');
       if (!ruleset.pickupProgression) {
@@ -1014,7 +1248,8 @@ export class MatchWorld {
       const prof = MARKER_PROFILES[p.marker];
       p.hopperMax = prof.hopperCapacity;
       p.ammo = prof.hopperCapacity;
-      p.co2Max = 300;
+      p.co2Size = '12oz';
+      p.co2Max = CO2_BOTTLE_PROFILES['12oz'].capacity;
       for (let k = 0; k < QUICK_SLOTS.length; k++) p.ownedMarkers.add(QUICK_SLOTS[k]);
       p.ownedMarkers.add(p.marker);
     } else if (this.settings.ruleset === 'dp2_b48_museum') {
@@ -1029,7 +1264,8 @@ export class MatchWorld {
       const prof = MARKER_PROFILES[p.marker];
       p.hopperMax = prof.hopperCapacity;
       p.ammo = prof.hopperCapacity;
-      p.co2Max = 300;
+      p.co2Size = '12oz';
+      p.co2Max = CO2_BOTTLE_PROFILES['12oz'].capacity;
       p.ownedMarkers.add(p.marker);
       p.ownedMarkers.add('pgp');
     } else {
@@ -1047,18 +1283,27 @@ export class MatchWorld {
       const prof = MARKER_PROFILES[p.marker];
       p.hopperMax = prof.hopperCapacity;
       p.ammo = prof.hopperCapacity;
-      p.co2Max = 300;
+      p.co2Size = '12oz';
+      p.co2Max = CO2_BOTTLE_PROFILES['12oz'].capacity;
     }
     p.co2 = p.co2Max;
+    p.co2Spares = createDefaultCo2Spares();
+    p.co2SwappingMs = 0;
+    p.pendingCo2SwapSize = null;
+    p.noAir = false;
     p.grenades = MAX_GRENADES;
     p.smokeGrenades = getEffectiveSmokeGrenadesEnabled(this.settings) ? SMOKE_START_COUNT : 0;
     p.wantThrowGrenade = false;
+    p.latestThrowGrenade = false;
     p.pendingGrenadeCookMs = 0;
     p.grenadeHeld = false;
     p.nextGrenadeMs = 0;
     p.wantThrowSmoke = false;
+    p.latestThrowSmoke = false;
     p.smokeHeld = false;
     p.nextSmokeMs = 0;
+    p.recentTaggedBy.clear();
+    p.escortBy.clear();
     p.histHead = 0;
     p.histCount = 0;
   }
@@ -1076,12 +1321,20 @@ export class MatchWorld {
     p.pendingInput.jump = Boolean(pkt.jump);
     p.pendingInput.crouch = Boolean(pkt.crouch);
     p.firing = Boolean(pkt.fire);
-    p.wantThrowGrenade = Boolean(pkt.throwGrenade);
-    p.wantThrowSmoke = Boolean(pkt.throwSmoke);
-    p.pendingGrenadeCookMs =
-      typeof pkt.grenadeCookMs === 'number' && Number.isFinite(pkt.grenadeCookMs)
-        ? clamp(pkt.grenadeCookMs, 0, GRENADE_MAX_COOK_MS)
-        : 0;
+    const tg = Boolean(pkt.throwGrenade);
+    const ts = Boolean(pkt.throwSmoke);
+    p.latestThrowGrenade = tg;
+    p.latestThrowSmoke = ts;
+    // Round-7 latch fix: brief 1-frame throw taps arriving before the next tick are never overwritten by a subsequent false packet
+    p.wantThrowGrenade = p.wantThrowGrenade || tg;
+    p.wantThrowSmoke = p.wantThrowSmoke || ts;
+    if (typeof pkt.grenadeCookMs === 'number' && Number.isFinite(pkt.grenadeCookMs)) {
+      if (tg || !p.wantThrowGrenade) {
+        p.pendingGrenadeCookMs = clamp(pkt.grenadeCookMs, 0, GRENADE_MAX_COOK_MS);
+      }
+    } else if (!p.wantThrowGrenade) {
+      p.pendingGrenadeCookMs = 0;
+    }
     // Edge-detect pkt.marker changes so stale in-flight client packets never revert a fresh map pickup
     if (pkt.marker && pkt.marker !== p.lastInputMarker) {
       p.lastInputMarker = pkt.marker;
@@ -1121,13 +1374,49 @@ export class MatchWorld {
   switchTeam(playerId: string): void {
     const p = this.players.get(playerId);
     if (!p) return;
+    const nextTeam = (((p.team % this.activeTeamCount) + 1) as TeamId);
+    this.joinTeam(playerId, nextTeam);
+  }
+
+  joinTeam(playerId: string, target: 0 | TeamId | 'auto'): boolean {
+    const p = this.players.get(playerId);
+    if (!p) return false;
+
+    if (target === 0) {
+      if (p.isSpectator && p.manualSpectate && !p.alive) return false;
+      this.dropCarriedFlag(p);
+      p.isSpectator = true;
+      p.manualSpectate = true;
+      p.alive = false;
+      p.dynRef.alive = false;
+      p.respawnAtMs = 0;
+      p.eliminatedPose = 'none';
+      this.retargetSpectatorsOf(p.id);
+      this.assignAutoSpectate(p);
+      this.metaVersion++;
+      return true;
+    }
+
+    let nextTeam: TeamId;
+    if (target === 'auto') {
+      nextTeam = this.chooseBalancedTeam(p.id);
+    } else {
+      if (!isTeamId(target) || target > this.activeTeamCount) return false;
+      if (!p.isSpectator && !p.manualSpectate && p.team === target) {
+        return false;
+      }
+      nextTeam = target;
+    }
+
     this.dropCarriedFlag(p);
+    p.isSpectator = false;
     p.manualSpectate = false;
     p.spectateMode = 'none';
     p.spectateTargetId = null;
-    p.team = p.team === 1 ? 2 : 1;
+    p.team = nextTeam;
     this.metaVersion++;
     this.spawnPlayer(p);
+    return true;
   }
 
   private pickInitialSpectateTarget(observer: SimPlayer, excludeId?: string): string | null {
@@ -1220,21 +1509,25 @@ export class MatchWorld {
           : 'chase';
 
     if (targetMode === 'none') {
-      const wasManual = p.manualSpectate;
+      const wasManual = p.manualSpectate || p.isSpectator;
       p.manualSpectate = false;
+      p.isSpectator = false;
       p.spectateMode = 'none';
       p.spectateTargetId = null;
       if (wasManual && !p.alive && (this.mode === 'ctf' || this.mode === 'instagib')) {
         this.spawnPlayer(p);
       }
+      this.metaVersion++;
       return;
     }
 
     if (p.alive) {
       this.dropCarriedFlag(p);
       p.alive = false;
+      p.dynRef.alive = false;
       p.respawnAtMs = 0;
       p.manualSpectate = true;
+      p.isSpectator = true;
       this.retargetSpectatorsOf(p.id);
       this.metaVersion++;
     }
@@ -1277,19 +1570,308 @@ export class MatchWorld {
     this.metaVersion++;
   }
 
-  private dropCarriedFlag(p: SimPlayer): void {
+  private removeDroppedFlagItems(flagId: string): void {
+    const items = this.droppedItems;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].kind === 'flag' && items[i].flagId === flagId) {
+        const last = items.length - 1;
+        if (i !== last) items[i] = items[last];
+        items.pop();
+      }
+    }
+  }
+
+  private spawnDroppedItem(
+    kind: DroppedItemKind,
+    subtype: string,
+    origin: Vec3,
+    velocity: Vec3,
+    yaw: number,
+    dropperId: string | null,
+    extra?: { team?: 0 | TeamId; color?: TeamColor; flagId?: string; ttlMs?: number },
+  ): SimDroppedItem {
+    if (this.droppedItems.length >= MAX_DROPPED_ITEMS) {
+      let evictIdx = 0;
+      for (let i = 0; i < this.droppedItems.length; i++) {
+        if (this.droppedItems[i].kind !== 'flag') {
+          evictIdx = i;
+          break;
+        }
+      }
+      this.droppedItems.splice(evictIdx, 1);
+    }
+
+    const ttlMs = extra?.ttlMs ?? DROPPED_ITEM_TTL_MS;
+    const item: SimDroppedItem = {
+      id: this.nextDroppedItemId++,
+      kind,
+      subtype,
+      team: extra?.team,
+      color: extra?.color,
+      origin: [origin[0], origin[1], origin[2]],
+      velocity: [velocity[0], velocity[1], velocity[2]],
+      yaw,
+      grounded: false,
+      spawnedAtMs: this.serverTimeMs,
+      expiresAtMs: this.serverTimeMs + ttlMs,
+      dropperId,
+      flagId: extra?.flagId,
+    };
+    this.droppedItems.push(item);
+    return item;
+  }
+
+  private dropCarriedFlag(
+    p: SimPlayer,
+    withToss = false,
+    tossOrigin?: Vec3,
+    tossVelocity?: Vec3,
+    selfGraceMs = 0,
+  ): void {
     if (!p.carryingFlagId) return;
     const fl = this.flags.find((f) => f.id === p.carryingFlagId);
     if (fl) {
       fl.state = 'dropped';
       fl.carrierId = null;
-      fl.origin = [p.pmove.origin[0], p.pmove.origin[1], p.pmove.origin[2]];
       fl.droppedAtMs = this.serverTimeMs;
+      fl.dropperId = selfGraceMs > 0 ? p.id : null;
+      fl.dropperGraceUntilMs = selfGraceMs > 0 ? this.serverTimeMs + selfGraceMs : 0;
+
+      const ox = tossOrigin ? tossOrigin[0] : p.pmove.origin[0];
+      const oy = tossOrigin ? tossOrigin[1] : p.pmove.origin[1];
+      const oz = tossOrigin ? tossOrigin[2] : p.pmove.origin[2] + (withToss ? 16 : 0);
+      fl.origin = [ox, oy, oz];
+
+      this.removeDroppedFlagItems(fl.id);
+      if (withToss) {
+        const vel: Vec3 = tossVelocity
+          ? [tossVelocity[0], tossVelocity[1], tossVelocity[2]]
+          : [
+              p.pmove.velocity[0] * 0.35 + Math.cos(p.yaw) * 110,
+              p.pmove.velocity[1] * 0.35 + Math.sin(p.yaw) * 110,
+              140,
+            ];
+        this.spawnDroppedItem('flag', fl.id, [ox, oy, oz], vel, p.yaw, p.id, {
+          team: fl.team,
+          color: fl.team !== 0 ? this.getTeamColorFor(fl.team) : undefined,
+          flagId: fl.id,
+          ttlMs: 18_000,
+        });
+      }
     }
     p.carryingFlagId = null;
+    p.escortBy.clear();
   }
 
-  private tryFireMarker(p: SimPlayer, tickSplats: SplatEvent[], tickShotEvents: ShotEvent[]): void {
+  private takeBestSpareCo2(p: SimPlayer): Co2BottleSize | null {
+    for (let i = 0; i < CO2_SPARE_ORDER.length; i++) {
+      const size = CO2_SPARE_ORDER[i];
+      const key = co2SizeToSpareKey(size);
+      if (p.co2Spares[key] > 0) {
+        p.co2Spares[key]--;
+        return size;
+      }
+    }
+    return null;
+  }
+
+  private startCo2Swap(p: SimPlayer): boolean {
+    if (this.mode === 'instagib') {
+      p.co2 = p.co2Max;
+      p.noAir = false;
+      p.co2SwappingMs = 0;
+      p.pendingCo2SwapSize = null;
+      return true;
+    }
+    if (p.co2SwappingMs > 0) return true;
+    const nextSize = this.takeBestSpareCo2(p);
+    if (!nextSize) {
+      p.noAir = true;
+      p.co2SwappingMs = 0;
+      p.pendingCo2SwapSize = null;
+      return false;
+    }
+    const delayMs = Math.max(0, this.getRuleset().co2ChangeDelayMs);
+    p.noAir = false;
+    if (delayMs === 0) {
+      const prof = CO2_BOTTLE_PROFILES[nextSize];
+      p.co2Size = nextSize;
+      p.co2Max = prof.capacity;
+      p.co2 = prof.capacity;
+      p.co2SwappingMs = 0;
+      p.pendingCo2SwapSize = null;
+      return true;
+    }
+    p.pendingCo2SwapSize = nextSize;
+    p.co2SwappingMs = delayMs;
+    return true;
+  }
+
+  private stepPlayerCo2Swap(p: SimPlayer): void {
+    if (p.co2SwappingMs <= 0) return;
+    p.co2SwappingMs = Math.max(0, p.co2SwappingMs - SIM_DT * 1000);
+    if (p.co2SwappingMs === 0 && p.pendingCo2SwapSize) {
+      const nextSize = p.pendingCo2SwapSize;
+      p.pendingCo2SwapSize = null;
+      const prof = CO2_BOTTLE_PROFILES[nextSize];
+      p.co2Size = nextSize;
+      p.co2Max = prof.capacity;
+      p.co2 = prof.capacity;
+      p.noAir = false;
+    }
+  }
+
+  private collectCo2Bottle(p: SimPlayer, size: Co2BottleSize): boolean {
+    const prof = CO2_BOTTLE_PROFILES[size];
+    const curProf = CO2_BOTTLE_PROFILES[p.co2Size];
+    // Immediately load if out of air, empty, currently swapping, or strictly larger bottle while current bottle is partially spent
+    if (p.noAir || p.co2 <= 0 || p.co2SwappingMs > 0 || (prof.rank > curProf.rank && p.co2 < p.co2Max)) {
+      p.co2Size = size;
+      p.co2Max = prof.capacity;
+      p.co2 = prof.capacity;
+      p.noAir = false;
+      p.co2SwappingMs = 0;
+      p.pendingCo2SwapSize = null;
+      return true;
+    }
+    const key = co2SizeToSpareKey(size);
+    if (p.co2Spares[key] >= MAX_CO2_SPARES_PER_TIER) {
+      return false;
+    }
+    p.co2Spares[key]++;
+    return true;
+  }
+
+  emptyCo2(playerId: string): boolean {
+    if (this.mode === 'instagib') return false;
+    const p = this.players.get(playerId);
+    if (!p || !p.alive) return false;
+    p.co2 = 0;
+    p.co2SwappingMs = 0;
+    p.pendingCo2SwapSize = null;
+    this.startCo2Swap(p);
+    return true;
+  }
+
+  dropItem(playerId: string, kind: DropItemKind): boolean {
+    const p = this.players.get(playerId);
+    if (!p || !p.alive) return false;
+
+    const cp = Math.cos(p.pitch);
+    const sp = Math.sin(p.pitch);
+    const cy = Math.cos(p.yaw);
+    const sy = Math.sin(p.yaw);
+    const fx = cp * cy;
+    const fy = cp * sy;
+    const fz = sp;
+
+    const chestX = p.pmove.origin[0];
+    const chestY = p.pmove.origin[1];
+    const chestZ = p.pmove.origin[2] + 14;
+    SCRATCH_PROBE_A[0] = chestX;
+    SCRATCH_PROBE_A[1] = chestY;
+    SCRATCH_PROBE_A[2] = chestZ;
+    SCRATCH_PROBE_B[0] = chestX + fx * 18;
+    SCRATCH_PROBE_B[1] = chestY + fy * 18;
+    SCRATCH_PROBE_B[2] = chestZ + fz * 18;
+    const tr = this.collider.traceBoxInto(
+      DROPPED_ITEM_MINS,
+      DROPPED_ITEM_MAXS,
+      SCRATCH_PROBE_A,
+      SCRATCH_PROBE_B,
+      MASK_SHOT,
+      SCRATCH_WORLD_TR,
+    );
+    const dropOrigin: Vec3 = tr.hit
+      ? [tr.endpos[0] + tr.planeNormal[0] * 0.5, tr.endpos[1] + tr.planeNormal[1] * 0.5, tr.endpos[2] + tr.planeNormal[2] * 0.5]
+      : [SCRATCH_PROBE_B[0], SCRATCH_PROBE_B[1], SCRATCH_PROBE_B[2]];
+    const dropVel: Vec3 = [
+      fx * 220 + p.pmove.velocity[0] * 0.25,
+      fy * 220 + p.pmove.velocity[1] * 0.25,
+      fz * 220 + 120,
+    ];
+
+    switch (kind) {
+      case 'flag': {
+        if (!p.carryingFlagId) return false;
+        this.dropCarriedFlag(p, true, dropOrigin, dropVel, DROPPED_ITEM_SELF_GRACE_MS);
+        this.metaVersion++;
+        return true;
+      }
+
+      case 'gun': {
+        if (this.mode === 'instagib') return false;
+        if (p.marker === 'pgp' && p.ownedMarkers.size <= 1) return false;
+        const droppedMarker = p.marker;
+        this.spawnDroppedItem('marker', droppedMarker, dropOrigin, dropVel, p.yaw, p.id);
+        p.ownedMarkers.delete(droppedMarker);
+        let fallback: MarkerId = 'pgp';
+        let bestRank = -1;
+        for (const owned of p.ownedMarkers) {
+          const r = MARKER_RANK[owned] ?? 0;
+          if (r > bestRank) {
+            bestRank = r;
+            fallback = owned;
+          }
+        }
+        p.ownedMarkers.add(fallback);
+        p.marker = fallback;
+        p.lastInputMarker = fallback;
+        const prof = MARKER_PROFILES[fallback];
+        if (p.hopperMax > prof.hopperCapacity && p.hopperMax <= 200) {
+          p.hopperMax = prof.hopperCapacity;
+          p.ammo = Math.min(p.ammo, p.hopperMax);
+        }
+        this.metaVersion++;
+        return true;
+      }
+
+      case 'barrel': {
+        if (this.mode === 'instagib' || p.barrel === 'none') return false;
+        const droppedBarrel = p.barrel;
+        this.spawnDroppedItem('barrel', droppedBarrel, dropOrigin, dropVel, p.yaw, p.id);
+        p.barrel = 'none';
+        this.metaVersion++;
+        return true;
+      }
+
+      case 'hopper': {
+        if (this.mode === 'instagib' || p.hopperMax <= 100) return false;
+        const droppedCap = p.hopperMax;
+        this.spawnDroppedItem('hopper', String(droppedCap), dropOrigin, dropVel, p.yaw, p.id);
+        p.hopperMax = 100;
+        p.ammo = Math.min(p.ammo, 100);
+        this.metaVersion++;
+        return true;
+      }
+
+      case 'co2': {
+        if (this.mode === 'instagib') return false;
+        const spare = this.takeBestSpareCo2(p);
+        if (spare) {
+          this.spawnDroppedItem('co2', spare, dropOrigin, dropVel, p.yaw, p.id);
+          return true;
+        }
+        if (!p.noAir && p.co2 > 0) {
+          const loadedSize = p.co2Size;
+          this.spawnDroppedItem('co2', loadedSize, dropOrigin, dropVel, p.yaw, p.id);
+          p.co2 = 0;
+          p.co2SwappingMs = 0;
+          p.pendingCo2SwapSize = null;
+          p.noAir = true;
+          return true;
+        }
+        return false;
+      }
+    }
+  }
+
+  private tryFireMarker(
+    p: SimPlayer,
+    tickSplats: SplatEvent[],
+    tickShotEvents: ShotEvent[],
+    tickShatterEvents: BreakableShatterEvent[],
+  ): void {
     if (!p.alive || !p.firing) return;
     if (this.serverTimeMs < p.nextFireMs) return;
 
@@ -1304,26 +1886,38 @@ export class MatchWorld {
       return;
     }
 
+    let co2VelMult = 1.0;
+
     if (isInstagib) {
       p.marker = 'pgp';
       p.ammo = INSTAGIB_AMMO;
       p.hopperMax = INSTAGIB_AMMO;
       p.co2 = p.co2Max;
+      p.noAir = false;
+      p.co2SwappingMs = 0;
     } else {
+      if (p.co2SwappingMs > 0) {
+        return;
+      }
+      if (p.noAir || p.co2 <= 0) {
+        this.startCo2Swap(p);
+        return;
+      }
       if (p.ammo <= 0) {
         // Quick hopper reload pause in fast web arena flow
         p.ammo = p.hopperMax;
         p.nextFireMs = this.serverTimeMs + 950;
         return;
       }
-      if (p.co2 <= 0) {
-        p.co2 = p.co2Max;
-        p.nextFireMs = this.serverTimeMs + ruleset.co2ChangeDelayMs;
-        return;
-      }
+
+      const co2Pct = (p.co2 / Math.max(1, p.co2Max)) * 100;
+      co2VelMult = computeLowCo2VelocityMult(co2Pct);
 
       p.ammo = Math.max(0, p.ammo - 1);
       p.co2 = Math.max(0, p.co2 - prof.co2PerShot);
+      if (p.co2 <= 0) {
+        this.startCo2Swap(p);
+      }
       if (ruleset.gunOverheat) {
         p.gunHeat += 11;
         if (p.gunHeat > 100) p.gunHeat += 25;
@@ -1414,7 +2008,7 @@ export class MatchWorld {
 
     const speed = isInstagib
       ? INSTAGIB_SPEED
-      : prof.baseSpeed * barrel.speedMult * ruleset.ballSpeedMult;
+      : prof.baseSpeed * barrel.speedMult * ruleset.ballSpeedMult * co2VelMult;
     const pVz = p.pmove.onGround && p.pmove.velocity[2] < 0 ? 0 : p.pmove.velocity[2];
     const addVel = isInstagib ? 0 : ruleset.ballAddPlayerSpeed;
     const curveAmp = isInstagib
@@ -1427,7 +2021,7 @@ export class MatchWorld {
       id: this.nextProjId++,
       ownerId: p.id,
       team: p.team,
-      color: this.map.teamColors[p.team],
+      color: this.getTeamColorFor(p.team),
       marker: p.marker,
       fromGrenade: false,
       origin: [mx, my, mz],
@@ -1453,7 +2047,7 @@ export class MatchWorld {
       const subDt = (cappedHalfRttMs * 0.001) / steps;
       proj.spawnTimeMs = this.serverTimeMs - cappedHalfRttMs;
       for (let s = 0; s < steps; s++) {
-        if (!this.stepSingleProjectile(proj, subDt, tickSplats, false)) {
+        if (!this.stepSingleProjectile(proj, subDt, tickSplats, tickShatterEvents, false)) {
           return;
         }
       }
@@ -1488,11 +2082,16 @@ export class MatchWorld {
       p.grenadeHeld = false;
       return;
     }
-    if (p.grenadeHeld || !p.alive || p.grenades <= 0 || this.serverTimeMs < p.nextGrenadeMs) {
-      return;
+    if (!p.grenadeHeld && p.alive && p.grenades > 0 && this.serverTimeMs >= p.nextGrenadeMs) {
+      p.grenadeHeld = true;
+      this.spawnGrenade(p, p.pendingGrenadeCookMs, 'grenade');
     }
-    p.grenadeHeld = true;
-    this.spawnGrenade(p, p.pendingGrenadeCookMs, 'grenade');
+    if (!p.isBot) {
+      p.wantThrowGrenade = p.latestThrowGrenade;
+      if (!p.latestThrowGrenade) {
+        p.grenadeHeld = false;
+      }
+    }
   }
 
   private tryThrowSmoke(p: SimPlayer): void {
@@ -1501,16 +2100,21 @@ export class MatchWorld {
       return;
     }
     if (
-      p.smokeHeld ||
-      !p.alive ||
-      !getEffectiveSmokeGrenadesEnabled(this.settings) ||
-      p.smokeGrenades <= 0 ||
-      this.serverTimeMs < p.nextSmokeMs
+      !p.smokeHeld &&
+      p.alive &&
+      getEffectiveSmokeGrenadesEnabled(this.settings) &&
+      p.smokeGrenades > 0 &&
+      this.serverTimeMs >= p.nextSmokeMs
     ) {
-      return;
+      p.smokeHeld = true;
+      this.spawnGrenade(p, 0, 'smoke');
     }
-    p.smokeHeld = true;
-    this.spawnGrenade(p, 0, 'smoke');
+    if (!p.isBot) {
+      p.wantThrowSmoke = p.latestThrowSmoke;
+      if (!p.latestThrowSmoke) {
+        p.smokeHeld = false;
+      }
+    }
   }
 
   private spawnGrenade(p: SimPlayer, cookMs = 0, kind: 'grenade' | 'smoke' = 'grenade'): void {
@@ -1565,7 +2169,7 @@ export class MatchWorld {
       kind,
       ownerId: p.id,
       team: p.team,
-      color: this.map.teamColors[p.team],
+      color: this.getTeamColorFor(p.team),
       marker: p.marker,
       origin: [ox, oy, oz],
       velocity: [
@@ -1635,7 +2239,7 @@ export class MatchWorld {
 
   private emitBankBurstWave(
     ownerId: string,
-    team: 1 | 2,
+    team: TeamId,
     color: TeamColor,
     marker: MarkerId,
     origin: Vec3,
@@ -1749,7 +2353,12 @@ export class MatchWorld {
     }
   }
 
-  private detonateGrenade(g: SimGrenade, tickSplats: SplatEvent[], tickGrenadeEvents: GrenadeEvent[]): void {
+  private detonateGrenade(
+    g: SimGrenade,
+    tickSplats: SplatEvent[],
+    tickGrenadeEvents: GrenadeEvent[],
+    tickShatterEvents: BreakableShatterEvent[],
+  ): void {
     const ruleset = this.getRuleset();
 
     // Lift burst origin slightly off floor/wall without embedding into ceiling
@@ -1771,6 +2380,35 @@ export class MatchWorld {
       origin: [bx, by, bz],
       color: g.color,
     });
+
+    // Shatter any intact func_breakable glass/crates within blast radius
+    if (this.dynamics.hasDynamicEntities) {
+      const beforeShatter = tickShatterEvents.length;
+      this.dynamics.damageBreakablesInRadius(
+        [bx, by, bz],
+        BREAKABLE_GRENADE_RADIUS,
+        3,
+        () => this.nextEventId++,
+        g.ownerId,
+        g.color,
+        tickShatterEvents,
+      );
+      if (tickShatterEvents.length > beforeShatter) {
+        this.metaVersion++;
+      }
+    }
+
+    // Tag nearby enemy players for damage/suppression assists
+    for (let pi = 0; pi < this.playerList.length; pi++) {
+      const enemy = this.playerList[pi];
+      if (!enemy.alive || enemy.team === g.team || enemy.id === g.ownerId) continue;
+      const dx = enemy.pmove.origin[0] - bx;
+      const dy = enemy.pmove.origin[1] - by;
+      const dz = enemy.pmove.origin[2] - bz;
+      if (dx * dx + dy * dy + dz * dz <= ASSIST_GRENADE_RAD_SQ) {
+        enemy.recentTaggedBy.set(g.ownerId, this.serverTimeMs);
+      }
+    }
 
     // Anchor detonation splat to nearest floor/surface so the pop paints immediately
     SCRATCH_PROBE_A[0] = bx;
@@ -1900,7 +2538,11 @@ export class MatchWorld {
     }
   }
 
-  private stepGrenades(tickSplats: SplatEvent[], tickGrenadeEvents: GrenadeEvent[]): void {
+  private stepGrenades(
+    tickSplats: SplatEvent[],
+    tickGrenadeEvents: GrenadeEvent[],
+    tickShatterEvents: BreakableShatterEvent[],
+  ): void {
     for (let i = this.grenades.length - 1; i >= 0; i--) {
       const g = this.grenades[i];
       g.velocity[2] -= GRENADE_GRAVITY * SIM_DT;
@@ -1977,7 +2619,7 @@ export class MatchWorld {
         if (g.kind === 'smoke') {
           this.deploySmokeCloud(g, tickGrenadeEvents);
         } else {
-          this.detonateGrenade(g, tickSplats, tickGrenadeEvents);
+          this.detonateGrenade(g, tickSplats, tickGrenadeEvents, tickShatterEvents);
         }
         const last = this.grenades.length - 1;
         if (i !== last) this.grenades[i] = this.grenades[last];
@@ -1990,7 +2632,7 @@ export class MatchWorld {
     if (this.mode === 'instagib' && pk.kind !== 'grenade') {
       return false;
     }
-    const accent = this.map.teamColors[p.team];
+    const accent = this.getTeamColorFor(p.team);
     switch (pk.kind) {
       case 'marker': {
         const target = normalizeMarkerId(pk.subtype, 'autococker');
@@ -2063,12 +2705,10 @@ export class MatchWorld {
       }
 
       case 'co2': {
-        const cap = normalizeCo2Capacity(pk.subtype);
-        if (cap <= p.co2Max && p.co2 >= p.co2Max) return false;
-        if (cap > p.co2Max) p.co2Max = cap;
-        p.co2 = p.co2Max;
+        const size = normalizeCo2BottleSize(pk.subtype);
+        if (!this.collectCo2Bottle(p, size)) return false;
         if (!p.isBot) {
-          this.pushAnnouncement(`${p.name} topped up CO2 (${pk.subtype || '12oz'})`, accent, {
+          this.pushAnnouncement(`${p.name} picked up CO2 (${size})`, accent, {
             kind: 'pickup',
             pickupKind: 'co2',
             actorId: p.id,
@@ -2188,6 +2828,195 @@ export class MatchWorld {
     }
   }
 
+  private tryCollectDroppedItem(p: SimPlayer, item: SimDroppedItem): boolean {
+    if (this.mode === 'instagib' && item.kind !== 'grenade' && item.kind !== 'smoke') {
+      return false;
+    }
+    switch (item.kind) {
+      case 'marker': {
+        const target = normalizeMarkerId(item.subtype, 'autococker');
+        const prof = MARKER_PROFILES[target];
+        const wasOwned = p.ownedMarkers.has(target);
+        p.ownedMarkers.add(target);
+        if (target !== p.marker) {
+          if (MARKER_RANK[target] <= MARKER_RANK[p.marker]) {
+            return !wasOwned;
+          }
+          p.marker = target;
+          p.lastInputMarker = target;
+          if (prof.hopperCapacity > p.hopperMax) {
+            p.hopperMax = prof.hopperCapacity;
+          }
+          p.ammo = p.hopperMax;
+          return true;
+        }
+        if (p.ammo < p.hopperMax) {
+          p.ammo = p.hopperMax;
+          return true;
+        }
+        return false;
+      }
+
+      case 'barrel': {
+        const target = normalizeBarrelId(item.subtype, 'none');
+        if (BARREL_RANK[target] <= BARREL_RANK[p.barrel]) return false;
+        p.barrel = target;
+        return true;
+      }
+
+      case 'hopper': {
+        const cap = normalizeHopperCapacity(item.subtype);
+        if (cap <= p.hopperMax) return false;
+        p.hopperMax = cap;
+        p.ammo = Math.max(p.ammo, cap);
+        return true;
+      }
+
+      case 'co2': {
+        const size = normalizeCo2BottleSize(item.subtype);
+        return this.collectCo2Bottle(p, size);
+      }
+
+      case 'grenade': {
+        if (p.grenades >= MAX_GRENADES) return false;
+        p.grenades = Math.min(MAX_GRENADES, p.grenades + 1);
+        return true;
+      }
+
+      case 'smoke': {
+        if (!getEffectiveSmokeGrenadesEnabled(this.settings) || p.smokeGrenades >= MAX_SMOKE_GRENADES) {
+          return false;
+        }
+        p.smokeGrenades = Math.min(MAX_SMOKE_GRENADES, p.smokeGrenades + 1);
+        return true;
+      }
+
+      case 'flag':
+        return false;
+    }
+  }
+
+  private stepDroppedItems(): void {
+    const items = this.droppedItems;
+    if (items.length === 0) return;
+    const now = this.serverTimeMs;
+    const players = this.playerList;
+    const minVoidZ = this.map.bounds.mins[2] - 256;
+
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (now >= it.expiresAtMs || it.origin[2] < minVoidZ) {
+        const last = items.length - 1;
+        if (i !== last) items[i] = items[last];
+        items.pop();
+        continue;
+      }
+
+      let backingFlag: SimFlag | undefined;
+      if (it.kind === 'flag' && it.flagId) {
+        for (let fi = 0; fi < this.flags.length; fi++) {
+          if (this.flags[fi].id === it.flagId) {
+            backingFlag = this.flags[fi];
+            break;
+          }
+        }
+        if (!backingFlag || backingFlag.state !== 'dropped') {
+          const last = items.length - 1;
+          if (i !== last) items[i] = items[last];
+          items.pop();
+          continue;
+        }
+      }
+
+      if (!it.grounded) {
+        it.velocity[2] -= DROPPED_ITEM_GRAVITY * SIM_DT;
+        SCRATCH_NEXT_ORIGIN[0] = it.origin[0] + it.velocity[0] * SIM_DT;
+        SCRATCH_NEXT_ORIGIN[1] = it.origin[1] + it.velocity[1] * SIM_DT;
+        SCRATCH_NEXT_ORIGIN[2] = it.origin[2] + it.velocity[2] * SIM_DT;
+
+        const tr = this.collider.traceBoxInto(
+          DROPPED_ITEM_MINS,
+          DROPPED_ITEM_MAXS,
+          it.origin,
+          SCRATCH_NEXT_ORIGIN,
+          MASK_SHOT,
+          SCRATCH_WORLD_TR,
+        );
+
+        if (tr.hit) {
+          const nx = tr.planeNormal[0];
+          const ny = tr.planeNormal[1];
+          const nz = tr.planeNormal[2];
+          it.origin[0] = tr.endpos[0] + nx * 0.25;
+          it.origin[1] = tr.endpos[1] + ny * 0.25;
+          it.origin[2] = tr.endpos[2] + nz * 0.25;
+
+          let vx = it.velocity[0];
+          let vy = it.velocity[1];
+          let vz = it.velocity[2];
+          const vn = vx * nx + vy * ny + vz * nz;
+          if (vn < 0) {
+            const k = (1 + DROPPED_ITEM_RESTITUTION) * vn;
+            vx -= k * nx;
+            vy -= k * ny;
+            vz -= k * nz;
+            if (nz > 0.7) {
+              vx *= 0.72;
+              vy *= 0.72;
+              if (Math.abs(vz) < 42 && vx * vx + vy * vy < 400) {
+                vx = 0;
+                vy = 0;
+                vz = 0;
+                it.grounded = true;
+              }
+            }
+            it.velocity[0] = vx;
+            it.velocity[1] = vy;
+            it.velocity[2] = vz;
+          } else if (nz > 0.7 && vx * vx + vy * vy < 400 && Math.abs(vz) < 42) {
+            it.velocity[0] = 0;
+            it.velocity[1] = 0;
+            it.velocity[2] = 0;
+            it.grounded = true;
+          }
+        } else {
+          it.origin[0] = SCRATCH_NEXT_ORIGIN[0];
+          it.origin[1] = SCRATCH_NEXT_ORIGIN[1];
+          it.origin[2] = SCRATCH_NEXT_ORIGIN[2];
+        }
+
+        if (backingFlag) {
+          backingFlag.origin[0] = it.origin[0];
+          backingFlag.origin[1] = it.origin[1];
+          backingFlag.origin[2] = it.origin[2];
+        }
+      }
+
+      if (it.kind === 'flag') continue;
+
+      // Live players touching grounded/settled dropped items pick them up (with 350ms self-drop grace)
+      const ageMs = now - it.spawnedAtMs;
+      for (let pi = 0; pi < players.length; pi++) {
+        const p = players[pi];
+        if (!p.alive) continue;
+        if (p.id === it.dropperId && ageMs < DROPPED_ITEM_SELF_GRACE_MS) continue;
+        if (!it.grounded && ageMs < 150) continue;
+        const dx = p.pmove.origin[0] - it.origin[0];
+        const dy = p.pmove.origin[1] - it.origin[1];
+        if (dx * dx + dy * dy > DROPPED_ITEM_TOUCH_RAD_SQ) continue;
+        if (Math.abs(p.pmove.origin[2] - it.origin[2]) > DROPPED_ITEM_TOUCH_Z) continue;
+
+        if (this.tryCollectDroppedItem(p, it)) {
+          const last = items.length - 1;
+          if (i !== last) items[i] = items[last];
+          items.pop();
+          this.metaVersion++;
+          break;
+        }
+      }
+    }
+  }
+
   private recordPlayerHistory(p: SimPlayer): void {
     const slot = p.histHead;
     p.histTime[slot] = this.serverTimeMs;
@@ -2264,6 +3093,7 @@ export class MatchWorld {
     b: SimProjectile,
     dt: number,
     tickSplats: SplatEvent[],
+    tickShatterEvents: BreakableShatterEvent[],
     allowRewind: boolean,
   ): boolean {
     b.velocity[2] -= b.gravity * dt;
@@ -2319,6 +3149,28 @@ export class MatchWorld {
     const worldTr = this.collider.traceRayInto(b.origin, SCRATCH_NEXT_ORIGIN, MASK_SHOT, SCRATCH_WORLD_TR);
     let bestFrac = worldTr.fraction;
     let hitPlayer: SimPlayer | null = null;
+    let hitBreakableId: string | null = null;
+    let brkHitX = 0;
+    let brkHitY = 0;
+    let brkHitZ = 0;
+    let brkNormX = 0;
+    let brkNormY = 0;
+    let brkNormZ = 1;
+
+    // Check intact func_breakable glass/crates BEFORE world wall hit so intact breakables stop paintballs
+    if (this.dynamics.hasDynamicEntities) {
+      const brkHit = this.dynamics.raycastIntactBreakable(b.origin, SCRATCH_NEXT_ORIGIN);
+      if (brkHit && brkHit.fraction < bestFrac) {
+        bestFrac = brkHit.fraction;
+        hitBreakableId = brkHit.breakableId;
+        brkHitX = brkHit.hitPos[0];
+        brkHitY = brkHit.hitPos[1];
+        brkHitZ = brkHit.hitPos[2];
+        brkNormX = brkHit.normal[0];
+        brkNormY = brkHit.normal[1];
+        brkNormZ = brkHit.normal[2];
+      }
+    }
 
     let effectiveLagMs = 0;
     if (allowRewind && this.settings.lagCompMode === 'rewind' && !b.fromGrenade && b.ownerLagMs > 0) {
@@ -2341,6 +3193,7 @@ export class MatchWorld {
         if (t !== null && t < bestFrac) {
           bestFrac = t;
           hitPlayer = target;
+          hitBreakableId = null;
         }
       }
     } else {
@@ -2352,6 +3205,7 @@ export class MatchWorld {
         if (t !== null && t < bestFrac) {
           bestFrac = t;
           hitPlayer = target;
+          hitBreakableId = null;
         }
       }
     }
@@ -2380,6 +3234,32 @@ export class MatchWorld {
       return false;
     }
 
+    if (hitBreakableId) {
+      const splat: SplatEvent = {
+        id: this.nextSplatId++,
+        origin: [brkHitX, brkHitY, brkHitZ],
+        normal: [brkNormX, brkNormY, brkNormZ],
+        color: b.color,
+        radius: 12 + (b.id % 5) * 2.2,
+        shooterId: b.ownerId,
+      };
+      tickSplats.push(splat);
+      this.recordSplat(splat);
+
+      const shatEv = this.dynamics.damageBreakable(
+        hitBreakableId,
+        1,
+        this.nextEventId++,
+        b.ownerId,
+        b.color,
+      );
+      if (shatEv) {
+        tickShatterEvents.push(shatEv);
+        this.metaVersion++;
+      }
+      return false;
+    }
+
     if (worldTr.hit) {
       if ((worldTr.surfaceFlags & SURF_SKY) === 0) {
         const splatOrigin: Vec3 = [worldTr.endpos[0], worldTr.endpos[1], worldTr.endpos[2]];
@@ -2395,6 +3275,15 @@ export class MatchWorld {
         };
         tickSplats.push(splat);
         this.recordSplat(splat);
+
+        // Near-miss suppression assist tagging within 96u of alive enemies
+        for (let pi = 0; pi < players.length; pi++) {
+          const enemy = players[pi];
+          if (!enemy.alive || enemy.team === b.team || enemy.id === b.ownerId) continue;
+          if (distSq3(enemy.pmove.origin, splatOrigin) <= ASSIST_NEAR_SPLAT_RAD_SQ) {
+            enemy.recentTaggedBy.set(b.ownerId, this.serverTimeMs);
+          }
+        }
       }
       return false;
     }
@@ -2410,29 +3299,39 @@ export class MatchWorld {
     this.grenades.length = 0;
     this.pendingGrenadeBursts.length = 0;
     this.smokeClouds.length = 0;
+    this.droppedItems.length = 0;
     this.dynamics.reset();
     this.resetFlags();
     this.resetPickups();
     for (let i = 0; i < this.playerList.length; i++) {
       const p = this.playerList[i];
-      if (!p.manualSpectate) {
+      p.streak = 0;
+      p.recentTaggedBy.clear();
+      p.escortBy.clear();
+      if (!p.manualSpectate && !p.isSpectator) {
         this.spawnPlayer(p);
       }
     }
     for (let i = 0; i < this.playerList.length; i++) {
       const p = this.playerList[i];
-      if (p.manualSpectate && p.spectateMode === 'chase') {
+      if ((p.manualSpectate || p.isSpectator) && p.spectateMode === 'chase') {
         this.assignAutoSpectate(p);
       }
     }
   }
 
-  step(): { tickSplats: SplatEvent[]; tickGrenadeEvents: GrenadeEvent[]; tickShotEvents: ShotEvent[] } {
+  step(): {
+    tickSplats: SplatEvent[];
+    tickGrenadeEvents: GrenadeEvent[];
+    tickShotEvents: ShotEvent[];
+    tickShatterEvents: BreakableShatterEvent[];
+  } {
     this.tick++;
     this.serverTimeMs = Math.round(this.tick * SIM_DT * 1000);
     const tickSplats: SplatEvent[] = [];
     const tickGrenadeEvents: GrenadeEvent[] = [];
     const tickShotEvents: ShotEvent[] = [];
+    const tickShatterEvents: BreakableShatterEvent[] = [];
 
     // Round / Match intermission handling
     if (this.roundState === 'intermission') {
@@ -2444,23 +3343,31 @@ export class MatchWorld {
             this.finalizeIntermissionVote();
           }
         }
-        return { tickSplats, tickGrenadeEvents, tickShotEvents };
+        return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
       }
       if (this.serverTimeMs >= this.roundEndMs) {
         this.roundState = 'active';
         this.roundNumber++;
         this.resetRound();
+        if (this.roundNumber > 1 && this.isEliminationStyleMode()) {
+          this.roundCountdownMs = ROUND_COUNTDOWN_MS;
+        }
         this.pushAnnouncement(`Round ${this.roundNumber} — GO!`, 'neutral', { kind: 'round' });
       }
-      return { tickSplats, tickGrenadeEvents, tickShotEvents };
+      return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
     }
 
-    // Track match clock & time limit
-    this.matchElapsedMs += SIM_DT * 1000;
-    const timeLimitSec = getEffectiveTimeLimitSec(this.settings);
-    if (timeLimitSec > 0 && this.matchElapsedMs >= timeLimitSec * 1000) {
-      this.triggerMatchIntermission('Time limit reached!');
-      return { tickSplats, tickGrenadeEvents, tickShotEvents };
+    const inCountdown = this.roundCountdownMs > 0;
+    if (inCountdown) {
+      this.roundCountdownMs = Math.max(0, this.roundCountdownMs - SIM_DT * 1000);
+    } else {
+      // Track match clock & time limit (only while round is live)
+      this.matchElapsedMs += SIM_DT * 1000;
+      const timeLimitSec = getEffectiveTimeLimitSec(this.settings);
+      if (timeLimitSec > 0 && this.matchElapsedMs >= timeLimitSec * 1000) {
+        this.triggerMatchIntermission('Time limit reached!');
+        return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
+      }
     }
 
     // Tick active mid-match callvote timer
@@ -2479,7 +3386,7 @@ export class MatchWorld {
     const recordHistory = this.settings.lagCompMode === 'rewind';
     const hasDynamics = this.dynamics.hasDynamicEntities;
 
-    let activePlats: readonly PlatColliderBox[] | undefined;
+    let activeSolids: readonly PlatColliderBox[] | undefined;
     if (hasDynamics) {
       for (let i = 0; i < players.length; i++) {
         const p = players[i];
@@ -2491,13 +3398,14 @@ export class MatchWorld {
         ref.onGround = p.pmove.onGround;
       }
       this.dynamics.stepPlats(SIM_DT, this.dynPlayerRefs, this.serverTimeMs);
+      this.dynamics.stepDoors(SIM_DT, this.dynPlayerRefs, this.serverTimeMs);
       for (let i = 0; i < players.length; i++) {
         const p = players[i];
         if (p.alive) {
           p.pmove.onGround = p.dynRef.onGround;
         }
       }
-      activePlats = this.dynamics.getActivePlatBoxes();
+      activeSolids = this.dynamics.getActiveSolidBoxes();
     }
 
     // 1. Move all players (recording lag-comp history ONLY when opt-in 'rewind' mode is active!)
@@ -2507,6 +3415,7 @@ export class MatchWorld {
         if (
           (this.mode === 'ctf' || this.mode === 'instagib') &&
           !p.manualSpectate &&
+          !p.isSpectator &&
           p.respawnAtMs > 0 &&
           this.serverTimeMs >= p.respawnAtMs
         ) {
@@ -2514,7 +3423,7 @@ export class MatchWorld {
           continue;
         }
         if (p.respawnAtMs === 0) {
-          if (p.spectateMode === 'none' && !p.manualSpectate && this.isEliminationStyleMode()) {
+          if (p.spectateMode === 'none' && !p.manualSpectate && !p.isSpectator && this.isEliminationStyleMode()) {
             this.assignAutoSpectate(p);
           }
           if (p.firing && !p.prevFireHeld) {
@@ -2536,7 +3445,23 @@ export class MatchWorld {
         p.gunHeat = Math.max(0, p.gunHeat - 40 * SIM_DT);
       }
 
-      stepPmove(this.collider, p.pmove, p.pendingInput, SIM_DT, pmoveCfg, activePlats);
+      if (p.co2SwappingMs > 0) {
+        this.stepPlayerCo2Swap(p);
+      }
+
+      if (inCountdown) {
+        // Pre-round countdown freeze: lock XY movement, firing, and grenades cleanly until countdown hits 0
+        p.pmove.velocity[0] = 0;
+        p.pmove.velocity[1] = 0;
+        SCRATCH_FROZEN_INPUT.yaw = p.yaw;
+        SCRATCH_FROZEN_INPUT.pitch = p.pitch;
+        stepPmove(this.collider, p.pmove, SCRATCH_FROZEN_INPUT, SIM_DT, pmoveCfg, activeSolids);
+        p.wantThrowGrenade = false;
+        p.wantThrowSmoke = false;
+        continue;
+      }
+
+      stepPmove(this.collider, p.pmove, p.pendingInput, SIM_DT, pmoveCfg, activeSolids);
 
       if (hasDynamics) {
         const ref = p.dynRef;
@@ -2562,14 +3487,14 @@ export class MatchWorld {
       if (recordHistory) {
         this.recordPlayerHistory(p);
       }
-      this.tryFireMarker(p, tickSplats, tickShotEvents);
+      this.tryFireMarker(p, tickSplats, tickShotEvents, tickShatterEvents);
       this.tryThrowGrenade(p);
       this.tryThrowSmoke(p);
     }
 
     // 2. Step bouncing paint/smoke grenades, scheduled burst waves, and active smoke clouds
     if (this.grenades.length > 0) {
-      this.stepGrenades(tickSplats, tickGrenadeEvents);
+      this.stepGrenades(tickSplats, tickGrenadeEvents, tickShatterEvents);
     }
     if (this.pendingGrenadeBursts.length > 0) {
       this.stepPendingGrenadeBursts();
@@ -2578,19 +3503,25 @@ export class MatchWorld {
       this.stepSmokeClouds();
     }
 
-    // 3. Step ballistic paintballs with swept world + authoritative real-time (or bounded rewind) hitreg
+    // 3. Step ballistic paintballs with swept world + breakables + authoritative real-time (or bounded rewind) hitreg
     const projs = this.projectiles;
     for (let i = projs.length - 1; i >= 0; i--) {
       const b = projs[i];
-      if (this.serverTimeMs >= b.expiresAtMs || !this.stepSingleProjectile(b, SIM_DT, tickSplats, true)) {
+      if (
+        this.serverTimeMs >= b.expiresAtMs ||
+        !this.stepSingleProjectile(b, SIM_DT, tickSplats, tickShatterEvents, true)
+      ) {
         const last = projs.length - 1;
         if (i !== last) projs[i] = projs[last];
         projs.pop();
       }
     }
 
-    // 4. Authentic DP2 map-placed pickups (O(1) spatial grid)
+    // 4. Authentic DP2 map-placed pickups (O(1) spatial grid) & physical dropped gear
     this.updatePickups();
+    if (this.droppedItems.length > 0) {
+      this.stepDroppedItems();
+    }
 
     // 5. CTF flag interactions & base captures / Elimination & Duel win checks
     if (!this.matchOver) {
@@ -2601,12 +3532,49 @@ export class MatchWorld {
       }
     }
 
-    return { tickSplats, tickGrenadeEvents, tickShotEvents };
+    return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
   }
 
   private recordSplat(splat: SplatEvent): void {
     this.recentSplats.push(splat);
     if (this.recentSplats.length > 64) this.recentSplats.shift();
+  }
+
+  private dropGearOnElimination(victim: SimPlayer): void {
+    if (this.mode === 'instagib') return;
+    const baseOrigin: Vec3 = [
+      victim.pmove.origin[0],
+      victim.pmove.origin[1],
+      victim.pmove.origin[2] + 12,
+    ];
+    let dropIdx = 0;
+    const spawnFanned = (kind: DroppedItemKind, subtype: string) => {
+      const angle = victim.yaw + dropIdx * 1.57 + 0.35;
+      const spd = 95 + (dropIdx % 3) * 20;
+      const vel: Vec3 = [
+        victim.pmove.velocity[0] * 0.25 + Math.cos(angle) * spd,
+        victim.pmove.velocity[1] * 0.25 + Math.sin(angle) * spd,
+        130 + (dropIdx % 2) * 25,
+      ];
+      this.spawnDroppedItem(kind, subtype, baseOrigin, vel, angle, victim.id);
+      dropIdx++;
+    };
+
+    if (victim.marker !== 'pgp' && (MARKER_RANK[victim.marker] ?? 0) > 0) {
+      spawnFanned('marker', victim.marker);
+    }
+    if (victim.barrel !== 'none') {
+      spawnFanned('barrel', victim.barrel);
+    }
+    if (victim.hopperMax > 100) {
+      spawnFanned('hopper', String(victim.hopperMax));
+    }
+    const spareCo2 = this.takeBestSpareCo2(victim);
+    if (spareCo2) {
+      spawnFanned('co2', spareCo2);
+    } else if (!victim.noAir && victim.co2 > 0) {
+      spawnFanned('co2', victim.co2Size);
+    }
   }
 
   private eliminatePlayer(
@@ -2618,14 +3586,19 @@ export class MatchWorld {
     if (!victim.alive) return;
     victim.alive = false;
     victim.dynRef.alive = false;
+    victim.eliminatedPose = 'hands_up';
     victim.deaths++;
+    victim.streak = 0;
+    victim.co2SwappingMs = 0;
+    victim.pendingCo2SwapSize = null;
     victim.respawnAtMs =
       this.mode === 'ctf'
         ? this.serverTimeMs + this.getRuleset().ctfRespawnMs
         : this.mode === 'instagib'
           ? this.serverTimeMs + INSTAGIB_RESPAWN_MS
           : 0;
-    this.dropCarriedFlag(victim);
+    this.dropCarriedFlag(victim, true);
+    this.dropGearOnElimination(victim);
     this.retargetSpectatorsOf(victim.id);
     if (victim.respawnAtMs === 0) {
       this.assignAutoSpectate(victim);
@@ -2633,9 +3606,40 @@ export class MatchWorld {
 
     if (killer && killer.id !== victim.id) {
       killer.kills++;
+      killer.streak++;
+      if (killer.streak > killer.bestStreak) {
+        killer.bestStreak = killer.streak;
+      }
       killer.gunHeat = 0; // Authentic DP2 v1.831 kill heat reset
+
+      // Credit recent damage/tag assists within 3000ms (same-team allies other than killer)
+      for (const [taggerId, ts] of victim.recentTaggedBy.entries()) {
+        if (taggerId === killer.id || taggerId === victim.id) continue;
+        if (this.serverTimeMs - ts > ASSIST_TAG_WINDOW_MS) continue;
+        const helper = this.players.get(taggerId);
+        if (helper && helper.team === killer.team) {
+          helper.assists++;
+        }
+      }
+
+      // If killer eliminated an enemy near a friendly flag carrier, record an escort assist timestamp
+      for (let fi = 0; fi < this.flags.length; fi++) {
+        const fl = this.flags[fi];
+        if (fl.state === 'carried' && fl.carrierId && fl.carrierId !== killer.id) {
+          const carrier = this.players.get(fl.carrierId);
+          if (
+            carrier &&
+            carrier.alive &&
+            carrier.team === killer.team &&
+            distSq3(carrier.pmove.origin, victim.pmove.origin) <= ASSIST_ESCORT_RAD_SQ
+          ) {
+            carrier.escortBy.set(killer.id, this.serverTimeMs);
+          }
+        }
+      }
+
       if (this.mode === 'instagib' && killer.team !== victim.team) {
-        this.scores[killer.team]++;
+        this.scores[killer.team] = getTeamScore(this.scores, killer.team) + 1;
       }
       this.recentKills.push({
         id: this.nextEventId++,
@@ -2652,7 +3656,15 @@ export class MatchWorld {
         this.checkMatchEnd();
       }
     }
+    victim.recentTaggedBy.clear();
     this.metaVersion++;
+  }
+
+  private formatScoreSummary(): string {
+    if (this.activeTeamCount === 4) {
+      return `${getTeamScore(this.scores, 1)}-${getTeamScore(this.scores, 2)}-${getTeamScore(this.scores, 3)}-${getTeamScore(this.scores, 4)}`;
+    }
+    return `${getTeamScore(this.scores, 1)} - ${getTeamScore(this.scores, 2)}`;
   }
 
   private updateFlags(): void {
@@ -2671,21 +3683,43 @@ export class MatchWorld {
         fl.origin[1] = carrier.pmove.origin[1];
         fl.origin[2] = carrier.pmove.origin[2] + 34;
 
+        // Track live same-team flag escorts within 340u (4000ms assist window on capture)
+        for (let pi = 0; pi < players.length; pi++) {
+          const ally = players[pi];
+          if (!ally.alive || ally.id === carrier.id || ally.team !== carrier.team) continue;
+          if (distSq3(ally.pmove.origin, carrier.pmove.origin) <= ASSIST_ESCORT_RAD_SQ) {
+            carrier.escortBy.set(ally.id, this.serverTimeMs);
+          }
+        }
+
         // Check capture inside carrier's team base zone
         const homeBase = this.baseByTeam[carrier.team];
         if (homeBase && pointInBox(carrier.pmove.origin, homeBase.mins, homeBase.maxs, 48)) {
-          this.scores[carrier.team]++;
+          this.scores[carrier.team] = getTeamScore(this.scores, carrier.team) + 1;
           carrier.captures++;
+          for (const [escortId, ts] of carrier.escortBy.entries()) {
+            if (escortId === carrier.id) continue;
+            if (this.serverTimeMs - ts <= ASSIST_ESCORT_WINDOW_MS) {
+              const ally = this.players.get(escortId);
+              if (ally && ally.team === carrier.team) {
+                ally.assists++;
+              }
+            }
+          }
+          carrier.escortBy.clear();
           carrier.carryingFlagId = null;
           fl.state = 'home';
           fl.carrierId = null;
+          fl.dropperId = null;
+          fl.dropperGraceUntilMs = 0;
           fl.origin[0] = fl.homeOrigin[0];
           fl.origin[1] = fl.homeOrigin[1];
           fl.origin[2] = fl.homeOrigin[2];
-          const teamName = this.map.teamColors[carrier.team].toUpperCase();
+          this.removeDroppedFlagItems(fl.id);
+          const teamColor = this.getTeamColorFor(carrier.team);
           this.pushAnnouncement(
-            `${carrier.name} captured the flag for ${teamName}! (${this.scores[1]} - ${this.scores[2]})`,
-            this.map.teamColors[carrier.team],
+            `${carrier.name} captured the flag for ${teamColor.toUpperCase()}! (${this.formatScoreSummary()})`,
+            teamColor,
             { kind: 'flag', flagAction: 'capture', actorId: carrier.id },
           );
           if (this.checkMatchEnd()) return;
@@ -2696,9 +3730,12 @@ export class MatchWorld {
       // Auto-return dropped flags after 18 seconds
       if (fl.state === 'dropped' && this.serverTimeMs - fl.droppedAtMs > 18000) {
         fl.state = 'home';
+        fl.dropperId = null;
+        fl.dropperGraceUntilMs = 0;
         fl.origin[0] = fl.homeOrigin[0];
         fl.origin[1] = fl.homeOrigin[1];
         fl.origin[2] = fl.homeOrigin[2];
+        this.removeDroppedFlagItems(fl.id);
         this.pushAnnouncement('Flag returned to base!', 'neutral', { kind: 'flag', flagAction: 'return' });
       }
 
@@ -2706,27 +3743,37 @@ export class MatchWorld {
       for (let pi = 0; pi < players.length; pi++) {
         const p = players[pi];
         if (!p.alive) continue;
+        if (fl.dropperId === p.id && this.serverTimeMs < fl.dropperGraceUntilMs) continue;
         if (distSq3(p.pmove.origin, fl.origin) > 64 * 64) continue;
 
         if (fl.team === p.team) {
-          // Touch own dropped flag -> instant return
+          // Touch own dropped flag -> instant return & increment returns stat!
           if (fl.state === 'dropped') {
             fl.state = 'home';
+            fl.dropperId = null;
+            fl.dropperGraceUntilMs = 0;
             fl.origin[0] = fl.homeOrigin[0];
             fl.origin[1] = fl.homeOrigin[1];
             fl.origin[2] = fl.homeOrigin[2];
+            this.removeDroppedFlagItems(fl.id);
+            p.returns++;
+            const teamColor = this.getTeamColorFor(p.team);
             this.pushAnnouncement(
-              `${p.name} returned the ${this.map.teamColors[p.team].toUpperCase()} flag!`,
-              this.map.teamColors[p.team],
+              `${p.name} returned the ${teamColor.toUpperCase()} flag!`,
+              teamColor,
               { kind: 'flag', flagAction: 'return', actorId: p.id },
             );
           }
         } else if (!p.carryingFlagId) {
-          // Grab enemy or neutral center flag!
+          // Grab any enemy (fl.team !== p.team) or neutral (0) flag!
           fl.state = 'carried';
           fl.carrierId = p.id;
+          fl.dropperId = null;
+          fl.dropperGraceUntilMs = 0;
+          this.removeDroppedFlagItems(fl.id);
           p.carryingFlagId = fl.id;
-          this.pushAnnouncement(`${p.name} grabbed the flag!`, this.map.teamColors[p.team], {
+          p.escortBy.clear();
+          this.pushAnnouncement(`${p.name} grabbed the flag!`, this.getTeamColorFor(p.team), {
             kind: 'flag',
             flagAction: 'grab',
             actorId: p.id,
@@ -2738,35 +3785,33 @@ export class MatchWorld {
   }
 
   private checkEliminationRound(): void {
-    let alive1 = 0;
-    let alive2 = 0;
-    let total1 = 0;
-    let total2 = 0;
+    const alive: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    const total: [number, number, number, number, number] = [0, 0, 0, 0, 0];
     for (let i = 0; i < this.playerList.length; i++) {
       const p = this.playerList[i];
-      if (p.manualSpectate) continue;
-      if (p.team === 1) {
-        total1++;
-        if (p.alive) alive1++;
-      } else {
-        total2++;
-        if (p.alive) alive2++;
+      if (p.manualSpectate || p.isSpectator) continue;
+      total[p.team]++;
+      if (p.alive) alive[p.team]++;
+    }
+
+    let populatedTeams = 0;
+    let survivingTeams = 0;
+    let soleSurvivor: TeamId | null = null;
+    for (let t = 1 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+      if (total[t] > 0) populatedTeams++;
+      if (alive[t] > 0) {
+        survivingTeams++;
+        soleSurvivor = t;
       }
     }
-    if (total1 === 0 || total2 === 0) return;
-    if (alive1 === 0 || alive2 === 0) {
-      if (alive1 > 0) {
-        this.scores[1]++;
+    if (populatedTeams < 2) return;
+    if (survivingTeams <= 1) {
+      if (survivingTeams === 1 && soleSurvivor !== null) {
+        this.scores[soleSurvivor] = getTeamScore(this.scores, soleSurvivor) + 1;
+        const winColor = this.getTeamColorFor(soleSurvivor);
         this.pushAnnouncement(
-          `${this.map.teamColors[1].toUpperCase()} wins Round ${this.roundNumber}!`,
-          this.map.teamColors[1],
-          { kind: 'round' },
-        );
-      } else if (alive2 > 0) {
-        this.scores[2]++;
-        this.pushAnnouncement(
-          `${this.map.teamColors[2].toUpperCase()} wins Round ${this.roundNumber}!`,
-          this.map.teamColors[2],
+          `${winColor.toUpperCase()} wins Round ${this.roundNumber}!`,
+          winColor,
           { kind: 'round' },
         );
       } else {
@@ -2780,15 +3825,40 @@ export class MatchWorld {
     }
   }
 
+  private getLeadingTeam(): { team: TeamId | null; maxScore: number } {
+    let bestTeam: TeamId | null = null;
+    let bestScore = -1;
+    let tied = false;
+    for (let t = 1 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+      const sc = getTeamScore(this.scores, t);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestTeam = t;
+        tied = false;
+      } else if (sc === bestScore) {
+        tied = true;
+      }
+    }
+    return { team: tied ? null : bestTeam, maxScore: Math.max(0, bestScore) };
+  }
+
   private checkMatchEnd(): boolean {
     if (this.matchOver) return true;
     const scoreLimit = getEffectiveScoreLimit(this.mode, this.settings);
     if (scoreLimit <= 0) return false;
-    if (this.scores[1] >= scoreLimit || this.scores[2] >= scoreLimit) {
-      const winTeam: 1 | 2 = this.scores[1] >= this.scores[2] ? 1 : 2;
-      const winColor = this.map.teamColors[winTeam].toUpperCase();
+    let winner: TeamId | null = null;
+    let topScore = -1;
+    for (let t = 1 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+      const sc = getTeamScore(this.scores, t);
+      if (sc >= scoreLimit && sc > topScore) {
+        topScore = sc;
+        winner = t;
+      }
+    }
+    if (winner !== null) {
+      const winColor = this.getTeamColorFor(winner).toUpperCase();
       this.triggerMatchIntermission(
-        `${winColor} wins the match (${this.scores[1]} - ${this.scores[2]})!`,
+        `${winColor} wins the match (${this.formatScoreSummary()})!`,
       );
       return true;
     }
@@ -2824,6 +3894,8 @@ export class MatchWorld {
     this.matchOver = true;
     this.roundState = 'intermission';
     this.roundEndMs = this.serverTimeMs + INTERMISSION_VOTE_MS;
+    this.roundCountdownMs = 0;
+    this.mvpId = this.computeMvpId();
     this.projectiles.length = 0;
     this.grenades.length = 0;
     this.pendingGrenadeBursts.length = 0;
@@ -2840,12 +3912,9 @@ export class MatchWorld {
       remainingMs: INTERMISSION_VOTE_MS,
       totalMs: INTERMISSION_VOTE_MS,
     };
+    const leader = this.getLeadingTeam();
     const accent: TeamColor | 'neutral' =
-      this.scores[1] > this.scores[2]
-        ? this.map.teamColors[1]
-        : this.scores[2] > this.scores[1]
-          ? this.map.teamColors[2]
-          : 'neutral';
+      leader.team !== null ? this.getTeamColorFor(leader.team) : 'neutral';
     this.pushAnnouncement(`${reason} Vote for the next map!`, accent, { kind: 'vote' });
     this.metaVersion++;
   }
@@ -3123,8 +4192,9 @@ export class MatchWorld {
       maxPlayers,
       humanCount,
       botCount,
+      activeTeamCount: this.activeTeamCount,
       scores: { ...this.scores },
-      teamColors: { ...this.map.teamColors },
+      teamColors: { ...this.teamColors },
       roundNumber: this.roundNumber,
       roundState: this.roundState,
       tick: this.tick,
@@ -3144,24 +4214,39 @@ export class MatchWorld {
         name: p.name,
         isBot: p.isBot,
         team: p.team,
+        isSpectator: p.isSpectator,
         hopperMax: p.hopperMax,
         kills: p.kills,
         deaths: p.deaths,
         captures: p.captures,
+        returns: p.returns,
+        assists: p.assists,
+        streak: p.streak,
+        bestStreak: p.bestStreak,
         pingMs: p.pingMs,
       });
     }
     const plats = this.dynamics.hasDynamicEntities ? this.dynamics.getPlatSnapshots() : [];
+    const doors = this.dynamics.hasDynamicEntities ? this.dynamics.getDoorSnapshots() : [];
+    const breakables = this.dynamics.hasDynamicEntities ? this.dynamics.getBreakableSnapshots() : [];
+    const mvpId = this.matchOver || this.roundState === 'intermission' ? (this.mvpId ?? this.computeMvpId()) : null;
     return {
       type: 'meta' as const,
       roomId: this.roomId,
       mapName: this.map.name,
       mapTitle: this.map.title,
       mode: this.mode,
-      teamColors: { ...this.map.teamColors },
+      activeTeamCount: this.activeTeamCount,
+      teamColors: { ...this.teamColors },
+      aliveCounts: this.computeAliveCounts(),
+      matchTimeRemainingMs: this.getMatchTimeRemainingMs(),
+      roundCountdownMs: Math.round(this.roundCountdownMs),
+      mvpId,
       settings: { ...this.settings },
       flagIds: this.flags.map((f) => f.id),
       platIds: plats.length > 0 ? plats.map((pl) => pl.id) : undefined,
+      doorIds: doors.length > 0 ? doors.map((d) => d.id) : undefined,
+      breakableIds: breakables.length > 0 ? breakables.map((b) => b.id) : undefined,
       roster,
       kills: this.recentKills.slice(-5),
       announcements: this.recentAnnouncements.slice(-3),
@@ -3177,6 +4262,7 @@ export class MatchWorld {
     tickSplats: SplatEvent[],
     tickGrenadeEvents: GrenadeEvent[] = [],
     tickShotEvents: ShotEvent[] = [],
+    tickShatterEvents: BreakableShatterEvent[] = [],
   ): WorldSnapshot {
     const players: PlayerSnapshot[] = new Array(this.playerList.length);
     for (let i = 0; i < this.playerList.length; i++) {
@@ -3187,6 +4273,7 @@ export class MatchWorld {
         isBot: p.isBot,
         team: p.team,
         alive: p.alive,
+        isSpectator: p.isSpectator,
         origin: [p.pmove.origin[0], p.pmove.origin[1], p.pmove.origin[2]],
         velocity: [p.pmove.velocity[0], p.pmove.velocity[1], p.pmove.velocity[2]],
         yaw: p.yaw,
@@ -3201,6 +4288,16 @@ export class MatchWorld {
         ammo: p.ammo,
         hopperMax: p.hopperMax,
         co2Percent: Math.round((p.co2 / Math.max(1, p.co2Max)) * 100),
+        co2Size: p.co2Size,
+        co2Spares: {
+          g12: p.co2Spares.g12,
+          oz7: p.co2Spares.oz7,
+          oz12: p.co2Spares.oz12,
+          oz20: p.co2Spares.oz20,
+        },
+        noAir: p.noAir,
+        co2SwappingMs: Math.round(p.co2SwappingMs),
+        eliminatedPose: p.eliminatedPose,
         grenades: p.grenades,
         smokeGrenades: p.smokeGrenades,
         spectateMode: p.spectateMode,
@@ -3208,6 +4305,10 @@ export class MatchWorld {
         kills: p.kills,
         deaths: p.deaths,
         captures: p.captures,
+        returns: p.returns,
+        assists: p.assists,
+        streak: p.streak,
+        bestStreak: p.bestStreak,
         pingMs: p.pingMs,
         lastAckSeq: p.lastAckSeq,
         carryingFlagId: p.carryingFlagId,
@@ -3271,7 +4372,27 @@ export class MatchWorld {
       };
     }
 
+    const droppedItems: DroppedItemSnapshot[] = new Array(this.droppedItems.length);
+    for (let i = 0; i < this.droppedItems.length; i++) {
+      const it = this.droppedItems[i];
+      droppedItems[i] = {
+        id: it.id,
+        kind: it.kind,
+        subtype: it.subtype,
+        ...(it.team !== undefined ? { team: it.team } : {}),
+        ...(it.color !== undefined ? { color: it.color } : {}),
+        origin: [it.origin[0], it.origin[1], it.origin[2]],
+        velocity: [it.velocity[0], it.velocity[1], it.velocity[2]],
+        yaw: it.yaw,
+        grounded: it.grounded,
+        ttlMs: Math.max(0, it.expiresAtMs - this.serverTimeMs),
+      };
+    }
+
     const plats = this.dynamics.hasDynamicEntities ? this.dynamics.getPlatSnapshots() : [];
+    const doors = this.dynamics.hasDynamicEntities ? this.dynamics.getDoorSnapshots() : [];
+    const breakables = this.dynamics.hasDynamicEntities ? this.dynamics.getBreakableSnapshots() : [];
+    const mvpId = this.matchOver || this.roundState === 'intermission' ? (this.mvpId ?? this.computeMvpId()) : null;
 
     return {
       tick: this.tick,
@@ -3283,8 +4404,13 @@ export class MatchWorld {
       roundNumber: this.roundNumber,
       roundState: this.roundState,
       roundTimerMs: this.roundState === 'intermission' ? Math.max(0, this.roundEndMs - this.serverTimeMs) : 0,
+      activeTeamCount: this.activeTeamCount,
       scores: { ...this.scores },
-      teamColors: { ...this.map.teamColors },
+      teamColors: { ...this.teamColors },
+      aliveCounts: this.computeAliveCounts(),
+      matchTimeRemainingMs: this.getMatchTimeRemainingMs(),
+      roundCountdownMs: Math.round(this.roundCountdownMs),
+      mvpId,
       players,
       projectiles,
       flags,
@@ -3292,6 +4418,10 @@ export class MatchWorld {
       grenadeEvents: tickGrenadeEvents,
       smokeClouds,
       plats,
+      droppedItems,
+      doors,
+      breakables,
+      shatterEvents: tickShatterEvents,
       shotEvents: tickShotEvents,
       matchOver: this.matchOver,
       voteState: this.cloneVoteState(),

@@ -17,6 +17,8 @@ import {
   BarrelId,
   DEFAULT_ROOM_SETTINGS,
   DUCK_EYE_Z,
+  DropItemKind,
+  EliminatedPose,
   GameMode,
   INSTAGIB_GRAVITY,
   INSTAGIB_SPEED,
@@ -39,7 +41,10 @@ import {
   RulesetId,
   SIM_DT,
   STAND_EYE_Z,
+  TeamId,
   WorldSnapshot,
+  getTeamColor,
+  getTeamScore,
   isGameMode,
   normalizeRoomSettings,
   stepPmove,
@@ -61,14 +66,30 @@ import { PaintVfxSystem, TEAM_CSS, TEAM_HEX } from './render/paintVfx.js';
 import { PballAssetLoader } from './render/textures.js';
 import {
   attachDp2Console,
+  type ConsoleDropGearKind,
+  type ConsoleTeamChoice,
   type Dp2ConsoleBridge,
   type Dp2ConsoleHandle,
 } from './console/index.js';
 import {
+  buildDemoShareUrl,
   createDemoStudio,
+  fetchServerDemos,
+  parseDemoDeepLink,
+  type DemoDeepLink,
   type DemoStudioHandle,
   type ReplayPovMode,
 } from './replay/index.js';
+import {
+  ChatHudController,
+  Dp2HudWidgets,
+  LobbyMenuController,
+  ScoreboardHudController,
+  toJoinTeamTarget,
+  type DemoCatalogEntry,
+  type ScoreboardInput,
+  type TeamSwitchChoice,
+} from './ui/index.js';
 import type { LightmapAtlasLookup } from './visuals/bspDecalClipper.js';
 import {
   CameraFeelMode,
@@ -79,9 +100,22 @@ import {
   applyViewmodelJuice,
 } from './visuals/cameraJuice.js';
 import { CaptureStudio } from './visuals/captureStudio.js';
+import {
+  AdaptiveFrameTimeSparkline,
+  DEFAULT_SHOW_FRAMETIME_GRAPH,
+  DisplayHzDetector,
+  LowFpsAdvisor,
+  consumeSubstepEdgeLatches,
+  formatPerfChipText,
+  formatPresetLabel,
+  planFixedSubsteps,
+  type EdgeLatchedSubstepInputs,
+} from './visuals/displayPacing.js';
+import { DroppedGearVfxSystem } from './visuals/droppedGearVfx.js';
 import { LobbyDirector } from './visuals/lobbyDirector.js';
 import { ObjectiveHud } from './visuals/objectiveHud.js';
 import { VisorOpticsOverlay } from './visuals/visorOptics.js';
+import { WorldEntitiesVfxSystem } from './visuals/worldEntitiesVfx.js';
 import { WorldPickupsSystem } from './visuals/worldPickups.js';
 import './style.css';
 
@@ -168,9 +202,11 @@ interface RemoteInterp {
   onGround: boolean;
   crouchSliding: boolean;
   alive: boolean;
+  isSpectator: boolean;
+  eliminatedPose: EliminatedPose;
   stride: number;
   stepAccum: number;
-  team: 1 | 2;
+  team: TeamId;
   marker: MarkerId;
   carryingFlagColor: TeamColor | null;
   lastX: number;
@@ -209,7 +245,7 @@ function loadSettings(): UserSettings {
     fov: 98,
     volume: 0.85,
     preset: 'esports',
-    showGraph: true,
+    showGraph: DEFAULT_SHOW_FRAMETIME_GRAPH,
     dynamicCrosshair: false,
     cameraFeel: 'esports_full',
     speedFov: true,
@@ -250,146 +286,7 @@ function saveSettings(settings: UserSettings): void {
   }
 }
 
-/**
- * Zero-allocation 180Hz-360Hz frame-time sparkline renderer.
- * Static gridlines & axis labels are baked ONCE onto an offscreen canvas so live updates
- * do a single drawImage blit + 1 polyline stroke with ZERO text rasterization or heap churn.
- */
-class FrameTimeSparkline {
-  private readonly ctx: CanvasRenderingContext2D;
-  private readonly bgCanvas: HTMLCanvasElement;
-  private readonly fillGrad: CanvasGradient;
-  private readonly w = 248;
-  private readonly h = 56;
-  private readonly topPad = 10;
-  private readonly botPad = 3;
-  private readonly plotH = 43; // h - topPad - botPad
-  private readonly maxMs = 18;
-  private readonly invMaxMs = 1 / 18;
-  private readonly plotSamples = 160;
-
-  constructor(private readonly canvas: HTMLCanvasElement) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(this.w * dpr);
-    canvas.height = Math.round(this.h * dpr);
-    this.ctx = canvas.getContext('2d')!;
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // Pre-bake static dark grid + non-linear sqrt-scaled 360Hz / 180Hz / 60Hz guide lines once!
-    this.bgCanvas = document.createElement('canvas');
-    this.bgCanvas.width = canvas.width;
-    this.bgCanvas.height = canvas.height;
-    const bctx = this.bgCanvas.getContext('2d')!;
-    bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    const bgGrad = bctx.createLinearGradient(0, 0, 0, this.h);
-    bgGrad.addColorStop(0, 'rgba(13, 19, 28, 0.96)');
-    bgGrad.addColorStop(1, 'rgba(7, 11, 16, 0.96)');
-    bctx.fillStyle = bgGrad;
-    bctx.fillRect(0, 0, this.w, this.h);
-
-    const drawGuide = (
-      ms: number,
-      stroke: string,
-      label: string,
-      labelColor: string,
-      place: 'above' | 'below',
-    ) => {
-      const y = Math.round(this.msToY(ms)) + 0.5;
-      bctx.strokeStyle = stroke;
-      bctx.lineWidth = 1;
-      bctx.beginPath();
-      bctx.moveTo(0, y);
-      bctx.lineTo(this.w, y);
-      bctx.stroke();
-
-      bctx.fillStyle = labelColor;
-      bctx.font = '700 8px "JetBrains Mono", ui-monospace, monospace';
-      bctx.textAlign = 'right';
-      if (place === 'above') {
-        bctx.textBaseline = 'bottom';
-        bctx.fillText(label, this.w - 3, y - 1.5);
-      } else {
-        bctx.textBaseline = 'top';
-        bctx.fillText(label, this.w - 3, y + 2);
-      }
-    };
-
-    drawGuide(16.67, 'rgba(255, 79, 94, 0.30)', '60Hz', 'rgba(255, 130, 140, 0.78)', 'above');
-    drawGuide(5.56, 'rgba(57, 211, 83, 0.44)', '180Hz', 'rgba(110, 240, 134, 0.90)', 'above');
-    drawGuide(2.78, 'rgba(56, 189, 248, 0.34)', '360Hz', 'rgba(125, 211, 252, 0.85)', 'below');
-
-    this.fillGrad = this.ctx.createLinearGradient(0, this.topPad, 0, this.h);
-    this.fillGrad.addColorStop(0, 'rgba(57, 211, 83, 0.34)');
-    this.fillGrad.addColorStop(1, 'rgba(57, 211, 83, 0.03)');
-  }
-
-  private msToY(ms: number): number {
-    const clamped = ms > this.maxMs ? this.maxMs : ms < 0 ? 0 : ms;
-    return this.h - this.botPad - Math.sqrt(clamped * this.invMaxMs) * this.plotH;
-  }
-
-  draw(ring: Float32Array, ringIdx: number, filled: number, p99Ms: number): void {
-    const ctx = this.ctx;
-    ctx.drawImage(this.bgCanvas, 0, 0, this.w, this.h);
-    if (filled < 2) return;
-
-    const count = filled < this.plotSamples ? filled : this.plotSamples;
-    const startOffset = (ringIdx - count + 256) & 255;
-    const xStep = this.w / (this.plotSamples - 1);
-    const xOrigin = this.w - (count - 1) * xStep;
-
-    // Area fill under frame-time curve
-    ctx.beginPath();
-    ctx.moveTo(xOrigin, this.h - this.botPad);
-    for (let i = 0; i < count; i++) {
-      const ms = ring[(startOffset + i) & 255];
-      const x = xOrigin + i * xStep;
-      const y = this.msToY(ms);
-      ctx.lineTo(x, y);
-    }
-    ctx.lineTo(this.w, this.h - this.botPad);
-    ctx.closePath();
-    ctx.fillStyle = this.fillGrad;
-    ctx.fill();
-
-    // Main razor-sharp signal stroke
-    ctx.beginPath();
-    for (let i = 0; i < count; i++) {
-      const ms = ring[(startOffset + i) & 255];
-      const x = xOrigin + i * xStep;
-      const y = this.msToY(ms);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.strokeStyle = '#39d353';
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-
-    // Highlight any frame-time spikes > 8.33ms (<120Hz) so pacing stutters stand out instantly
-    for (let i = 0; i < count; i++) {
-      const ms = ring[(startOffset + i) & 255];
-      if (ms <= 8.33) continue;
-      const x = xOrigin + i * xStep;
-      const y = this.msToY(ms);
-      ctx.fillStyle = ms > 14 ? 'rgba(255, 79, 94, 0.9)' : 'rgba(251, 191, 36, 0.85)';
-      ctx.fillRect(x - 0.75, y, 1.5, this.h - this.botPad - y);
-    }
-
-    // Translucent p99 ceiling hairline (stops clear of right-hand Hz labels)
-    if (p99Ms > 0.2) {
-      const p99Y = Math.round(this.msToY(p99Ms)) + 0.5;
-      ctx.strokeStyle = p99Ms <= 6.2 ? 'rgba(57, 211, 83, 0.52)' : p99Ms <= 12 ? 'rgba(251, 191, 36, 0.65)' : 'rgba(255, 79, 94, 0.75)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(0, p99Y);
-      ctx.lineTo(this.w - 34, p99Y);
-      ctx.stroke();
-    }
-  }
-}
-
-// Preallocated hot-loop scratch objects (ZERO per-frame heap allocations at 180-360Hz!)
+// Preallocated hot-loop scratch objects (ZERO per-frame heap allocations at 60-360Hz!)
 const TMP_EYE = new THREE.Vector3();
 const TMP_LOOK = new THREE.Vector3();
 const TMP_FWD = new THREE.Vector3(0, 0, -1);
@@ -415,14 +312,38 @@ const SHADOW_POS_BUF = new Float32Array(24 * 3);
 class Dp3WebApp {
   private readonly canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
   private readonly visor = new VisorOpticsOverlay(document.getElementById('visor-canvas') as HTMLCanvasElement);
-  private readonly sparkline = new FrameTimeSparkline(document.getElementById('frametime-graph') as HTMLCanvasElement);
+  private readonly sparkline = new AdaptiveFrameTimeSparkline(document.getElementById('frametime-graph') as HTMLCanvasElement);
+  private readonly hzDetector = new DisplayHzDetector(60);
+  private readonly lowFpsAdvisor = new LowFpsAdvisor();
+  private lowFpsGraceUntilPerfMs = performance.now() + 3500;
+  private activeReplayTitle = '';
   private readonly engine = new Dp3WebGpuEngine(this.canvas);
   private readonly assetLoader = new PballAssetLoader();
   private readonly vfx = new PaintVfxSystem();
   private readonly pickups = new WorldPickupsSystem();
+  private readonly droppedGear = new DroppedGearVfxSystem();
+  private readonly worldEntities = new WorldEntitiesVfxSystem();
   private readonly sound = new SoundEngine();
   private readonly fpRig: FirstPersonMarkerRig;
   private readonly net: Dp3NetClient;
+  private readonly lobbyMenu: LobbyMenuController;
+  private readonly chatHud: ChatHudController;
+  private readonly scoreboardHud: ScoreboardHudController;
+  private readonly dp2Hud = new Dp2HudWidgets();
+  private pendingDemoDeepLink: DemoDeepLink | null = null;
+  private prevCo2SwappingMs = 0;
+  private replayFreeCamInitialized = false;
+  private readonly replayFreeCamQ2: Vec3 = [0, 0, 128];
+  private replayFreeYaw = 0;
+  private replayFreePitch = -0.18;
+  private replayDragLooking = false;
+  private fireQueued = false;
+  private readonly substepLatches: EdgeLatchedSubstepInputs = {
+    jumpLatched: false,
+    fireLatched: false,
+    grenadeLatched: false,
+    smokeLatched: false,
+  };
 
   // Settings & URL Invite state
   private settings: UserSettings = loadSettings();
@@ -551,6 +472,8 @@ class Dp3WebApp {
   private worldScene: BuiltBspScene | null = null;
   private mapGroup: THREE.Group | null = null;
   private loadedMapName = '';
+  private mapLoadTarget = '';
+  private mapLoadPromise: Promise<void> | null = null;
   private selectedMode: GameMode = 'ctf';
   private catalog: MapCatalogEntry[] = [];
   private rooms: RoomSummary[] = [];
@@ -768,12 +691,90 @@ class Dp3WebApp {
 
     this.engine.scene.add(this.vfx.group);
     this.engine.scene.add(this.pickups.group);
+    this.engine.scene.add(this.droppedGear.group);
+    this.engine.attachWorldEntities(this.worldEntities);
     this.fpRig = createFirstPersonMarkerRig();
     this.engine.camera.add(this.fpRig.root);
     this.fpRig.setMarker('autococker', 'chrome');
     this.combatFeedback.mount(this.hudEl, this.hitmarkerEl);
     this.objectiveHud.mount(this.hudEl);
     this.captureStudio.mount(document.body);
+    this.dp2Hud.mount(this.hudEl);
+
+    this.lobbyMenu = new LobbyMenuController({
+      onResumeMatch: () => {
+        if (!this.joinedRoomId) {
+          this.playBtn.click();
+          return;
+        }
+        this.lobbyEl.classList.add('hidden');
+        this.hudEl.classList.remove('hidden');
+        if (!this.isIntermissionVoteActive()) {
+          this.requestRawPointerLock();
+        }
+      },
+      replays: {
+        onRefreshDemos: () => {
+          void this.refreshServerDemos();
+        },
+        onLoadDemoUrl: (demo) => {
+          void this.launchServerDemo(demo);
+        },
+        onLoadFile: (file) => {
+          void this.launchDemoFile(file);
+        },
+        onCopyDemoLink: (demo, shareUrl) => {
+          const finalUrl =
+            buildDemoShareUrl(`${window.location.origin}${window.location.pathname}`, demo.filename) ?? shareUrl;
+          if (finalUrl && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(finalUrl).catch(() => {});
+          }
+          this.showStudioToast(`COPIED LINK: ?demo=${demo.filename}`, 1900);
+        },
+      },
+    });
+    this.lobbyMenu.mount(this.lobbyEl);
+
+    this.chatHud = new ChatHudController({
+      onSend: (scope, text) => {
+        if (this.joinedRoomId) {
+          this.net.sendChat(scope, text);
+        }
+      },
+      onTypingChange: (typing) => {
+        if (typing) {
+          this.keys.clear();
+          this.mouseDown = false;
+          this.mouse2Down = false;
+          this.jumpQueued = false;
+          this.fireQueued = false;
+          this.smokeLatch = false;
+          this.cancelGrenadeCook();
+          if (this.pointerLocked) {
+            this.suppressLobbyOnPointerUnlock = true;
+            document.exitPointerLock?.();
+          }
+        } else {
+          this.suppressLobbyOnPointerUnlock = false;
+          if (
+            this.joinedRoomId &&
+            this.lobbyEl.classList.contains('hidden') &&
+            !this.isIntermissionVoteActive() &&
+            !this.dp2Console.isOpen() &&
+            !this.demoStudio.isReplaying()
+          ) {
+            this.requestRawPointerLock();
+          }
+        }
+      },
+    });
+    this.chatHud.mount(this.hudEl);
+
+    this.scoreboardHud = new ScoreboardHudController({
+      onSelectTeam: (choice) => {
+        this.handleTeamSwitchChoice(choice);
+      },
+    });
 
     // Lane L: DP2 Demo Recorder (always-on <1MB rolling 20s highlight ring) & Scrubbable Replay Studio
     this.demoStudio = createDemoStudio({
@@ -781,9 +782,21 @@ class Dp3WebApp {
         this.mouseDown = false;
         this.mouse2Down = false;
         this.jumpQueued = false;
+        this.fireQueued = false;
         this.smokeLatch = false;
+        this.replayFreeCamInitialized = false;
+        this.replayDragLooking = false;
         this.cancelGrenadeCook();
+        this.chatHud.closeInput();
         this.keys.clear();
+        this.engine.clearIntermissionCamera();
+        this.dp2Hud.setReplayBarActive(true);
+        const rawTitle = (header.sourceFilename || header.mapName || 'DEMO')
+          .replace(/\.(?:dm2|dp3demo)$/i, '')
+          .replace(/_/g, ' ')
+          .trim();
+        this.activeReplayTitle = rawTitle || 'DEMO';
+        this.roomChip.textContent = `REPLAY • ${this.activeReplayTitle}`;
         this.lobbyEl.classList.add('hidden');
         this.hudEl.classList.remove('hidden');
         this.elimOverlay.classList.add('hidden');
@@ -794,16 +807,26 @@ class Dp3WebApp {
         }
         if (header.mapName && header.mapName !== this.loadedMapName) {
           const cat = this.catalog.find((m) => m.name === header.mapName);
-          void this.ensureMapLoaded(header.mapName, cat?.source ?? 'builtin');
+          const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
+          void this.ensureMapLoaded(header.mapName, source);
         }
       },
       onReplayStop: () => {
+        this.replayFreeCamInitialized = false;
+        this.replayDragLooking = false;
+        this.activeReplayTitle = '';
+        this.lastHudDigest = '';
+        this.dp2Hud.setReplayBarActive(false);
         this.clearRemoteRigs();
+        this.droppedGear.syncDrops(null, 0);
         this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
         this.dp2Console.crosshair.setVisible(true);
         if (!this.joinedRoomId) {
+          this.clearDemoQueryFromUrl();
+          this.lobbyMenu.setInMatch(false);
           this.lobbyEl.classList.remove('hidden');
           this.hudEl.classList.add('hidden');
+          this.renderRoomsListIfDirty();
         }
         this.showStudioToast('EXITED REPLAY STUDIO', 1400);
       },
@@ -840,8 +863,25 @@ class Dp3WebApp {
       spectate: (mode) => {
         if (this.joinedRoomId) this.net.setSpectateMode(mode ?? 'chase');
       },
-      switchTeam: () => {
-        if (this.joinedRoomId) this.net.send({ type: 'switch_team' });
+      switchTeam: (team) => {
+        return this.handleConsoleTeamCommand(team);
+      },
+      setTeam: (team) => {
+        return this.handleConsoleTeamCommand(team);
+      },
+      sendChat: (scope, text) => {
+        if (!this.joinedRoomId) return 'Join a match first to send chat.';
+        this.net.sendChat(scope, text);
+        return undefined;
+      },
+      openChatInput: (scope) => {
+        this.dp2Console.close();
+        if (this.joinedRoomId && this.lobbyEl.classList.contains('hidden') && !this.demoStudio.isReplaying()) {
+          this.chatHud.openInput(scope);
+        }
+      },
+      dropGear: (kind) => {
+        return this.handleConsoleDropGear(kind);
       },
       disconnect: () => {
         if (this.demoStudio.isReplaying()) this.demoStudio.exitReplay();
@@ -849,18 +889,26 @@ class Dp3WebApp {
         this.playerId = null;
         this.latestSnap = null;
         this.clearRemoteRigs();
+        this.chatHud.clear();
+        this.dp2Hud.reset();
+        this.scoreboardHud.resetDirty();
+        this.engine.clearIntermissionCamera();
+        this.lobbyMenu.setInMatch(false);
         if (this.pointerLocked) document.exitPointerLock?.();
         this.lobbyEl.classList.remove('hidden');
         this.hudEl.classList.add('hidden');
-        this.playBtn.textContent = 'DROP IN NOW';
+        this.playBtn.textContent = 'PLAY NOW';
       },
       toggleMenu: () => {
         if (!this.joinedRoomId) return;
         if (this.lobbyEl.classList.contains('hidden')) {
           this.cancelGrenadeCook();
+          this.chatHud.closeInput();
           document.exitPointerLock?.();
+          this.lobbyMenu.setInMatch(true);
           this.lobbyEl.classList.remove('hidden');
           this.renderRoomsListIfDirty();
+          this.syncPauseTeamSwitchBar();
         } else {
           this.lobbyEl.classList.add('hidden');
           if (!this.isIntermissionVoteActive()) this.requestRawPointerLock();
@@ -1002,17 +1050,27 @@ class Dp3WebApp {
       onOpen: () => {
         this.statusLine.textContent = this.inviteRoomId
           ? `Connected — invite ready for ${this.inviteRoomId.toUpperCase()}!`
-          : 'Connected to 64Hz binary server — click DROP IN NOW!';
+          : 'Connected — click PLAY NOW or pick a live room.';
         void this.refreshLobbyMeta();
       },
       onClose: () => {
         this.statusLine.textContent = 'Disconnected from server — reconnecting...';
         window.setTimeout(() => this.net.connect(), 1500);
       },
+      onChat: (event) => {
+        this.chatHud.pushProtocolMessage(event);
+      },
       onMessage: (msg) => {
         if (msg.type === 'welcome') {
           this.playerId = msg.playerId;
           this.joinedRoomId = msg.roomId;
+          this.lobbyMenu.setInMatch(true);
+          this.chatHud.clear();
+          this.dp2Hud.reset();
+          this.scoreboardHud.resetDirty();
+          this.prevCo2SwappingMs = 0;
+          this.fpRig.setNoAir?.(false);
+          this.engine.clearIntermissionCamera();
           this.demoStudio.recorder.setLocalPlayerId(msg.playerId);
           this.demoStudio.recorder.setMeta({
             roomId: msg.roomId,
@@ -1109,11 +1167,222 @@ class Dp3WebApp {
       this.inviteRoomId = room && /^[A-Za-z0-9_-]{1,32}$/.test(room) ? room : null;
       this.inviteMapName = map && /^[A-Za-z0-9_-]{1,32}$/.test(map) ? map : null;
       this.inviteMode = modeRaw && isGameMode(modeRaw) ? modeRaw : null;
+      this.pendingDemoDeepLink = parseDemoDeepLink(window.location.search);
     } catch {
       this.inviteRoomId = null;
       this.inviteMapName = null;
       this.inviteMode = null;
+      this.pendingDemoDeepLink = null;
     }
+  }
+
+  private clearDemoQueryFromUrl(): void {
+    try {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.has('demo') && !url.searchParams.has('watch')) return;
+      url.searchParams.delete('demo');
+      url.searchParams.delete('watch');
+      url.searchParams.delete('t');
+      url.searchParams.delete('cam');
+      window.history.replaceState(null, '', url.pathname + url.search);
+    } catch {
+      // Ignore history restrictions
+    }
+  }
+
+  private async refreshServerDemos(): Promise<void> {
+    try {
+      const res = await fetchServerDemos();
+      this.lobbyMenu.setServerDemos(res.demos, res.pballMounted);
+    } catch {
+      this.lobbyMenu.setServerDemos([], false);
+      this.lobbyMenu.setReplaysStatus('Server demo catalog unavailable — drop a local .dm2 or .dp3demo above.', 'warn');
+    }
+  }
+
+  private async launchServerDemo(demo: DemoCatalogEntry): Promise<void> {
+    this.sound.unlock();
+    const label = demo.name || demo.filename;
+    const mapHint = demo.mapName ? ` (${demo.mapName})` : '';
+    this.lobbyEl.classList.add('hidden');
+    this.hudEl.classList.remove('hidden');
+    this.showStudioToast(`LOADING ${label}${mapHint}...`, 4000);
+    try {
+      const header = await this.demoStudio.loadDemoUrl(demo.url, {
+        filename: demo.filename,
+        autoPlay: true,
+        showUi: true,
+      });
+      this.activeReplayTitle = label;
+      this.roomChip.textContent = `REPLAY • ${label}`;
+      const targetMap = header.mapName || demo.mapName;
+      if (targetMap) {
+        const cat = this.catalog.find((m) => m.name === targetMap);
+        const source = cat?.source ?? (targetMap === 'builtin_speedball' ? 'builtin' : 'bsp');
+        await this.ensureMapLoaded(targetMap, source);
+      }
+      this.showStudioToast(`WATCHING ${label}${targetMap ? ` · ${targetMap.toUpperCase()}` : ''}`, 2400);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load replay';
+      this.lobbyMenu.setReplaysStatus(`Failed to load ${label}: ${msg}`, 'error');
+      if (!this.joinedRoomId) {
+        this.lobbyEl.classList.remove('hidden');
+        this.hudEl.classList.add('hidden');
+      }
+      this.showStudioToast(`DEMO FAILED: ${msg}`, 2800);
+    }
+  }
+
+  private async launchDemoFile(file: File): Promise<void> {
+    this.sound.unlock();
+    this.lobbyEl.classList.add('hidden');
+    this.hudEl.classList.remove('hidden');
+    this.showStudioToast(`LOADING ${file.name}...`, 4000);
+    try {
+      const header = await this.demoStudio.loadDemoFile(file, {
+        filename: file.name,
+        autoPlay: true,
+        showUi: true,
+      });
+      if (header.mapName) {
+        const cat = this.catalog.find((m) => m.name === header.mapName);
+        const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
+        await this.ensureMapLoaded(header.mapName, source);
+      }
+      this.showStudioToast(`WATCHING ${file.name}`, 2400);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid replay file';
+      this.lobbyMenu.setReplaysStatus(`Failed to load ${file.name}: ${msg}`, 'error');
+      if (!this.joinedRoomId) {
+        this.lobbyEl.classList.remove('hidden');
+        this.hudEl.classList.add('hidden');
+      }
+      this.showStudioToast(`DEMO FAILED: ${msg}`, 2800);
+    }
+  }
+
+  private async launchDemoDeepLink(link: DemoDeepLink): Promise<void> {
+    this.lobbyEl.classList.add('hidden');
+    this.hudEl.classList.remove('hidden');
+    const cleanLabel = link.filename.replace(/\.(?:dm2|dp3demo)$/i, '').replace(/_/g, ' ');
+    this.showStudioToast(`LOADING ${cleanLabel.toUpperCase()}...`, 5000);
+    try {
+      const header = await this.demoStudio.loadDeepLink(link, {
+        autoPlay: true,
+        showUi: true,
+      });
+      if (header.mapName) {
+        const cat = this.catalog.find((m) => m.name === header.mapName);
+        const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
+        await this.ensureMapLoaded(header.mapName, source);
+      }
+      this.showStudioToast(
+        `PLAYING ${cleanLabel.toUpperCase()}${header.mapName ? ` (${header.mapName})` : ''}`,
+        2600,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Replay not found';
+      this.clearDemoQueryFromUrl();
+      this.lobbyEl.classList.remove('hidden');
+      this.hudEl.classList.add('hidden');
+      this.lobbyMenu.setActiveTab('replays');
+      this.lobbyMenu.setReplaysStatus(`Could not load "${link.filename}": ${msg}`, 'error');
+      this.showStudioToast(`DEMO LINK FAILED: ${msg}`, 3200);
+      const fallback = this.catalog[0];
+      if (fallback) {
+        await this.ensureMapLoaded(fallback.name, fallback.source);
+      }
+    }
+  }
+
+  private handleTeamSwitchChoice(choice: TeamSwitchChoice): void {
+    if (!this.joinedRoomId) return;
+    const target = toJoinTeamTarget(choice);
+    this.net.joinTeam(target);
+    this.scoreboardHud.resetDirty();
+    const label =
+      choice === 'spectate'
+        ? 'SPECTATING'
+        : choice === 'auto'
+          ? 'AUTO-BALANCED TEAM'
+          : `JOINING TEAM ${choice}`;
+    this.showStudioToast(label, 1400);
+    if (!this.lobbyEl.classList.contains('hidden')) {
+      this.lobbyEl.classList.add('hidden');
+      this.hudEl.classList.remove('hidden');
+      if (!this.isIntermissionVoteActive()) {
+        this.requestRawPointerLock();
+      }
+    }
+  }
+
+  private handleConsoleTeamCommand(choice: ConsoleTeamChoice): string | void {
+    if (!this.joinedRoomId) return 'Join a match first to switch teams.';
+    if (choice === 'auto') {
+      this.net.joinTeam('auto');
+      return 'Joined auto-balanced team.';
+    }
+    if (choice === 'spectate' || choice === 'obs') {
+      this.net.joinTeam(0);
+      return 'Switched to Spectators.';
+    }
+    if (choice === '1' || choice === '2' || choice === '3' || choice === '4') {
+      const id = Number(choice) as TeamId;
+      this.net.joinTeam(id);
+      return `Requested Team ${id}.`;
+    }
+    const colors = this.latestSnap?.teamColors;
+    const teamIds: readonly TeamId[] = [1, 2, 3, 4];
+    for (let i = 0; i < teamIds.length; i++) {
+      const tid = teamIds[i];
+      if (colors && getTeamColor(colors, tid) === choice) {
+        this.net.joinTeam(tid);
+        return `Requested ${choice.toUpperCase()} team (Team ${tid}).`;
+      }
+    }
+    const fallbackMap: Record<'red' | 'blue' | 'yellow' | 'purple', TeamId> = {
+      red: 1,
+      blue: 2,
+      yellow: 3,
+      purple: 4,
+    };
+    const tid = fallbackMap[choice];
+    this.net.joinTeam(tid);
+    return `Requested ${choice.toUpperCase()} team.`;
+  }
+
+  private handleConsoleDropGear(kind: ConsoleDropGearKind): string | void {
+    if (!this.joinedRoomId) return 'Join a match first to drop gear.';
+    if (kind === 'emptyco2') {
+      this.net.emptyCo2();
+      return 'Emptying CO2 tank / swapping spare...';
+    }
+    const wireKind: DropItemKind = kind === 'gun' ? 'gun' : kind === 'flag' ? 'flag' : 'co2';
+    this.net.dropItem(wireKind);
+    return `Dropped ${kind}.`;
+  }
+
+  private buildScoreboardInput(snap: WorldSnapshot): ScoreboardInput {
+    return {
+      mapName: snap.mapName,
+      mapTitle: snap.mapTitle,
+      mode: snap.mode,
+      activeTeamCount: snap.activeTeamCount,
+      scores: snap.scores,
+      teamColors: snap.teamColors,
+      aliveCounts: snap.aliveCounts,
+      mvpId: snap.mvpId,
+      players: snap.players,
+      localPlayerId: this.playerId,
+      roundNumber: snap.roundNumber,
+      backendLabel: this.engine.backendLabel,
+      netModeLabel: this.net.binaryActive ? '64Hz Binary' : 'JSON',
+    };
+  }
+
+  private syncPauseTeamSwitchBar(): void {
+    if (!this.joinedRoomId || !this.latestSnap) return;
+    this.scoreboardHud.updatePauseTeamSwitchBar(this.buildScoreboardInput(this.latestSnap));
   }
 
   private applySavedSettingsToUi(): void {
@@ -1211,7 +1480,7 @@ class Dp3WebApp {
     } else {
       this.inviteBanner.classList.add('hidden');
       if (!this.joinedRoomId) {
-        this.playBtn.textContent = 'DROP IN NOW';
+        this.playBtn.textContent = 'PLAY NOW';
       }
     }
   }
@@ -1224,13 +1493,7 @@ class Dp3WebApp {
   }
 
   private getModeTag(): string {
-    return this.engine.preset === 'raw'
-      ? '360Hz RAW'
-      : this.engine.preset === 'esports'
-        ? '180Hz ESPORTS'
-        : this.engine.gtaoEnabled
-          ? 'ULTRA+GTAO'
-          : 'ULTRA 4K';
+    return formatPresetLabel(this.engine.preset, this.engine.gtaoEnabled);
   }
 
   private syncPresetHeaderLabel(): void {
@@ -1245,6 +1508,7 @@ class Dp3WebApp {
       this.vfx as PaintVfxSystem & { setQualityPreset?: (p: QualityPreset) => void }
     ).setQualityPreset?.(preset);
     this.vfx.setSmokePreset(preset);
+    this.droppedGear.setPreset(preset);
   }
 
   private hideLegacyCrosshairLines(): void {
@@ -1338,6 +1602,8 @@ class Dp3WebApp {
         if (wantGtao !== this.engine.gtaoEnabled) {
           this.engine.toggleGtao();
           this.settings.preset = this.engine.preset;
+          this.lowFpsAdvisor.reset();
+          this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
           this.syncVisualQualityPresets(this.engine.preset);
           this.syncPresetButtons(this.engine.preset);
           this.syncPresetHeaderLabel();
@@ -1421,7 +1687,7 @@ class Dp3WebApp {
       slot.team = fl.team;
       slot.flagState = fl.state;
       slot.isScoreTarget = Boolean(mySnap?.carryingFlagId && fl.team === mySnap.team && fl.state === 'home');
-      slot.color = fl.team === 0 ? 'neutral' : snap.teamColors[fl.team];
+      slot.color = fl.team === 0 ? 'neutral' : getTeamColor(snap.teamColors, fl.team);
       this.flagBaseStatesOut[i] = slot;
     }
     this.engine.syncFlagBaseStates(this.flagBaseStatesOut);
@@ -1429,6 +1695,8 @@ class Dp3WebApp {
 
   private applyQualityPreset(preset: QualityPreset): void {
     this.settings.preset = this.engine.setPreset(preset);
+    this.lowFpsAdvisor.reset();
+    this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
     this.syncVisualQualityPresets(this.settings.preset);
     this.syncPresetButtons(this.settings.preset);
     this.syncPresetHeaderLabel();
@@ -1515,12 +1783,18 @@ class Dp3WebApp {
     this.net.connect();
     await this.refreshLobbyMeta();
 
-    const invitedEntry = this.inviteMapName
-      ? this.catalog.find((m) => m.name.toLowerCase() === this.inviteMapName!.toLowerCase())
-      : undefined;
-    const defaultMap = invitedEntry ?? this.catalog[0];
-    if (defaultMap) {
-      await this.ensureMapLoaded(defaultMap.name, defaultMap.source);
+    const deepLink = this.pendingDemoDeepLink;
+    this.pendingDemoDeepLink = null;
+    if (deepLink) {
+      await this.launchDemoDeepLink(deepLink);
+    } else {
+      const invitedEntry = this.inviteMapName
+        ? this.catalog.find((m) => m.name.toLowerCase() === this.inviteMapName!.toLowerCase())
+        : undefined;
+      const defaultMap = invitedEntry ?? this.catalog[0];
+      if (defaultMap) {
+        await this.ensureMapLoaded(defaultMap.name, defaultMap.source);
+      }
     }
     this.lastFramePerfMs = performance.now();
     requestAnimationFrame((t) => this.frameLoop(t));
@@ -1547,11 +1821,11 @@ class Dp3WebApp {
 
   private renderMapOptions(selected?: string): void {
     const cur = selected ?? this.mapSelect.value;
-    this.mapSelect.innerHTML = '';
+    this.mapSelect.textContent = '';
     for (const m of this.catalog) {
       const opt = document.createElement('option');
       opt.value = m.name;
-      const shortTitle = m.title.split(/\s+[—–-]\s+/)[0].trim().slice(0, 18);
+      const shortTitle = m.title.split(/\s+[—–-]\s+/)[0].trim();
       const badge = m.hasRemasteredMat ? '[PBR]' : m.source === 'bsp' ? '[BSP]' : '[WEB]';
       opt.textContent = `${m.name} · ${shortTitle} ${badge}`;
       opt.title = `${m.name} — ${m.title}`;
@@ -1572,10 +1846,14 @@ class Dp3WebApp {
     this.lastRoomsDigest = digest;
 
     if (this.rooms.length === 0) {
-      this.roomsList.innerHTML = '<div class="room-empty">No rooms yet — click DROP IN NOW to wake Room #1.</div>';
+      this.roomsList.textContent = '';
+      const empty = document.createElement('div');
+      empty.className = 'room-empty';
+      empty.textContent = 'No live rooms yet — click PLAY NOW to open Room #1.';
+      this.roomsList.appendChild(empty);
       return;
     }
-    this.roomsList.innerHTML = '';
+    this.roomsList.textContent = '';
     for (const r of this.rooms) {
       const row = document.createElement('div');
       const isCurrent = this.joinedRoomId === r.id;
@@ -1590,13 +1868,33 @@ class Dp3WebApp {
             : r.mode === 'elim'
               ? 'ELIM'
               : 'CTF';
-      row.innerHTML = `
-        <div>
-          <div class="room-name">${r.name} · ${r.mapName}${tag}</div>
-          <div class="room-sub"><span class="room-mode-pill mode-${r.mode}">${modeBadgeText}</span> ${r.teamColors[1].toUpperCase()} ${r.scores[1]} – ${r.scores[2]} ${r.teamColors[2].toUpperCase()}</div>
-        </div>
-        <div class="room-pop">${r.humanCount}H / ${r.botCount}B</div>
-      `;
+      const scoreSummary =
+        r.activeTeamCount === 4
+          ? `${getTeamColor(r.teamColors, 1).toUpperCase()} ${getTeamScore(r.scores, 1)} · ${getTeamColor(r.teamColors, 2).toUpperCase()} ${getTeamScore(r.scores, 2)} · ${getTeamColor(r.teamColors, 3).toUpperCase()} ${getTeamScore(r.scores, 3)} · ${getTeamColor(r.teamColors, 4).toUpperCase()} ${getTeamScore(r.scores, 4)}`
+          : `${getTeamColor(r.teamColors, 1).toUpperCase()} ${getTeamScore(r.scores, 1)} – ${getTeamScore(r.scores, 2)} ${getTeamColor(r.teamColors, 2).toUpperCase()}`;
+
+      const left = document.createElement('div');
+      const nameDiv = document.createElement('div');
+      nameDiv.className = 'room-name';
+      nameDiv.textContent = `${r.name} · ${r.mapName}${tag}`;
+      const subDiv = document.createElement('div');
+      subDiv.className = 'room-sub';
+      const pill = document.createElement('span');
+      pill.className = `room-mode-pill mode-${r.mode}`;
+      pill.textContent = modeBadgeText;
+      const scoreSpan = document.createElement('span');
+      scoreSpan.textContent = ` ${scoreSummary}`;
+      subDiv.appendChild(pill);
+      subDiv.appendChild(scoreSpan);
+      left.appendChild(nameDiv);
+      left.appendChild(subDiv);
+
+      const popDiv = document.createElement('div');
+      popDiv.className = 'room-pop';
+      popDiv.textContent = `${r.humanCount}H / ${r.botCount}B`;
+
+      row.appendChild(left);
+      row.appendChild(popDiv);
       row.addEventListener('click', () => {
         this.pendingNewRoomSettings = null;
         this.joinMatch(r.id, r.mapName, r.mode);
@@ -1903,8 +2201,9 @@ class Dp3WebApp {
 
   private spawnLocalPredictedBall(me: PlayerSnapshot, nowPerfMs: number): void {
     const prof = MARKER_PROFILES[this.activeMarker];
-    if (me.ammo <= 0 || me.co2Percent <= 0) {
+    if (me.ammo <= 0 || me.co2Percent <= 0 || me.noAir) {
       this.localNextShotFeedbackMs = nowPerfMs + prof.fireIntervalMs;
+      this.fpRig.triggerDryFire?.();
       this.sound.playEmptyClick(this.activeMarker);
       return;
     }
@@ -2035,7 +2334,7 @@ class Dp3WebApp {
     slot.dirY = dirY;
     slot.dirZ = dirZ;
     slot.gravity = gravity;
-    slot.color = this.latestSnap?.teamColors[me.team] ?? 'blue';
+    slot.color = this.latestSnap ? getTeamColor(this.latestSnap.teamColors, me.team) : 'blue';
     slot.maxAgeSec = maxAgeSec;
   }
 
@@ -2167,8 +2466,16 @@ class Dp3WebApp {
       this.mouseDown = false;
       this.mouse2Down = false;
       this.jumpQueued = false;
+      this.fireQueued = false;
       this.smokeLatch = false;
       this.cancelGrenadeCook();
+      this.chatHud.closeInput();
+      if (this.currentMap?.intermission?.origin) {
+        this.engine.setIntermissionCamera(
+          this.currentMap.intermission.origin,
+          this.currentMap.intermission.angles ?? [0, 0, 0],
+        );
+      }
       if (this.pointerLocked) {
         this.suppressLobbyOnPointerUnlock = true;
         document.exitPointerLock?.();
@@ -2177,13 +2484,15 @@ class Dp3WebApp {
       this.wasIntermissionVoteActive = false;
       this.suppressLobbyOnPointerUnlock = false;
       this.localVoteChoice = null;
+      this.scoreboardHud.updatePostMatchBoxscore(null);
+      this.engine.clearIntermissionCamera();
     }
 
     if (intermissionActive && !lobbyOpen && snap && vote) {
       this.intermissionVoteOverlayEl.classList.remove('hidden');
       const remMs = this.getRemainingVoteMs(vote, nowPerfMs);
       const remSec = Math.max(0, Math.ceil(remMs / 1000));
-      let digest = `${vote.reason}|${snap.scores[1]}-${snap.scores[2]}|${remSec}|${vote.winnerMap ?? ''}|${this.localVoteChoice ?? ''}|${vote.voterCount}/${vote.humanCount}|`;
+      let digest = `${vote.reason}|${getTeamScore(snap.scores, 1)}-${getTeamScore(snap.scores, 2)}-${getTeamScore(snap.scores, 3)}-${getTeamScore(snap.scores, 4)}|${remSec}|${vote.winnerMap ?? ''}|${this.localVoteChoice ?? ''}|${vote.voterCount}/${vote.humanCount}|${snap.mvpId ?? ''}|`;
       for (let i = 0; i < vote.candidates.length; i++) {
         const c = vote.candidates[i];
         digest += `${c.mapName}:${c.votes},`;
@@ -2191,9 +2500,14 @@ class Dp3WebApp {
       if (digest !== this.lastIntermissionDigest) {
         this.lastIntermissionDigest = digest;
         this.voteWinnerTitleEl.textContent = vote.reason || 'MATCH COMPLETE';
-        const t1Name = snap.teamColors[1].toUpperCase();
-        const t2Name = snap.teamColors[2].toUpperCase();
-        this.voteFinalScoreEl.textContent = `${t1Name} ${snap.scores[1]}  –  ${snap.scores[2]} ${t2Name}  ·  ${snap.mode.toUpperCase()}`;
+        const box = this.scoreboardHud.updatePostMatchBoxscore(this.buildScoreboardInput(snap));
+        if (box) {
+          this.voteFinalScoreEl.textContent = `${box.scoreline}  ·  ${snap.mode.toUpperCase()}`;
+        } else {
+          const t1Name = getTeamColor(snap.teamColors, 1).toUpperCase();
+          const t2Name = getTeamColor(snap.teamColors, 2).toUpperCase();
+          this.voteFinalScoreEl.textContent = `${t1Name} ${getTeamScore(snap.scores, 1)}  –  ${getTeamScore(snap.scores, 2)} ${t2Name}  ·  ${snap.mode.toUpperCase()}`;
+        }
         this.voteCountdownEl.textContent = vote.winnerMap
           ? `LOADING ${vote.winnerMap.toUpperCase()}...`
           : `NEXT MAP IN ${remSec}s`;
@@ -2438,18 +2752,22 @@ class Dp3WebApp {
         this.mouseDown = false;
         this.mouse2Down = false;
         this.jumpQueued = false;
+        this.fireQueued = false;
         this.smokeLatch = false;
         this.cancelGrenadeCook();
         if (
           this.suppressLobbyOnPointerUnlock ||
           this.isIntermissionVoteActive() ||
           this.dp2Console.isOpen() ||
+          this.chatHud.isTyping() ||
           this.demoStudio.isReplaying()
         ) {
           this.suppressLobbyOnPointerUnlock = false;
         } else {
+          this.lobbyMenu.setInMatch(true);
           this.lobbyEl.classList.remove('hidden');
           this.renderRoomsListIfDirty();
+          this.syncPauseTeamSwitchBar();
         }
       }
     });
@@ -2458,7 +2776,9 @@ class Dp3WebApp {
       this.mouseDown = false;
       this.mouse2Down = false;
       this.jumpQueued = false;
+      this.fireQueued = false;
       this.smokeLatch = false;
+      this.replayDragLooking = false;
       this.keys.clear();
       this.cancelGrenadeCook();
     });
@@ -2469,7 +2789,13 @@ class Dp3WebApp {
     });
 
     this.canvas.addEventListener('mousedown', (e) => {
-      if (this.dp2Console.isOpen() || this.demoStudio.isReplaying()) return;
+      if (this.dp2Console.isOpen() || this.chatHud.isTyping()) return;
+      if (this.demoStudio.isReplaying()) {
+        if (e.button === 0 && this.demoStudio.player.getState().povMode === 'free') {
+          this.replayDragLooking = true;
+        }
+        return;
+      }
       const inMatchCanvas = Boolean(
         this.joinedRoomId && this.lobbyEl.classList.contains('hidden') && !this.isIntermissionVoteActive(),
       );
@@ -2491,6 +2817,7 @@ class Dp3WebApp {
         }
         this.sound.unlock();
         this.mouseDown = true;
+        this.fireQueued = true;
       } else if (e.button === 2) {
         e.preventDefault();
         if (inMatchCanvas) {
@@ -2504,6 +2831,7 @@ class Dp3WebApp {
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) {
         this.mouseDown = false;
+        this.replayDragLooking = false;
       } else if (e.button === 2) {
         this.mouse2Down = false;
         if (!this.keys.has('Space')) {
@@ -2515,7 +2843,7 @@ class Dp3WebApp {
     // High-polling 1000Hz-8000Hz gaming mouse support via pointerrawupdate + getCoalescedEvents!
     if ('onpointerrawupdate' in window) {
       window.addEventListener('pointerrawupdate', (ev) => {
-        if (!this.pointerLocked || this.dp2Console.isOpen()) return;
+        if (!this.pointerLocked || this.dp2Console.isOpen() || this.chatHud.isTyping()) return;
         this.usingRawPointer = true;
         const pe = ev as PointerEvent;
         const coalesced = pe.getCoalescedEvents?.();
@@ -2534,7 +2862,15 @@ class Dp3WebApp {
     }
 
     window.addEventListener('mousemove', (e) => {
-      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen()) return;
+      if (this.demoStudio.isReplaying()) {
+        if (this.replayDragLooking && this.demoStudio.player.getState().povMode === 'free') {
+          this.replayFreeYaw -= e.movementX * this.mouseSensRad;
+          const nextP = this.replayFreePitch - e.movementY * this.mouseSensRad;
+          this.replayFreePitch = clampNum(nextP, -1.46, 1.46);
+        }
+        return;
+      }
+      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen() || this.chatHud.isTyping()) return;
       this.applyMouseDelta(e.movementX, e.movementY);
     });
 
@@ -2542,7 +2878,15 @@ class Dp3WebApp {
     window.addEventListener(
       'wheel',
       (e) => {
-        if (!this.pointerLocked || !this.joinedRoomId || this.dp2Console.isOpen() || this.demoStudio.isReplaying()) return;
+        if (
+          !this.pointerLocked ||
+          !this.joinedRoomId ||
+          this.dp2Console.isOpen() ||
+          this.chatHud.isTyping() ||
+          this.demoStudio.isReplaying()
+        ) {
+          return;
+        }
         e.preventDefault();
         if (e.deltaY > 0) {
           this.jumpQueued = true;
@@ -2562,7 +2906,19 @@ class Dp3WebApp {
 
     window.addEventListener('keydown', (e) => {
       if (this.dp2Console.isOpen()) return;
-      if (document.activeElement === this.nameInput) return;
+      if (this.chatHud.isTyping()) {
+        this.chatHud.handleKeyDown(e);
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (
+        activeEl === this.nameInput ||
+        activeEl instanceof HTMLInputElement ||
+        activeEl instanceof HTMLTextAreaElement ||
+        activeEl instanceof HTMLSelectElement
+      ) {
+        return;
+      }
       if (e.code === 'F7') {
         e.preventDefault();
         if (!e.repeat) {
@@ -2580,7 +2936,18 @@ class Dp3WebApp {
       if (this.captureStudio.handleKeyDown(e, this.canvas, this.loadedMapName || 'pbcup')) {
         return;
       }
-      if (this.demoStudio.isReplaying()) return;
+      if (this.demoStudio.isReplaying()) {
+        this.keys.add(e.code);
+        return;
+      }
+      if (
+        this.joinedRoomId &&
+        this.lobbyEl.classList.contains('hidden') &&
+        !this.isIntermissionVoteActive() &&
+        this.chatHud.handleKeyDown(e)
+      ) {
+        return;
+      }
       this.keys.add(e.code);
 
       if (e.code === 'Space') {
@@ -2626,13 +2993,21 @@ class Dp3WebApp {
         this.castCallvote(false);
       } else if (e.code === 'Tab') {
         e.preventDefault();
-        if (this.joinedRoomId) this.scoreboardEl.classList.remove('hidden');
+        if (this.joinedRoomId) {
+          this.scoreboardHud.setVisible(true);
+          if (this.latestSnap) {
+            this.scoreboardHud.update(this.buildScoreboardInput(this.latestSnap));
+          }
+        }
       } else if (e.code === 'KeyM' && this.joinedRoomId) {
         if (this.lobbyEl.classList.contains('hidden')) {
           this.cancelGrenadeCook();
+          this.chatHud.closeInput();
           document.exitPointerLock?.();
+          this.lobbyMenu.setInMatch(true);
           this.lobbyEl.classList.remove('hidden');
           this.renderRoomsListIfDirty();
+          this.syncPauseTeamSwitchBar();
         } else {
           this.lobbyEl.classList.add('hidden');
           if (!this.isIntermissionVoteActive()) {
@@ -2675,6 +3050,8 @@ class Dp3WebApp {
         e.preventDefault();
         const next = this.engine.togglePreset();
         this.settings.preset = next;
+        this.lowFpsAdvisor.reset();
+        this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
         this.syncVisualQualityPresets(next);
         this.syncPresetButtons(next);
         this.syncPresetHeaderLabel();
@@ -2685,6 +3062,8 @@ class Dp3WebApp {
         e.preventDefault();
         this.engine.toggleGtao();
         this.settings.preset = this.engine.preset;
+        this.lowFpsAdvisor.reset();
+        this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
         this.syncVisualQualityPresets(this.engine.preset);
         this.syncPresetButtons(this.engine.preset);
         this.syncPresetHeaderLabel();
@@ -2728,7 +3107,7 @@ class Dp3WebApp {
         this.pendingGrenadeThrow = true;
         this.pendingGrenadeCookMs = heldMs < 90 ? 0 : clampNum(Math.round(heldMs), 0, GRENADE_MAX_COOK_MS);
       } else if (e.code === 'Tab') {
-        this.scoreboardEl.classList.add('hidden');
+        this.scoreboardHud.setVisible(false);
       }
     });
   }
@@ -2757,9 +3136,29 @@ class Dp3WebApp {
     this.sound.playHitConfirm(true);
   }
 
-  private async ensureMapLoaded(mapName: string, source: 'bsp' | 'builtin'): Promise<void> {
+  private ensureMapLoaded(mapName: string, source: 'bsp' | 'builtin'): Promise<void> {
+    if (this.loadedMapName === mapName && this.currentMap && !this.mapLoadPromise) {
+      return Promise.resolve();
+    }
+    if (this.mapLoadTarget === mapName && this.mapLoadPromise) {
+      return this.mapLoadPromise;
+    }
+    this.mapLoadTarget = mapName;
+    const p = this.loadMapInternal(mapName, source).finally(() => {
+      if (this.mapLoadPromise === p) {
+        this.mapLoadPromise = null;
+        this.mapLoadTarget = '';
+      }
+    });
+    this.mapLoadPromise = p;
+    return p;
+  }
+
+  private async loadMapInternal(mapName: string, source: 'bsp' | 'builtin'): Promise<void> {
     if (this.loadedMapName === mapName && this.currentMap) return;
     this.loadedMapName = mapName;
+    this.lowFpsAdvisor.reset();
+    this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
     const tStart = performance.now();
     this.statusLine.textContent = `Streaming ${mapName} into WebGPU PBR pipeline...`;
 
@@ -2824,6 +3223,10 @@ class Dp3WebApp {
     this.vfx.setMap(mapData, builtAtlas);
     this.vfx.setSmokeActorIrradiance(built.actorIrradiance ?? null);
     this.pickups.setMap(mapData, this.currentCollider);
+    this.droppedGear.setMap(mapData, this.currentCollider);
+    this.worldEntities.bindBspScene(built, mapData);
+    void this.worldEntities.loadMapProps(mapData);
+    this.engine.clearIntermissionCamera();
     this.syncVisualQualityPresets(this.engine.preset);
     this.lobbyDirector.reset();
     this.mapGroup = built.group;
@@ -2833,6 +3236,8 @@ class Dp3WebApp {
     this.sound.setMapAmbience(mapData.name, entText);
 
     const firstFrameMs = Math.round(performance.now() - tStart);
+    this.lowFpsAdvisor.reset();
+    this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
     this.statusLine.textContent = `${mapData.title} live in ${firstFrameMs}ms (${built.drawCalls} draw calls) — streaming HD PBR...`;
 
     // Stream 6-face DP3 skybox & HD Worker PBR textures concurrently in background (0ms frame stall!)
@@ -3016,13 +3421,22 @@ class Dp3WebApp {
     this.prevProjIds = this.currProjIds;
     this.currProjIds = swapSet;
 
+    this.worldEntities.processShatterEvents(snap.shatterEvents);
+
     // Reconcile local player prediction cleanly against authoritative 64Hz server (ZERO alloc!)
     if (mySnap && this.currentCollider) {
-      const myTeamColor = snap.teamColors[mySnap.team];
+      const myTeamColor = getTeamColor(snap.teamColors, mySnap.team);
       if (myTeamColor !== this.fpTeamColor) {
         this.fpTeamColor = myTeamColor;
         this.fpRig.setTeamColor?.(myTeamColor);
       }
+
+      const swapMs = mySnap.co2SwappingMs ?? 0;
+      if (swapMs > 0 && this.prevCo2SwappingMs <= 0) {
+        this.fpRig.triggerCo2Swap?.(mySnap.co2Size, swapMs);
+      }
+      this.prevCo2SwappingMs = swapMs;
+      this.fpRig.setNoAir?.(Boolean(mySnap.noAir));
 
       if (this.lastRoundNumber > 0 && snap.roundNumber !== this.lastRoundNumber) {
         this.needsSpawnYawSync = true;
@@ -3220,12 +3634,17 @@ class Dp3WebApp {
       const p = snap.players[i];
       if (p.id === this.playerId) continue;
       this.seenRemoteIds.add(p.id);
-      const teamColor = snap.teamColors[p.team];
+      const teamColor = getTeamColor(snap.teamColors, p.team);
+      const elimPose: EliminatedPose = p.eliminatedPose ?? 'none';
+      const isSpec = Boolean(p.isSpectator);
       let rem = this.remotes.get(p.id);
       if (!rem) {
         const rig = createThirdPersonPlayerRig(teamColor);
         rig.setActiveMarker?.(p.marker);
         rig.setAlive?.(p.alive);
+        if (!p.alive && elimPose !== 'none') {
+          rig.setEliminatedPose?.(elimPose);
+        }
         this.engine.scene.add(rig.root);
         const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
         for (let k = 0; k < REMOTE_RING_CAP; k++) {
@@ -3241,6 +3660,8 @@ class Dp3WebApp {
           onGround: p.onGround ?? true,
           crouchSliding: p.crouchSliding ?? false,
           alive: p.alive,
+          isSpectator: isSpec,
+          eliminatedPose: elimPose,
           stride: 0,
           stepAccum: 0,
           team: p.team,
@@ -3271,6 +3692,11 @@ class Dp3WebApp {
         if (p.alive !== rem.alive) {
           rem.rig.setAlive?.(p.alive);
         }
+        if (elimPose !== rem.eliminatedPose) {
+          rem.eliminatedPose = elimPose;
+          rem.rig.setEliminatedPose?.(elimPose);
+        }
+        rem.isSpectator = isSpec;
         rem.ducked = p.ducked;
         rem.onGround = p.onGround ?? true;
         rem.crouchSliding = p.crouchSliding ?? false;
@@ -3293,7 +3719,7 @@ class Dp3WebApp {
         for (let fi = 0; fi < snap.flags.length; fi++) {
           const fl = snap.flags[fi];
           if (fl.id === p.carryingFlagId || fl.carrierId === p.id) {
-            carriedColor = fl.team !== 0 ? snap.teamColors[fl.team] : 'yellow';
+            carriedColor = fl.team !== 0 ? getTeamColor(snap.teamColors, fl.team) : 'yellow';
             break;
           }
         }
@@ -3314,7 +3740,7 @@ class Dp3WebApp {
       const fl = snap.flags[i];
       let mesh = this.flagMeshes.get(fl.id);
       if (!mesh) {
-        const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[snap.teamColors[fl.team]];
+        const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[getTeamColor(snap.teamColors, fl.team)];
         mesh = createWorldFlagMesh(hex);
         this.engine.scene.add(mesh);
         this.flagMeshes.set(fl.id, mesh);
@@ -3323,6 +3749,9 @@ class Dp3WebApp {
       q2ToThreeInto(fl.origin, mesh.position);
     }
     this.syncFlagBaseStatesFromSnap(snap, mySnap);
+    if (!this.lobbyEl.classList.contains('hidden')) {
+      this.syncPauseTeamSwitchBar();
+    }
   }
 
   private updateHud(snap: WorldSnapshot, me: PlayerSnapshot): void {
@@ -3338,16 +3767,13 @@ class Dp3WebApp {
     const hasChaseTarget = spectating && (me.spectateMode === 'free' || this.resolveChaseTarget(snap, me) !== null);
     const matchOver = Boolean(snap.matchOver);
 
+    // Sync authentic original-DP2 HUD widgets (2/4-team scores, match clock, alive counters, goggle badge, pre-round countdown, CO2 spares & NO AIR)
+    this.dp2Hud.updateFromSnapshot(snap, me);
+
     // Dirty-guard core HUD text nodes so 64Hz ticks don't force layout thrash!
-    const hudDigest = `${snap.scores[1]}:${snap.scores[2]}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}:${this.net.rttMs}`;
+    const hudDigest = `${getTeamScore(snap.scores, 1)}:${getTeamScore(snap.scores, 2)}:${getTeamScore(snap.scores, 3)}:${getTeamScore(snap.scores, 4)}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.hopperMax}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}:${this.net.rttMs}`;
     if (hudDigest !== this.lastHudDigest) {
       this.lastHudDigest = hudDigest;
-      this.t1Label.textContent = snap.teamColors[1].toUpperCase();
-      this.t1Label.style.color = TEAM_CSS[snap.teamColors[1]];
-      this.t2Label.textContent = snap.teamColors[2].toUpperCase();
-      this.t2Label.style.color = TEAM_CSS[snap.teamColors[2]];
-      this.t1Score.textContent = String(snap.scores[1]);
-      this.t2Score.textContent = String(snap.scores[2]);
       this.modeBadge.textContent =
         snap.mode === 'ctf'
           ? 'CTF'
@@ -3437,51 +3863,41 @@ class Dp3WebApp {
     }
     if (kfDigest !== this.lastKillfeedDigest) {
       this.lastKillfeedDigest = kfDigest;
-      this.killfeedEl.innerHTML = '';
+      this.killfeedEl.textContent = '';
       for (let i = kStart; i < kLen; i++) {
         const k = snap.kills[i];
         const div = document.createElement('div');
         div.className = 'kill-item';
-        const weaponTag =
-          k.cause === 'grenade'
-            ? '<span style="color:#38bdf8">[GRENADE]</span>'
-            : `[${k.marker}]`;
-        div.innerHTML = `<span style="color:${TEAM_CSS[snap.teamColors[k.killerTeam]]}">${k.killerName}</span> ${weaponTag} <span style="color:${TEAM_CSS[snap.teamColors[k.victimTeam]]}">${k.victimName}</span>`;
+
+        const killerSpan = document.createElement('span');
+        killerSpan.style.color = TEAM_CSS[getTeamColor(snap.teamColors, k.killerTeam)];
+        killerSpan.textContent = k.killerName;
+
+        const weaponSpan = document.createElement('span');
+        if (k.cause === 'grenade') {
+          weaponSpan.style.color = '#38bdf8';
+          weaponSpan.textContent = ' [GRENADE] ';
+        } else {
+          weaponSpan.textContent = ` [${k.marker}] `;
+        }
+
+        const victimSpan = document.createElement('span');
+        victimSpan.style.color = TEAM_CSS[getTeamColor(snap.teamColors, k.victimTeam)];
+        victimSpan.textContent = k.victimName;
+
+        div.appendChild(killerSpan);
+        div.appendChild(weaponSpan);
+        div.appendChild(victimSpan);
         this.killfeedEl.appendChild(div);
       }
     }
 
-    if (!this.scoreboardEl.classList.contains('hidden')) {
-      let sbDigest = `${snap.mapName}:${snap.scores[1]}:${snap.scores[2]}:`;
-      for (let i = 0; i < snap.players.length; i++) {
-        const p = snap.players[i];
-        sbDigest += `${p.id}:${p.team}:${p.kills}:${p.deaths}:${p.captures}:${p.pingMs}|`;
-      }
-      if (sbDigest !== this.lastScoreboardDigest) {
-        this.lastScoreboardDigest = sbDigest;
-        this.sbTitleEl.textContent = `${snap.mapTitle} (${snap.mapName})`;
-        this.sbMetaEl.textContent = `${humans} Humans · ${bots} Bots · ${this.engine.backendLabel} · ${this.net.binaryActive ? '64Hz Binary' : 'JSON'}`;
-        for (const team of [1, 2] as const) {
-          const head = this.sbTeamHeadEls[team];
-          head.textContent = `${snap.teamColors[team].toUpperCase()} — SCORE ${snap.scores[team]}`;
-          head.style.color = TEAM_CSS[snap.teamColors[team]];
-          const rows = this.sbTeamRowEls[team];
-          rows.innerHTML = '';
-          const list = snap.players
-            .filter((p) => p.team === team)
-            .sort((a, b) => b.kills + b.captures * 3 - (a.kills + a.captures * 3));
-          for (const p of list) {
-            const r = document.createElement('div');
-            r.className = `sb-row${p.id === this.playerId ? ' me' : ''}`;
-            r.innerHTML = `<span>${p.name}</span><span>${p.kills}K</span><span>${p.deaths}D</span><span>${p.captures}C</span><span>${p.isBot ? 'BOT' : `${p.pingMs}ms`}</span>`;
-            rows.appendChild(r);
-          }
-        }
-      }
+    if (this.scoreboardHud.isVisible()) {
+      this.scoreboardHud.update(this.buildScoreboardInput(snap));
     }
   }
 
-  private sampleInputIntoPool(): PlayerInputPacket {
+  private sampleInputIntoPool(substepIndex = 0): PlayerInputPacket {
     const slotIdx = (this.inputRingHead + this.inputRingCount) & (INPUT_POOL_CAP - 1);
     if (this.inputRingCount < INPUT_POOL_CAP) {
       this.inputRingCount++;
@@ -3496,6 +3912,19 @@ class Dp3WebApp {
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) right += 1;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) right -= 1;
 
+    // Consume edge-triggered jump/fire/grenade/smoke latches strictly on substep 0 (60Hz 2-tick safe!)
+    if (substepIndex === 0) {
+      this.substepLatches.jumpLatched = this.jumpQueued;
+      this.substepLatches.fireLatched = this.fireQueued;
+      this.substepLatches.grenadeLatched = this.pendingGrenadeThrow;
+      this.substepLatches.smokeLatched = this.smokeLatch;
+      this.jumpQueued = false;
+      this.fireQueued = false;
+      this.pendingGrenadeThrow = false;
+      this.smokeLatch = false;
+    }
+    const edge = consumeSubstepEdgeLatches(this.substepLatches, substepIndex);
+
     const pkt = this.inputPool[slotIdx];
     pkt.seq = ++this.inputSeq;
     pkt.dtMs = Math.round(SIM_DT * 1000);
@@ -3504,35 +3933,32 @@ class Dp3WebApp {
     pkt.yaw = this.yaw;
     pkt.pitch = this.pitch;
 
-    // Jump edge-latch: rapid <15.6ms Space/Mouse2/MWheelDown taps NEVER get dropped!
+    // Jump edge-latch: rapid <15.6ms Space/Mouse2/MWheelDown taps NEVER get dropped or double-fired!
     const jumpHeldNow = this.keys.has('Space') || this.mouse2Down;
     let jumpCmd = false;
-    if (this.lastSentJump && this.jumpReleasedSinceTick && this.jumpQueued) {
+    if (this.lastSentJump && this.jumpReleasedSinceTick && edge.jumpLatched) {
       jumpCmd = false;
       this.jumpReleasedSinceTick = false;
     } else {
-      jumpCmd = jumpHeldNow || this.jumpQueued;
-      this.jumpQueued = false;
+      jumpCmd = jumpHeldNow || edge.jumpLatched;
       this.jumpReleasedSinceTick = false;
     }
     this.lastSentJump = jumpCmd;
     pkt.jump = jumpCmd;
 
     pkt.crouch = this.keys.has('ControlLeft') || this.keys.has('KeyC') || this.keys.has('ShiftLeft');
-    pkt.fire = this.mouseDown && this.pointerLocked;
+    pkt.fire = (this.mouseDown || edge.fireLatched) && this.pointerLocked;
     pkt.marker = this.activeMarker;
-    pkt.throwGrenade = this.pendingGrenadeThrow;
-    pkt.grenadeCookMs = this.pendingGrenadeThrow ? this.pendingGrenadeCookMs : 0;
-    if (this.pendingGrenadeThrow) {
-      this.pendingGrenadeThrow = false;
+    pkt.throwGrenade = edge.grenadeLatched;
+    pkt.grenadeCookMs = edge.grenadeLatched ? this.pendingGrenadeCookMs : 0;
+    if (edge.grenadeLatched) {
       this.pendingGrenadeCookMs = 0;
       if (this.localGrenadeEstimate > 0) {
         this.localGrenadeEstimate--;
       }
     }
-    pkt.throwSmoke = this.smokeLatch;
-    if (this.smokeLatch) {
-      this.smokeLatch = false;
+    pkt.throwSmoke = edge.smokeLatched;
+    if (edge.smokeLatched) {
       if (this.localSmokeEstimate > 0) {
         this.localSmokeEstimate--;
       }
@@ -3541,6 +3967,7 @@ class Dp3WebApp {
   }
 
   private updatePerfTelemetry(nowPerfMs: number, frameMs: number): void {
+    const nativeHz = this.hzDetector.pushFrameMs(frameMs);
     this.frameTimesMs[this.frameRingIdx] = frameMs;
     this.frameRingIdx = (this.frameRingIdx + 1) & 255;
     if (this.frameRingFilled < 256) this.frameRingFilled++;
@@ -3552,7 +3979,7 @@ class Dp3WebApp {
       nowPerfMs - this.lastSparklineDrawMs >= 33
     ) {
       this.lastSparklineDrawMs = nowPerfMs;
-      this.sparkline.draw(this.frameTimesMs, this.frameRingIdx, this.frameRingFilled, this.lastP99Ms);
+      this.sparkline.draw(this.frameTimesMs, this.frameRingIdx, this.frameRingFilled, this.lastP99Ms, nativeHz);
     }
 
     // Update numeric HUD readout at ~4Hz so figures stay sharp & readable
@@ -3579,9 +4006,21 @@ class Dp3WebApp {
     const netTag = `${netHz} ${this.net.binaryActive ? 'BIN' : 'JSON'}`;
     const mapLabel = this.latestSnap?.mapName || this.loadedMapName || 'pbcup';
 
-    this.perfChip.textContent = `${this.engine.backendLabel} • ${fps} FPS • 1%L ${onePctLow} • p99 ${p99Ms.toFixed(1)}ms`;
+    this.perfChip.textContent = formatPerfChipText(this.engine.backendLabel, fps, onePctLow, p99Ms, nativeHz);
     this.mapChip.textContent = `${mapLabel} • ${netTag} • ${this.net.netKbps.toFixed(0)}KB/s • ${this.net.rttMs}ms • ${calls}c`;
     this.frametimeModeEl.textContent = this.getModeTag();
+
+    if (
+      nowPerfMs >= this.lowFpsGraceUntilPerfMs &&
+      this.joinedRoomId &&
+      this.lobbyEl.classList.contains('hidden') &&
+      !this.demoStudio.isReplaying()
+    ) {
+      const tip = this.lowFpsAdvisor.update(0.25, fps, nativeHz, this.engine.preset);
+      if (tip) {
+        this.showStudioToast(tip, 4200);
+      }
+    }
   }
 
   private updateDynamicCrosshair(dtSec: number, speed2d: number): void {
@@ -3606,13 +4045,14 @@ class Dp3WebApp {
     if (snap) {
       if (snap.mapName && snap.mapName !== this.loadedMapName) {
         const cat = this.catalog.find((m) => m.name === snap.mapName);
-        void this.ensureMapLoaded(snap.mapName, cat?.source ?? 'builtin');
+        const source = cat?.source ?? (snap.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
+        void this.ensureMapLoaded(snap.mapName, source);
       }
 
       const st = this.demoStudio.player.getState();
       const povMode: ReplayPovMode = st.povMode;
       let povPlayer: PlayerSnapshot | null = null;
-      if (povMode === 'first_person' && st.povPlayerId) {
+      if (st.povPlayerId) {
         for (let i = 0; i < snap.players.length; i++) {
           if (snap.players[i].id === st.povPlayerId) {
             povPlayer = snap.players[i];
@@ -3620,12 +4060,34 @@ class Dp3WebApp {
           }
         }
       }
+      if (!povPlayer && snap.players.length > 0) {
+        for (let i = 0; i < snap.players.length; i++) {
+          if (snap.players[i].alive) {
+            povPlayer = snap.players[i];
+            break;
+          }
+        }
+      }
 
-      if (povPlayer && povPlayer.alive) {
+      this.dp2Hud.updateFromSnapshot(snap, povPlayer ?? null);
+      if (snap.splats && snap.splats.length > 0) {
+        for (let i = 0; i < snap.splats.length; i++) {
+          this.vfx.addSplat(snap.splats[i]);
+        }
+      }
+      this.worldEntities.processShatterEvents(snap.shatterEvents);
+
+      let hidePovId: string | null = null;
+      if (povMode === 'first_person' && povPlayer && povPlayer.alive) {
+        this.replayFreeCamInitialized = false;
+        hidePovId = povPlayer.id;
         const eyeZ = povPlayer.origin[2] + (povPlayer.ducked ? DUCK_EYE_Z : STAND_EYE_Z);
         TMP_Q2[0] = povPlayer.origin[0];
         TMP_Q2[1] = povPlayer.origin[1];
         TMP_Q2[2] = eyeZ;
+        this.lastCameraQ2[0] = TMP_Q2[0];
+        this.lastCameraQ2[1] = TMP_Q2[1];
+        this.lastCameraQ2[2] = TMP_Q2[2];
         q2ToThreeInto(TMP_Q2, TMP_EYE);
         const cp = Math.cos(povPlayer.pitch);
         const sp = Math.sin(povPlayer.pitch);
@@ -3640,23 +4102,161 @@ class Dp3WebApp {
         this.sound.updateListener(TMP_EYE, TMP_FWD, TMP_UP);
         this.fpRig.root.visible = false;
         this.dp2Console.crosshair.setVisible(true);
-      } else {
+      } else if (povMode === 'third_person' && povPlayer && povPlayer.alive) {
+        this.replayFreeCamInitialized = false;
         this.fpRig.root.visible = false;
         this.dp2Console.crosshair.setVisible(false);
         this.engine.setFov(this.settings.fov);
-        this.lobbyDirector.update(
-          dtSec,
-          snap,
-          this.currentMap,
-          this.currentCollider,
-          TMP_CAM,
-          TMP_LOOK,
-        );
+        const eyeZ = povPlayer.origin[2] + (povPlayer.ducked ? DUCK_EYE_Z : STAND_EYE_Z);
+        const cy = Math.cos(povPlayer.yaw);
+        const sy = Math.sin(povPlayer.yaw);
+        const cp = Math.cos(povPlayer.pitch);
+        const sp = Math.sin(povPlayer.pitch);
+        const rx = sy;
+        const ry = -cy;
+        // Slight upward shoulder anchor keeps camera clear of low cover & spawn planks
+        TMP_SPEC_TARGET_Q2[0] = povPlayer.origin[0];
+        TMP_SPEC_TARGET_Q2[1] = povPlayer.origin[1];
+        TMP_SPEC_TARGET_Q2[2] = eyeZ + 6;
+        TMP_SPEC_DESIRED_Q2[0] = povPlayer.origin[0] - cy * 92 + rx * 6;
+        TMP_SPEC_DESIRED_Q2[1] = povPlayer.origin[1] - sy * 92 + ry * 6;
+        TMP_SPEC_DESIRED_Q2[2] = eyeZ + 38;
+        if (this.currentCollider) {
+          // Trace center arm plus ±10u shoulder whiskers and clamp with 12u wall pull-in margin
+          const tr = this.currentCollider.traceRayInto(
+            TMP_SPEC_TARGET_Q2,
+            TMP_SPEC_DESIRED_Q2,
+            MASK_SHOT,
+            TMP_TRACE,
+          );
+          if (tr.startsolid) {
+            TMP_SPEC_CAM_Q2[0] = povPlayer.origin[0];
+            TMP_SPEC_CAM_Q2[1] = povPlayer.origin[1];
+            TMP_SPEC_CAM_Q2[2] = eyeZ;
+          } else {
+            let minFrac = tr.hit ? tr.fraction : 1;
+            let hitNx = tr.hit ? tr.planeNormal[0] : 0;
+            let hitNy = tr.hit ? tr.planeNormal[1] : 0;
+            let hitNz = tr.hit ? tr.planeNormal[2] : 0;
+            for (const side of [-10, 10]) {
+              TMP_EYE_Q2[0] = TMP_SPEC_TARGET_Q2[0] + rx * side;
+              TMP_EYE_Q2[1] = TMP_SPEC_TARGET_Q2[1] + ry * side;
+              TMP_EYE_Q2[2] = TMP_SPEC_TARGET_Q2[2];
+              TMP_AIM_END_Q2[0] = TMP_SPEC_DESIRED_Q2[0] + rx * side;
+              TMP_AIM_END_Q2[1] = TMP_SPEC_DESIRED_Q2[1] + ry * side;
+              TMP_AIM_END_Q2[2] = TMP_SPEC_DESIRED_Q2[2];
+              const wTr = this.currentCollider.traceRayInto(
+                TMP_EYE_Q2,
+                TMP_AIM_END_Q2,
+                MASK_SHOT,
+                TMP_TRACE,
+              );
+              if (wTr.hit && !wTr.startsolid && wTr.fraction < minFrac) {
+                minFrac = wTr.fraction;
+                hitNx = wTr.planeNormal[0];
+                hitNy = wTr.planeNormal[1];
+                hitNz = wTr.planeNormal[2];
+              }
+            }
+            if (minFrac < 1) {
+              const dx = TMP_SPEC_DESIRED_Q2[0] - TMP_SPEC_TARGET_Q2[0];
+              const dy = TMP_SPEC_DESIRED_Q2[1] - TMP_SPEC_TARGET_Q2[1];
+              const dz = TMP_SPEC_DESIRED_Q2[2] - TMP_SPEC_TARGET_Q2[2];
+              const dist = Math.hypot(dx, dy, dz) || 1;
+              const safeDist = Math.max(10, minFrac * dist - 12);
+              const frac = Math.min(1, safeDist / dist);
+              TMP_SPEC_CAM_Q2[0] = TMP_SPEC_TARGET_Q2[0] + dx * frac + hitNx * 4;
+              TMP_SPEC_CAM_Q2[1] = TMP_SPEC_TARGET_Q2[1] + dy * frac + hitNy * 4;
+              TMP_SPEC_CAM_Q2[2] = TMP_SPEC_TARGET_Q2[2] + dz * frac + hitNz * 4;
+            } else {
+              TMP_SPEC_CAM_Q2[0] = TMP_SPEC_DESIRED_Q2[0];
+              TMP_SPEC_CAM_Q2[1] = TMP_SPEC_DESIRED_Q2[1];
+              TMP_SPEC_CAM_Q2[2] = TMP_SPEC_DESIRED_Q2[2];
+            }
+          }
+        } else {
+          TMP_SPEC_CAM_Q2[0] = TMP_SPEC_DESIRED_Q2[0];
+          TMP_SPEC_CAM_Q2[1] = TMP_SPEC_DESIRED_Q2[1];
+          TMP_SPEC_CAM_Q2[2] = TMP_SPEC_DESIRED_Q2[2];
+        }
+        this.lastCameraQ2[0] = TMP_SPEC_CAM_Q2[0];
+        this.lastCameraQ2[1] = TMP_SPEC_CAM_Q2[1];
+        this.lastCameraQ2[2] = TMP_SPEC_CAM_Q2[2];
+        TMP_SPEC_LOOK_Q2[0] = povPlayer.origin[0] + cp * cy * 96;
+        TMP_SPEC_LOOK_Q2[1] = povPlayer.origin[1] + cp * sy * 96;
+        TMP_SPEC_LOOK_Q2[2] = eyeZ + sp * 64;
+        q2ToThreeInto(TMP_SPEC_CAM_Q2, TMP_CAM);
+        q2ToThreeInto(TMP_SPEC_LOOK_Q2, TMP_LOOK);
         this.engine.camera.up.set(0, 1, 0);
         this.engine.camera.position.copy(TMP_CAM);
         this.engine.camera.lookAt(TMP_LOOK);
         TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
         this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+      } else {
+        this.fpRig.root.visible = false;
+        this.dp2Console.crosshair.setVisible(false);
+        this.engine.setFov(this.settings.fov);
+        let fwdInput = 0;
+        let rightInput = 0;
+        let upInput = 0;
+        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fwdInput += 1;
+        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwdInput -= 1;
+        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rightInput += 1;
+        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
+        if (this.keys.has('KeyE')) upInput += 1;
+        if (this.keys.has('ControlLeft') || this.keys.has('KeyC')) upInput -= 1;
+
+        const manualFly = fwdInput !== 0 || rightInput !== 0 || upInput !== 0 || this.replayDragLooking;
+        if (manualFly || this.replayFreeCamInitialized) {
+          if (!this.replayFreeCamInitialized) {
+            this.replayFreeCamInitialized = true;
+            if (povPlayer) {
+              this.replayFreeCamQ2[0] = povPlayer.origin[0];
+              this.replayFreeCamQ2[1] = povPlayer.origin[1];
+              this.replayFreeCamQ2[2] = povPlayer.origin[2] + 96;
+              this.replayFreeYaw = povPlayer.yaw;
+              this.replayFreePitch = -0.22;
+            } else {
+              this.replayFreeCamQ2[0] = this.lastCameraQ2[0];
+              this.replayFreeCamQ2[1] = this.lastCameraQ2[1];
+              this.replayFreeCamQ2[2] = this.lastCameraQ2[2];
+            }
+          }
+          const cp = Math.cos(this.replayFreePitch);
+          const sp = Math.sin(this.replayFreePitch);
+          const cy = Math.cos(this.replayFreeYaw);
+          const sy = Math.sin(this.replayFreeYaw);
+          const fx = cp * cy;
+          const fy = cp * sy;
+          const fz = sp;
+          const rx = sy;
+          const ry = -cy;
+          const step = (this.keys.has('ShiftLeft') ? 760 : 460) * dtSec;
+          this.replayFreeCamQ2[0] += (fx * fwdInput + rx * rightInput) * step;
+          this.replayFreeCamQ2[1] += (fy * fwdInput + ry * rightInput) * step;
+          this.replayFreeCamQ2[2] += (fz * fwdInput + upInput) * step;
+          q2ToThreeInto(this.replayFreeCamQ2, TMP_CAM);
+          TMP_FWD.set(fx, fz, -fy);
+          TMP_LOOK.copy(TMP_CAM).add(TMP_FWD);
+          this.engine.camera.up.set(0, 1, 0);
+          this.engine.camera.position.copy(TMP_CAM);
+          this.engine.camera.lookAt(TMP_LOOK);
+          this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+        } else {
+          this.lobbyDirector.update(
+            dtSec,
+            snap,
+            this.currentMap,
+            this.currentCollider,
+            TMP_CAM,
+            TMP_LOOK,
+          );
+          this.engine.camera.up.set(0, 1, 0);
+          this.engine.camera.position.copy(TMP_CAM);
+          this.engine.camera.lookAt(TMP_LOOK);
+          TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
+          this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+        }
       }
 
       // Sync replay players into 3P rigs (hiding active 1P POV player)
@@ -3665,12 +4265,16 @@ class Dp3WebApp {
       for (let i = 0; i < snap.players.length; i++) {
         const p = snap.players[i];
         this.seenRemoteIds.add(p.id);
-        const teamColor = snap.teamColors[p.team];
+        const teamColor = getTeamColor(snap.teamColors, p.team);
+        const elimPose: EliminatedPose = p.eliminatedPose ?? 'none';
         let rem = this.remotes.get(p.id);
         if (!rem) {
           const rig = createThirdPersonPlayerRig(teamColor);
           rig.setActiveMarker?.(p.marker);
           rig.setAlive?.(p.alive);
+          if (!p.alive && elimPose !== 'none') {
+            rig.setEliminatedPose?.(elimPose);
+          }
           this.engine.scene.add(rig.root);
           const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
           for (let k = 0; k < REMOTE_RING_CAP; k++) {
@@ -3686,6 +4290,8 @@ class Dp3WebApp {
             onGround: p.onGround ?? true,
             crouchSliding: p.crouchSliding ?? false,
             alive: p.alive,
+            isSpectator: Boolean(p.isSpectator),
+            eliminatedPose: elimPose,
             stride: 0,
             stepAccum: 0,
             team: p.team,
@@ -3700,17 +4306,39 @@ class Dp3WebApp {
             poseExtra: { velocity: poseVel, onGround: p.onGround ?? true, marker: p.marker, alive: p.alive, dt: dtSec },
           };
           this.remotes.set(p.id, rem);
+        } else {
+          if (rem.team !== p.team) {
+            rem.team = p.team;
+            rem.rig.setTeamColor(teamColor);
+          }
+          if (rem.marker !== p.marker) {
+            rem.marker = p.marker;
+            rem.rig.setActiveMarker?.(p.marker);
+          }
+          if (rem.alive !== p.alive) {
+            rem.alive = p.alive;
+            rem.rig.setAlive?.(p.alive);
+          }
+          if (rem.eliminatedPose !== elimPose) {
+            rem.eliminatedPose = elimPose;
+            rem.rig.setEliminatedPose?.(elimPose);
+          }
         }
-        const hideRig = Boolean(povPlayer && p.id === povPlayer.id);
-        rem.rig.root.visible = p.alive && !hideRig;
-        if (p.alive) {
+        const hideRig = Boolean(hidePovId && p.id === hidePovId) || Boolean(p.isSpectator);
+        const showPose = (p.alive || elimPose !== 'none') && !hideRig;
+        rem.rig.root.visible = showPose;
+        if (showPose) {
           TMP_Q2[0] = p.origin[0];
           TMP_Q2[1] = p.origin[1];
           TMP_Q2[2] = p.origin[2];
           q2ToThreeInto(TMP_Q2, TMP_POS);
           rem.rig.root.position.copy(TMP_POS);
           rem.rig.root.rotation.y = p.yaw - Math.PI / 2;
-          if (!hideRig && shadowCount < 24) {
+          const stepDist = Math.hypot(p.origin[0] - rem.lastX, p.origin[1] - rem.lastY);
+          rem.lastX = p.origin[0];
+          rem.lastY = p.origin[1];
+          if (p.alive && stepDist > 0.15) rem.stride += dtSec * 11;
+          if (shadowCount < 24) {
             const so = shadowCount * 3;
             SHADOW_POS_BUF[so] = TMP_POS.x;
             SHADOW_POS_BUF[so + 1] = TMP_POS.y;
@@ -3739,7 +4367,7 @@ class Dp3WebApp {
         const fl = snap.flags[i];
         let mesh = this.flagMeshes.get(fl.id);
         if (!mesh) {
-          const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[snap.teamColors[fl.team]];
+          const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[getTeamColor(snap.teamColors, fl.team)];
           mesh = createWorldFlagMesh(hex);
           this.engine.scene.add(mesh);
           this.flagMeshes.set(fl.id, mesh);
@@ -3753,6 +4381,10 @@ class Dp3WebApp {
       }
       this.syncFlagBaseStatesFromSnap(snap, povPlayer ?? undefined);
       this.worldScene?.updatePlats(snap.plats);
+      this.worldEntities.syncDoors(snap.doors, dtSec);
+      this.worldEntities.syncBreakables(snap.breakables, dtSec);
+      this.droppedGear.syncDrops(snap.droppedItems, dtSec);
+      this.droppedGear.syncEliminationMarkers(snap.players, dtSec, snap.teamColors);
       this.pickups.update(dtSec, snap.pickupMask, snap.teamColors);
       this.vfx.updateBalls(snap.projectiles, 0);
       this.vfx.updateSmokeClouds(snap.smokeClouds, dtSec, this.engine.camera.position);
@@ -3855,8 +4487,9 @@ class Dp3WebApp {
       this.updateGrenadeCookHud(nowPerfMs);
       const physicsCfg = PHYSICS_PRESETS[this.roomSettings.physicsPreset];
 
-      this.simAccumulator += dtSec;
-      while (this.simAccumulator >= SIM_DT) {
+      const stepPlan = planFixedSubsteps(this.simAccumulator, dtSec, SIM_DT);
+      this.simAccumulator = stepPlan.nextAccumulatorSec;
+      for (let stepIdx = 0; stepIdx < stepPlan.steps; stepIdx++) {
         this.prevLocalOrigin[0] = this.localPmove.origin[0];
         this.prevLocalOrigin[1] = this.localPmove.origin[1];
         this.prevLocalOrigin[2] = this.localPmove.origin[2];
@@ -3867,7 +4500,7 @@ class Dp3WebApp {
         const prevX = this.localPmove.origin[0];
         const prevY = this.localPmove.origin[1];
 
-        const pkt = this.sampleInputIntoPool();
+        const pkt = this.sampleInputIntoPool(stepIdx);
         stepPmove(this.currentCollider, this.localPmove, pkt, SIM_DT, physicsCfg);
         this.net.sendInput(pkt);
 
@@ -3917,18 +4550,16 @@ class Dp3WebApp {
         if (pkt.fire && nowPerfMs >= this.localNextShotFeedbackMs) {
           this.spawnLocalPredictedBall(me, nowPerfMs);
         }
-
-        this.simAccumulator -= SIM_DT;
       }
 
-      // 85ms IIR stair camera damping (authentic DP2 cl_pred.c:315-325, silky smooth at 180Hz-360Hz!)
+      // 85ms IIR stair camera damping (authentic DP2 cl_pred.c:315-325, silky smooth at 60Hz-360Hz!)
       if (this.predictedStep !== 0) {
         this.predictedStep *= Math.exp(-dtSec / 0.085);
         if (Math.abs(this.predictedStep) < 0.05) this.predictedStep = 0;
       }
 
-      // Smooth sub-tick interpolation between 64Hz ticks -> silky 180Hz-360Hz butter!
-      const alpha = Math.max(0, Math.min(1, this.simAccumulator / SIM_DT));
+      // Smooth sub-tick interpolation between 64Hz ticks -> silky 60Hz-360Hz butter!
+      const alpha = stepPlan.alpha;
       TMP_Q2[0] = this.prevLocalOrigin[0] + (this.localPmove.origin[0] - this.prevLocalOrigin[0]) * alpha;
       TMP_Q2[1] = this.prevLocalOrigin[1] + (this.localPmove.origin[1] - this.prevLocalOrigin[1]) * alpha;
       TMP_Q2[2] =
@@ -4214,7 +4845,7 @@ class Dp3WebApp {
           this.engine.camera.lookAt(TMP_LOOK);
           this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
 
-          const teamColor = this.latestSnap.teamColors[target.team];
+          const teamColor = getTeamColor(this.latestSnap.teamColors, target.team);
           this.updateSpectateBanner(
             true,
             'chase',
@@ -4298,13 +4929,14 @@ class Dp3WebApp {
       }
     }
 
-    // 2. Adaptive jitter-buffer interpolation for remote players, spatial footsteps, & contact shadows
+    // 2. Adaptive jitter-buffer interpolation for remote players, elim surrender poses, spatial footsteps, & contact shadows
     let shadowCount = 0;
 
     for (const [remId, rem] of this.remotes.entries()) {
-      const visible = rem.alive && remId !== hiddenChaseTargetId;
+      const showElimPose = !rem.alive && !rem.isSpectator && rem.eliminatedPose !== 'none';
+      const visible = (rem.alive || showElimPose) && !rem.isSpectator && remId !== hiddenChaseTargetId;
       rem.rig.root.visible = visible;
-      if (!rem.alive || rem.sampleCount === 0) continue;
+      if (!visible || rem.sampleCount === 0) continue;
 
       this.sampleRemoteAtTime(rem, renderTimeMs, TMP_REMOTE_POSE);
       const ix = TMP_REMOTE_POSE.x;
@@ -4328,16 +4960,16 @@ class Dp3WebApp {
       const stepDist = Math.hypot(ix - rem.lastX, iy - rem.lastY);
       rem.lastX = ix;
       rem.lastY = iy;
-      if (stepDist > 0.15) rem.stride += dtSec * 11;
+      if (rem.alive && stepDist > 0.15) rem.stride += dtSec * 11;
 
-      if (rem.onGround && stepDist > 0.05 && stepDist < 48) {
+      if (rem.alive && rem.onGround && stepDist > 0.05 && stepDist < 48) {
         rem.stepAccum += stepDist;
         const stepThresh = rem.crouchSliding ? 128 : 104;
         if (rem.stepAccum >= stepThresh) {
           rem.stepAccum = 0;
           this.sound.playFootstep(this.mapSurface, rem.crouchSliding, TMP_POS);
         }
-      } else if (!rem.onGround) {
+      } else if (!rem.onGround || !rem.alive) {
         rem.stepAccum = 0;
       }
 
@@ -4353,8 +4985,13 @@ class Dp3WebApp {
 
     this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
 
-    // 3. Sync dynamic func_plat elevators, animate flags, pickups, projectiles, smoke clouds, particles, visor & vote HUD
+    // 3. Sync dynamic func_plat elevators, doors, breakables, dropped gear, flags, pickups, projectiles, smoke clouds, chat, particles, visor & vote HUD
     this.updateInterpolatedPlats(nowPerfMs);
+    this.worldEntities.syncDoors(this.latestSnap?.doors, dtSec);
+    this.worldEntities.syncBreakables(this.latestSnap?.breakables, dtSec);
+    this.droppedGear.syncDrops(this.latestSnap?.droppedItems, dtSec);
+    this.droppedGear.syncEliminationMarkers(this.latestSnap?.players, dtSec, this.latestSnap?.teamColors);
+    this.chatHud.update(Date.now());
     for (const fg of this.flagMeshes.values()) {
       if (!fg.visible) continue;
       fg.rotation.y = Math.sin(nowPerfMs * 0.0025) * 0.18;

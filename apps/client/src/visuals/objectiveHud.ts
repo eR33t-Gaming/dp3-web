@@ -1,8 +1,36 @@
 import * as THREE from 'three/webgpu';
 import { TeamColor, Vec3 } from '@dp3/bsp';
-import { FlagSnapshot, PlayerSnapshot, WorldSnapshot } from '@dp3/sim';
+import { FlagSnapshot, WorldSnapshot } from '@dp3/sim';
 import { Q2_TO_M, q2ToThreeInto } from '../render/bspMesh.js';
 import { TEAM_CSS } from '../render/paintVfx.js';
+
+export type ObjectiveTeamId = 0 | 1 | 2 | 3 | 4;
+export type ObjectiveTeamColors = Partial<Record<1 | 2 | 3 | 4, TeamColor>> & {
+  1: TeamColor;
+  2: TeamColor;
+};
+
+export interface ObjectiveFlagLike {
+  id: string;
+  team: ObjectiveTeamId;
+  origin: Vec3;
+  state: FlagSnapshot['state'];
+  carrierId: string | null;
+}
+
+export interface ObjectivePlayerLike {
+  id: string;
+  team: ObjectiveTeamId;
+  alive: boolean;
+  origin: Vec3;
+  ducked: boolean;
+}
+
+export interface ObjectiveSnapshotLike {
+  teamColors?: ObjectiveTeamColors;
+  flags?: readonly ObjectiveFlagLike[];
+  players?: readonly ObjectivePlayerLike[];
+}
 
 export const CROSSHAIR_FADE_CENTER_OPACITY = 0.18;
 export const CROSSHAIR_FADE_NEAR_OPACITY = 0.22;
@@ -29,7 +57,7 @@ export interface ObjectiveProjection {
 const COMPASS_WIDTH_PX = 296;
 const COMPASS_PX_PER_DEG = 2.4; // ~123 deg visible span across the ribbon
 const COMPASS_HALF_SPAN_DEG = (COMPASS_WIDTH_PX * 0.5) / COMPASS_PX_PER_DEG;
-const MAX_OBJECTIVE_POOL = 6;
+export const MAX_OBJECTIVE_POOL = 8;
 const SCREEN_MARGIN_X = 64;
 const SCREEN_MARGIN_Y = 58;
 
@@ -291,7 +319,27 @@ interface PooledChevronDom {
   lastPipDim: number;
 }
 
-const DEFAULT_TEAM_COLORS: { 1: TeamColor; 2: TeamColor } = { 1: 'purple', 2: 'blue' };
+const DEFAULT_TEAM_COLORS: Record<1 | 2 | 3 | 4, TeamColor> = {
+  1: 'purple',
+  2: 'blue',
+  3: 'yellow',
+  4: 'red',
+};
+
+/**
+ * Resolves a flag/team color across 2-team & 4-team CTF cleanly without color collisions.
+ */
+export function resolveObjectiveTeamColor(
+  team: ObjectiveTeamId,
+  teamColors?: ObjectiveTeamColors,
+): TeamColor {
+  if (team === 0) return 'yellow';
+  const explicit = teamColors?.[team];
+  if (explicit) return explicit;
+  if (team === 4 && teamColors?.[1] === 'purple') return 'red';
+  if (team === 4) return 'purple';
+  return DEFAULT_TEAM_COLORS[team];
+}
 
 // Scratch math objects (ZERO per-frame heap allocations!)
 const SCRATCH_WORLD = new THREE.Vector3();
@@ -383,16 +431,21 @@ export function projectObjectiveToScreenInto(
 
   let clampedX = clamp(sx, SCREEN_MARGIN_X, Math.max(SCREEN_MARGIN_X, viewportW - SCREEN_MARGIN_X));
   let clampedY = clamp(sy, SCREEN_MARGIN_Y, Math.max(SCREEN_MARGIN_Y, viewportH - SCREEN_MARGIN_Y));
+  const safeBot = Math.max(SCREEN_MARGIN_Y, viewportH - 48);
 
-  // Keep off-screen edge chevrons strictly clear of HUD corner panels (killfeed, perf stack, compass, weapon panel)
+  // Keep BOTH on-screen & off-screen objective pills strictly clear of the top-center
+  // score pill, match clock, goggle badge, and alive-counter strip (~430px centered band).
+  // Chevrons anchor via translate3d(-50%, -100%, 0), so y >= 128 keeps their top edge clear!
+  if (Math.abs(clampedX - halfW) <= 215 && clampedY < 128) {
+    clampedY = Math.min(safeBot, 128);
+  }
+
+  // Keep off-screen edge chevrons strictly clear of HUD corner panels (killfeed, perf stack, weapon panel)
   if (offscreen) {
-    const safeBot = Math.max(SCREEN_MARGIN_Y, viewportH - 48);
     if (clampedX > viewportW - 360 && clampedY < 196) {
       clampedY = Math.min(safeBot, 196);
     } else if (clampedX < 296 && clampedY < 226) {
       clampedY = Math.min(safeBot, 226);
-    } else if (Math.abs(clampedX - halfW) < 185 && clampedY < 118) {
-      clampedY = Math.min(safeBot, 118);
     } else if (clampedX > viewportW - 328 && clampedY > viewportH - 168) {
       clampedY = Math.max(SCREEN_MARGIN_Y, viewportH - 168);
     } else if (clampedY > safeBot) {
@@ -616,14 +669,14 @@ export class ObjectiveHud {
   }
 
   /**
-   * Updates compass heading & all active CTF flag / carrier chevrons.
+   * Updates compass heading & all active CTF flag / carrier chevrons (2-team or 4-team).
    * Zero per-frame allocations; strictly GPU-composited dirty-checked DOM updates.
    */
   update(
     camera: THREE.Camera,
-    snap: WorldSnapshot | null,
+    snap: ObjectiveSnapshotLike | WorldSnapshot | null,
     localPlayerId: string | null,
-    teamColors?: { 1: TeamColor; 2: TeamColor },
+    teamColors?: ObjectiveTeamColors,
     viewportW: number = this.cachedViewportW,
     viewportH: number = this.cachedViewportH,
   ): void {
@@ -642,11 +695,11 @@ export class ObjectiveHud {
       }
     }
 
-    const activeColors = teamColors ?? snap?.teamColors ?? DEFAULT_TEAM_COLORS;
+    const activeColors: ObjectiveTeamColors = teamColors ?? snap?.teamColors ?? DEFAULT_TEAM_COLORS;
     const flags = snap?.flags;
     const players = snap?.players;
 
-    let localTeam: 1 | 2 | 0 = 0;
+    let localTeam: ObjectiveTeamId = 0;
     if (localPlayerId && players) {
       for (let i = 0; i < players.length; i++) {
         if (players[i].id === localPlayerId) {
@@ -671,7 +724,7 @@ export class ObjectiveHud {
         let label: string;
 
         if (fl.state === 'carried' && fl.carrierId && players) {
-          let carrier: PlayerSnapshot | null = null;
+          let carrier: ObjectivePlayerLike | null = null;
           for (let p = 0; p < players.length; p++) {
             if (players[p].id === fl.carrierId) {
               carrier = players[p];
@@ -682,7 +735,7 @@ export class ObjectiveHud {
             targetX = carrier.origin[0];
             targetY = carrier.origin[1];
             targetZ = carrier.origin[2] + (carrier.ducked ? 52 : 70);
-            label = carrier.team === localTeam ? 'ESCORT' : 'CARRIER';
+            label = localTeam !== 0 && carrier.team === localTeam ? 'ESCORT' : 'CARRIER';
           } else {
             label = 'CARRIED';
           }
@@ -697,8 +750,7 @@ export class ObjectiveHud {
           label = 'CAPTURE';
         }
 
-        const flagTeamColor: TeamColor =
-          fl.team === 0 ? 'yellow' : activeColors[fl.team];
+        const flagTeamColor = resolveObjectiveTeamColor(fl.team, activeColors);
         const colorCss = TEAM_CSS[flagTeamColor] ?? TEAM_CSS.yellow;
 
         SCRATCH_Q2[0] = targetX;

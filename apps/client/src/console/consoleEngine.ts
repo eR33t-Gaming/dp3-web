@@ -36,6 +36,25 @@ export type ConsoleCallvoteKind = (typeof VALID_CALLVOTE_KINDS)[number];
 export const VALID_SPECTATE_MODES = ['chase', 'free', 'none'] as const;
 export type ConsoleSpectateMode = (typeof VALID_SPECTATE_MODES)[number];
 
+export const VALID_TEAM_CHOICES = [
+  '1',
+  '2',
+  '3',
+  '4',
+  'red',
+  'blue',
+  'yellow',
+  'purple',
+  'auto',
+  'spectate',
+  'obs',
+] as const;
+export type ConsoleTeamChoice = (typeof VALID_TEAM_CHOICES)[number];
+
+export type ConsoleChatScope = 'all' | 'team';
+
+export type ConsoleDropGearKind = 'gun' | 'flag' | 'co2' | 'emptyco2';
+
 export const CALLVOTE_PRESET_VALUES = [
   'q2_plus_arena',
   'dp2_b48',
@@ -83,7 +102,11 @@ export interface Dp2ConsoleBridge {
   callvote?: (kind: ConsoleCallvoteKind, value: string) => void;
   vote?: (yes: boolean) => void;
   spectate?: (mode?: ConsoleSpectateMode) => void;
-  switchTeam?: (team: '1' | '2' | 'auto') => void;
+  switchTeam?: (team: ConsoleTeamChoice) => string | void;
+  setTeam?: (team: ConsoleTeamChoice) => string | void;
+  sendChat?: (scope: ConsoleChatScope, text: string) => string | void;
+  dropGear?: (kind: ConsoleDropGearKind) => string | void;
+  openChatInput?: (scope: ConsoleChatScope) => void;
   disconnect?: () => void;
   toggleMenu?: () => void;
   wipeVisor?: () => void;
@@ -667,7 +690,7 @@ export class ConsoleEngine {
           return;
         }
         this.log(
-          'Commands: set, seta, toggle, reset, map, mode, callvote, vote, spectate, team, record, stop, playdemo, highlight, bind, unbind, unbindall, bindlist, cvarlist, cmdlist, status, echo, exec, clear, disconnect',
+          'Commands: set, seta, toggle, reset, map, mode, callvote, vote, spectate, team, join, say, say_team, dropgun, dropflag, dropco2, emptyco2, record, stop, playdemo, highlight, bind, unbind, unbindall, bindlist, cvarlist, cmdlist, status, echo, exec, clear, disconnect',
           'system',
         );
         this.log(
@@ -916,23 +939,157 @@ export class ConsoleEngine {
       },
     });
 
+    const parseTeamChoice = (rawArg: string): ConsoleTeamChoice | null => {
+      const low = rawArg.trim().toLowerCase();
+      if (
+        low === '1' ||
+        low === '2' ||
+        low === '3' ||
+        low === '4' ||
+        low === 'red' ||
+        low === 'blue' ||
+        low === 'yellow' ||
+        low === 'purple' ||
+        low === 'auto' ||
+        low === 'spectate' ||
+        low === 'obs'
+      ) {
+        return low;
+      }
+      if (low === 'r') return 'red';
+      if (low === 'b') return 'blue';
+      if (low === 'y') return 'yellow';
+      if (low === 'p') return 'purple';
+      if (low === 'switch' || low === 'swap') return 'auto';
+      if (low === 'spec' || low === 'observer') return 'spectate';
+      return null;
+    };
+
+    const runTeamChoice = (choice: ConsoleTeamChoice): void => {
+      const handler = this.bridge.setTeam ?? this.bridge.switchTeam;
+      if (handler) {
+        const msg = handler(choice);
+        this.log(
+          typeof msg === 'string' && msg.trim().length > 0
+            ? msg
+            : `Team switch requested -> ${choice}.`,
+          'ok',
+        );
+        return;
+      }
+      if ((choice === 'spectate' || choice === 'obs') && this.bridge.spectate) {
+        this.bridge.spectate('chase');
+        this.log(`Spectate mode -> chase (${choice}).`, 'ok');
+        return;
+      }
+      this.log(`Team switch requested -> ${choice}.`, 'ok');
+    };
+
     this.registerCommand({
       name: 'team',
-      usage: 'team <1|2|auto>',
-      description: 'Switch team (1, 2, or auto).',
+      usage: 'team <1|2|3|4|red|blue|yellow|purple|auto|obs|spectate>',
+      description: 'Switch team (1-4, color name, auto, or obs/spectate).',
       run: (args) => {
-        const raw = (args[0] ?? 'auto').toLowerCase();
-        let team: '1' | '2' | 'auto' | null = null;
-        if (raw === '1' || raw === 'red' || raw === 'purple') team = '1';
-        else if (raw === '2' || raw === 'blue' || raw === 'yellow') team = '2';
-        else if (raw === 'auto' || raw === 'switch' || raw === 'swap') team = 'auto';
-        if (!team) {
-          this.log('Usage: team <1|2|auto>', 'warn');
+        const choice = parseTeamChoice(args[0] ?? 'auto');
+        if (!choice) {
+          this.log('Usage: team <1|2|3|4|red|blue|yellow|purple|auto|obs|spectate>', 'warn');
           return;
         }
-        this.bridge.switchTeam?.(team);
-        this.log(`Team switch requested -> ${team}.`, 'ok');
+        runTeamChoice(choice);
       },
+    });
+
+    this.registerCommand({
+      name: 'join',
+      usage: 'join <red|blue|yellow|purple|1|2|3|4|auto|obs|spectate>',
+      description: 'Join a DP2 team by color/slot, auto-assign, or enter observer mode.',
+      run: (args) => {
+        if (args.length === 0) {
+          this.log('Usage: join <red|blue|yellow|purple|1|2|3|4|auto|obs|spectate>', 'warn');
+          return;
+        }
+        const choice = parseTeamChoice(args[0]);
+        if (!choice) {
+          this.log('Usage: join <red|blue|yellow|purple|1|2|3|4|auto|obs|spectate>', 'warn');
+          return;
+        }
+        runTeamChoice(choice);
+      },
+    });
+
+    // Classic DP2 text chat commands (`say` = all, `say_team` = team)
+    const runChatCommand = (scope: ConsoleChatScope, args: string[], cmdName: string): void => {
+      const text = args.join(' ').trim();
+      if (!text) {
+        this.log(`Usage: ${cmdName} <message>`, 'warn');
+        return;
+      }
+      if (this.bridge.sendChat) {
+        const msg = this.bridge.sendChat(scope, text);
+        this.log(
+          typeof msg === 'string' && msg.trim().length > 0
+            ? msg
+            : `${scope === 'team' ? '[TEAM]' : '[ALL]'} ${text}`,
+          'ok',
+        );
+      } else {
+        this.log(`${cmdName} requested (no live chat bridge).`, 'warn');
+      }
+    };
+
+    this.registerCommand({
+      name: 'say',
+      usage: 'say <message...>',
+      description: 'Send a public text chat message to all players in the room.',
+      run: (args) => runChatCommand('all', args, 'say'),
+    });
+
+    this.registerCommand({
+      name: 'say_team',
+      usage: 'say_team <message...>',
+      description: 'Send a team-only text chat message to your teammates.',
+      run: (args) => runChatCommand('team', args, 'say_team'),
+    });
+
+    // Authentic DP2 gear-drop commands (`dropgun`, `dropflag`, `dropco2`, `emptyco2`)
+    const runDropGear = (kind: ConsoleDropGearKind, defaultOk: string): void => {
+      if (this.bridge.dropGear) {
+        const msg = this.bridge.dropGear(kind);
+        this.log(
+          typeof msg === 'string' && msg.trim().length > 0 ? msg : defaultOk,
+          'ok',
+        );
+      } else {
+        this.log(`dropGear("${kind}") requested (no live server bridge).`, 'warn');
+      }
+    };
+
+    this.registerCommand({
+      name: 'dropgun',
+      usage: 'dropgun',
+      description: 'Drop your current paintball marker for a teammate.',
+      run: () => runDropGear('gun', 'Dropped paintball marker.'),
+    });
+
+    this.registerCommand({
+      name: 'dropflag',
+      usage: 'dropflag',
+      description: 'Drop the carried CTF flag.',
+      run: () => runDropGear('flag', 'Dropped carried flag.'),
+    });
+
+    this.registerCommand({
+      name: 'dropco2',
+      usage: 'dropco2',
+      description: 'Drop a spare CO2 air tank.',
+      run: () => runDropGear('co2', 'Dropped CO2 tank.'),
+    });
+
+    this.registerCommand({
+      name: 'emptyco2',
+      usage: 'emptyco2',
+      description: 'Discard/vent an empty CO2 tank to swap to a spare tank.',
+      run: () => runDropGear('emptyco2', 'Discarded empty CO2 tank.'),
     });
 
     this.registerCommand({
@@ -1232,6 +1389,22 @@ export class ConsoleEngine {
       },
     });
     this.registerCommand({
+      name: 'messagemode',
+      usage: 'messagemode',
+      description: 'Open public [Y] All-chat input prompt.',
+      run: () => {
+        this.bridge.openChatInput?.('all');
+      },
+    });
+    this.registerCommand({
+      name: 'messagemode2',
+      usage: 'messagemode2',
+      description: 'Open team-only [U] Team-chat input prompt.',
+      run: () => {
+        this.bridge.openChatInput?.('team');
+      },
+    });
+    this.registerCommand({
       name: 'toggleconsole',
       usage: 'toggleconsole',
       description: 'Toggle the drop-down Q2/DP2 console.',
@@ -1289,8 +1462,8 @@ export class ConsoleEngine {
           candidates = ['yes', 'no'];
         } else if (cmd === 'spectate') {
           candidates = [...VALID_SPECTATE_MODES];
-        } else if (cmd === 'team') {
-          candidates = ['1', '2', 'auto'];
+        } else if (cmd === 'team' || cmd === 'join') {
+          candidates = [...VALID_TEAM_CHOICES];
         } else if (cmd === 'bind' || cmd === 'unbind') {
           candidates = [...KNOWN_Q2_KEYS];
         } else if (cmd === 'exec') {

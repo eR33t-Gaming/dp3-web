@@ -28,13 +28,15 @@ import {
   BspPickupKind,
   MASK_PLAYERSOLID,
   MASK_SHOT,
-  TeamColor,
+  TeamColorsMap,
   Vec3,
   createTraceResult,
 } from '@dp3/bsp';
 import {
   BARREL_PROFILES,
+  Co2BottleSize,
   MARKER_PROFILES,
+  MarkerId,
   isPickupAvailable,
   normalizeAmmoAmount,
   normalizeBarrelId,
@@ -43,6 +45,13 @@ import {
   normalizeMarkerId,
 } from '@dp3/sim';
 import { Q2_TO_M } from '../render/bspMesh.js';
+import {
+  ITEM_MODEL_PATHS,
+  MARKER_MD3_ASSETS,
+  loadItemMd2,
+  loadItemMd3,
+  loadThirdPersonMarkerMd3,
+} from '../render/md3Loader.js';
 import { TEAM_HEX } from '../render/paintVfx.js';
 
 // ============================================================================
@@ -77,6 +86,142 @@ export const PICKUP_CATEGORY_HEX: Record<BspPickupKind, number> = {
   ammo: 0x57e86b,
   grenade: 0xff6b42,
 };
+
+export type PickupCo2Tier = Co2BottleSize;
+
+/** Normalizes any DP2 CO2 subtype string (`12g`, `7oz`, `12oz`, `20oz`, `small`/`medium`/`large`) into a canonical bottle tier. */
+export function normalizePickupCo2Tier(subtype?: string): PickupCo2Tier {
+  const k = (subtype ?? '').toLowerCase().trim();
+  if (k === '12g' || k === 'small') return '12g';
+  if (k === '7oz') return '7oz';
+  if (k === '12oz' || k === 'medium') return '12oz';
+  if (k === '20oz' || k === 'large') return '20oz';
+  const cap = normalizeCo2Capacity(subtype);
+  if (cap <= 150) return '12g';
+  if (cap <= 220) return '7oz';
+  if (cap >= 450) return '20oz';
+  return '12oz';
+}
+
+/** Resolves a canonical geometry cache & batch key for any `(kind, subtype)` pickup pair. */
+export function resolvePickupSubtypeKey(kind: BspPickupKind, subtype?: string): string {
+  if (kind === 'marker') return `marker:${normalizeMarkerId(subtype)}`;
+  if (kind === 'co2') return `co2:${normalizePickupCo2Tier(subtype)}`;
+  if (kind === 'grenade') {
+    return (subtype ?? '').toLowerCase().includes('smoke') ? 'grenade:smoke' : 'grenade:paint';
+  }
+  return kind;
+}
+
+export interface PickupRealModelSpec {
+  subtypeKey: string;
+  format: 'md3' | 'md2' | 'marker_md3';
+  relPath: string;
+  markerId?: MarkerId;
+  targetMaxExtentMeters: number;
+  tiltZ?: number;
+  tiltX?: number;
+  rotateY?: number;
+  defaultRole: 0 | 0.5 | 1;
+}
+
+/**
+ * Resolves the authentic DP2/DP3 read-only `.md3`/`.md2` asset path & real-world physical extent
+ * for each pickup subtype (returns `null` for `ammo` to preserve the high-readability sculpted
+ * paintball pod with visible glossy paintballs inside).
+ */
+export function resolvePickupRealModelSpec(
+  kind: BspPickupKind,
+  subtype?: string,
+): PickupRealModelSpec | null {
+  if (kind === 'marker') {
+    const markerId = normalizeMarkerId(subtype);
+    const asset = MARKER_MD3_ASSETS[markerId];
+    return {
+      subtypeKey: `marker:${markerId}`,
+      format: 'marker_md3',
+      relPath: asset.md3Path,
+      markerId,
+      targetMaxExtentMeters: markerId === 'pgp' ? 0.42 : markerId === 'carbine' ? 0.68 : 0.64,
+      tiltZ: 0.14,
+      defaultRole: 0,
+    };
+  }
+  if (kind === 'hopper') {
+    return {
+      subtypeKey: 'hopper',
+      format: 'md3',
+      relPath: ITEM_MODEL_PATHS.hopper,
+      targetMaxExtentMeters: 0.40,
+      defaultRole: 0,
+    };
+  }
+  if (kind === 'barrel') {
+    return {
+      subtypeKey: 'barrel',
+      format: 'md3',
+      relPath: ITEM_MODEL_PATHS.barrel,
+      targetMaxExtentMeters: 0.66,
+      tiltZ: 0.40,
+      defaultRole: 0,
+    };
+  }
+  if (kind === 'co2') {
+    const tier = normalizePickupCo2Tier(subtype);
+    if (tier === '12g') {
+      return {
+        subtypeKey: 'co2:12g',
+        format: 'md3',
+        relPath: ITEM_MODEL_PATHS.co2_12g,
+        targetMaxExtentMeters: 0.28,
+        tiltZ: 0.28,
+        defaultRole: 0,
+      };
+    }
+    if (tier === '7oz') {
+      return {
+        subtypeKey: 'co2:7oz',
+        format: 'md3',
+        relPath: ITEM_MODEL_PATHS.co2_7oz,
+        targetMaxExtentMeters: 0.36,
+        tiltZ: -0.32,
+        defaultRole: 0,
+      };
+    }
+    if (tier === '20oz') {
+      return {
+        subtypeKey: 'co2:20oz',
+        format: 'md3',
+        relPath: ITEM_MODEL_PATHS.co2_20oz,
+        targetMaxExtentMeters: 0.56,
+        tiltZ: -0.32,
+        defaultRole: 0,
+      };
+    }
+    return {
+      subtypeKey: 'co2:12oz',
+      format: 'md3',
+      relPath: ITEM_MODEL_PATHS.co2_12oz,
+      targetMaxExtentMeters: 0.46,
+      tiltZ: -0.32,
+      defaultRole: 0,
+    };
+  }
+  if (kind === 'grenade') {
+    const isSmoke = (subtype ?? '').toLowerCase().includes('smoke');
+    return {
+      subtypeKey: isSmoke ? 'grenade:smoke' : 'grenade:paint',
+      format: 'md2',
+      relPath: isSmoke
+        ? ITEM_MODEL_PATHS.grenade_smoke_ground
+        : ITEM_MODEL_PATHS.grenade_paint_ground,
+      targetMaxExtentMeters: isSmoke ? 0.38 : 0.34,
+      tiltZ: -0.22,
+      defaultRole: 0,
+    };
+  }
+  return null;
+}
 
 /**
  * Pure helper computing radial-fill progress (`0..1`) for a pickup floor respawn ring.
@@ -115,7 +260,7 @@ export function decodePickupAvailability(
 export function getPickupKindColorHex(
   kind: BspPickupKind,
   subtype: string,
-  teamColors?: { 1: TeamColor; 2: TeamColor },
+  teamColors?: TeamColorsMap,
 ): number {
   if (kind === 'marker') {
     const id = normalizeMarkerId(subtype);
@@ -127,6 +272,8 @@ export function getPickupKindColorHex(
     if (id === 'spyder') return 0x3ea875;
     if (id === 'stingray') return 0x58a6ff;
     if (id === 'carbine') return 0x9aa4af;
+    if (id === 'trracer') return 0xb4c0cf;
+    if (id === 'vm68') return 0x8b98a8;
     return prof.accentColor;
   }
   if (kind === 'barrel') {
@@ -134,10 +281,11 @@ export function getPickupKindColorHex(
     return BARREL_PROFILES[id].color;
   }
   if (kind === 'co2') {
-    const cap = normalizeCo2Capacity(subtype);
-    if (cap <= 150) return 0xd8a848; // 12g brass/gold cartridge vibe
-    if (cap >= 450) return 0x52c6e8; // 20oz heavy tournament bottle
-    return 0x9bb2c9; // 7oz / 12oz brushed aluminum cylinder
+    const tier = normalizePickupCo2Tier(subtype);
+    if (tier === '12g') return 0xe6b84c; // 12g brass/gold cartridge
+    if (tier === '7oz') return 0x94b2cf; // 7oz compact brushed aluminum
+    if (tier === '20oz') return 0x3fa8f5; // 20oz heavy tournament cyan-blue bottle
+    return 0x45c8b0; // 12oz standard anodized teal tank
   }
   if (kind === 'hopper') {
     const cap = normalizeHopperCapacity(subtype);
@@ -149,17 +297,17 @@ export function getPickupKindColorHex(
   }
   // grenade
   const low = subtype.toLowerCase();
-  if (low.includes('smoke')) return 0xb8c7d9;
+  if (low.includes('smoke')) return 0x8ca095;
   return 0xff6b42;
 }
 
 /** Resolves authentic physical scale hint by DP2 subtype (`12g` vs `20oz`, `vl200` vs `300`, etc.). */
 export function getPickupSubtypeScale(kind: BspPickupKind, subtype: string): number {
   if (kind === 'co2') {
-    const cap = normalizeCo2Capacity(subtype);
-    if (cap <= 150) return 0.74;
-    if (cap <= 220) return 0.88;
-    if (cap >= 450) return 1.16;
+    const tier = normalizePickupCo2Tier(subtype);
+    if (tier === '12g') return 0.72;
+    if (tier === '7oz') return 0.88;
+    if (tier === '20oz') return 1.18;
     return 1.0;
   }
   if (kind === 'hopper') {
@@ -182,7 +330,7 @@ export function getPickupSubtypeScale(kind: BspPickupKind, subtype: string): num
 }
 
 // ============================================================================
-// SCULPTED MERGED 3D PICKUP GEOMETRY BUILDERS (1 DRAW CALL PER KIND!)
+// SCULPTED MERGED 3D PICKUP GEOMETRY BUILDERS & REAL MD3/MD2 NORMALIZATION
 // ============================================================================
 
 interface ColoredPartSpec {
@@ -214,7 +362,7 @@ function part(
 /**
  * Merges multi-part pickup primitives into ONE compact non-indexed `BufferGeometry` with
  * exactly 4 base attributes (`position`, `normal`, `uv`, `aPartColor`) — combined with 3
- * instanced attributes (`aInstPosPhase`, `aInstScaleVis`, `aInstColor`) = **7 attributes <= 8 WebGPU limit!**
+ * instanced attributes = **7 attributes <= 8 WebGPU limit!**
  */
 function mergePickupParts(parts: ColoredPartSpec[]): THREE.BufferGeometry {
   const expanded: { g: THREE.BufferGeometry; spec: ColoredPartSpec }[] = [];
@@ -271,8 +419,242 @@ function mergePickupParts(parts: ColoredPartSpec[]): THREE.BufferGeometry {
   merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   merged.setAttribute('aPartColor', new THREE.BufferAttribute(partColors, 4));
+  merged.computeBoundingBox();
   merged.computeBoundingSphere();
   return merged;
+}
+
+export interface NormalizePickupGeometryOptions {
+  /** Target longest bounding-box dimension in meters (default: `0.45`). */
+  targetMaxExtentMeters?: number;
+  /** When true, aligns `minY = 0` so bottom touches ground cleanly (used for dropped flags). */
+  anchorBottom?: boolean;
+  /** Optional local Euler Y rotation applied after centering. */
+  rotateY?: number;
+  /** Optional local Euler X tilt applied after centering. */
+  tiltX?: number;
+  /** Optional local Euler Z tilt applied after centering. */
+  tiltZ?: number;
+  /** Default `aPartColor.w` shading role (`0`: primary tinted, `0.5`: hardware, `1`: accent). */
+  defaultRole?: 0 | 0.5 | 1;
+  /** When true, separates flagpole shaft (`role = 0.5` metallic) from cloth banner (`role = 0.0` team tinted). */
+  flagPoleClassification?: boolean;
+}
+
+/**
+ * Normalizes ANY real `.md3`/`.md2` `BufferGeometry` into a fresh, non-mutating, centered,
+ * uniformly scaled template with exact 4 base attributes (`position`, `normal`, `uv`, `aPartColor`)
+ * ready for zero-UBO `InstancedBufferGeometry` rendering (eliminating Q2's +12..+34u vertical
+ * entity origin offsets baked into retail DP2 item `.md3`/`.md2` assets!).
+ */
+export function createNormalizedPickupGeometry(
+  rawGeom: THREE.BufferGeometry,
+  options: NormalizePickupGeometryOptions = {},
+): THREE.BufferGeometry {
+  const posAttr = rawGeom.getAttribute('position');
+  if (!posAttr || posAttr.count === 0) {
+    return buildHopperPickupGeometry();
+  }
+
+  const count = posAttr.count;
+  const normAttr = rawGeom.getAttribute('normal');
+  const uvAttr = rawGeom.getAttribute('uv');
+  const targetMaxExtent = Math.max(0.05, options.targetMaxExtentMeters ?? 0.45);
+  const anchorBottom = options.anchorBottom ?? false;
+  const defaultRole = options.defaultRole ?? 0;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  for (let i = 0; i < count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+
+  if (!Number.isFinite(minX)) {
+    return buildHopperPickupGeometry();
+  }
+
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const spanZ = maxZ - minZ;
+  const maxSpan = Math.max(1e-4, spanX, spanY, spanZ);
+  const scale = targetMaxExtent / maxSpan;
+
+  const cx = (minX + maxX) * 0.5;
+  const cy = anchorBottom ? minY : (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+
+  const rotY = options.rotateY ?? 0;
+  const tiltX = options.tiltX ?? 0;
+  const tiltZ = options.tiltZ ?? 0;
+  const hasRot = rotY !== 0 || tiltX !== 0 || tiltZ !== 0;
+
+  const cyR = Math.cos(rotY);
+  const syR = Math.sin(rotY);
+  const cxR = Math.cos(tiltX);
+  const sxR = Math.sin(tiltX);
+  const czR = Math.cos(tiltZ);
+  const szR = Math.sin(tiltZ);
+
+  const rotateVec = (vx: number, vy: number, vz: number): [number, number, number] => {
+    if (!hasRot) return [vx, vy, vz];
+    // Y -> X -> Z rotation order
+    let x = vx * cyR + vz * syR;
+    let y = vy;
+    let z = -vx * syR + vz * cyR;
+
+    const y1 = y * cxR - z * sxR;
+    const z1 = y * sxR + z * cxR;
+    y = y1;
+    z = z1;
+
+    const x2 = x * czR - y * szR;
+    const y2 = x * szR + y * czR;
+    return [x2, y2, z];
+  };
+
+  const positions = new Float32Array(count * 3);
+  const normals = new Float32Array(count * 3);
+  const uvs = new Float32Array(count * 2);
+  const partColors = new Float32Array(count * 4);
+
+  let outMinY = Infinity;
+  let outMaxY = -Infinity;
+  let outMinX = Infinity;
+  let outMaxX = -Infinity;
+  let outMinZ = Infinity;
+  let outMaxZ = -Infinity;
+
+  for (let i = 0; i < count; i++) {
+    const rawX = posAttr.getX(i);
+    const rawY = posAttr.getY(i);
+    const rawZ = posAttr.getZ(i);
+    const sx = (Number.isFinite(rawX) ? rawX - cx : 0) * scale;
+    const sy = (Number.isFinite(rawY) ? rawY - cy : 0) * scale;
+    const sz = (Number.isFinite(rawZ) ? rawZ - cz : 0) * scale;
+    const [px, py, pz] = rotateVec(sx, sy, sz);
+
+    const p3 = i * 3;
+    positions[p3] = px;
+    positions[p3 + 1] = py;
+    positions[p3 + 2] = pz;
+
+    if (py < outMinY) outMinY = py;
+    if (py > outMaxY) outMaxY = py;
+    if (px < outMinX) outMinX = px;
+    if (px > outMaxX) outMaxX = px;
+    if (pz < outMinZ) outMinZ = pz;
+    if (pz > outMaxZ) outMaxZ = pz;
+
+    if (normAttr) {
+      const rnx = normAttr.getX(i);
+      const rny = normAttr.getY(i);
+      const rnz = normAttr.getZ(i);
+      const [nx, ny, nz] = rotateVec(
+        Number.isFinite(rnx) ? rnx : 0,
+        Number.isFinite(rny) ? rny : 1,
+        Number.isFinite(rnz) ? rnz : 0,
+      );
+      const nLen = Math.hypot(nx, ny, nz) || 1;
+      normals[p3] = nx / nLen;
+      normals[p3 + 1] = ny / nLen;
+      normals[p3 + 2] = nz / nLen;
+    } else {
+      normals[p3] = 0;
+      normals[p3 + 1] = 1;
+      normals[p3 + 2] = 0;
+    }
+
+    if (uvAttr) {
+      const u = uvAttr.getX(i);
+      const v = uvAttr.getY(i);
+      uvs[i * 2] = Number.isFinite(u) ? u : 0;
+      uvs[i * 2 + 1] = Number.isFinite(v) ? v : 0;
+    }
+  }
+
+  // Re-anchor bottom cleanly after optional tilt if `anchorBottom` was requested
+  if (anchorBottom && Number.isFinite(outMinY) && Math.abs(outMinY) > 1e-5) {
+    for (let i = 0; i < count; i++) {
+      positions[i * 3 + 1] -= outMinY;
+    }
+    outMaxY -= outMinY;
+    outMinY = 0;
+  }
+
+  const outSpanY = Math.max(1e-4, outMaxY - outMinY);
+  const outSpanX = outMaxX - outMinX;
+  const outSpanZ = outMaxZ - outMinZ;
+  const flagWideAlongZ = outSpanZ >= outSpanX;
+  const flagPoleCoord = flagWideAlongZ
+    ? Math.abs(outMinZ) < Math.abs(outMaxZ)
+      ? outMinZ + outSpanZ * 0.14
+      : outMaxZ - outSpanZ * 0.14
+    : Math.abs(outMinX) < Math.abs(outMaxX)
+      ? outMinX + outSpanX * 0.14
+      : outMaxX - outSpanX * 0.14;
+  const flagPoleBand = Math.max(0.05, Math.max(outSpanX, outSpanZ) * 0.14);
+
+  for (let i = 0; i < count; i++) {
+    const p3 = i * 3;
+    const p4 = i * 4;
+    const px = positions[p3];
+    const py = positions[p3 + 1];
+    const pz = positions[p3 + 2];
+    const h = Math.max(0, Math.min(1, (py - outMinY) / outSpanY));
+    const shade = 0.80 + 0.24 * h;
+
+    if (options.flagPoleClassification) {
+      const distFromPole = Math.abs((flagWideAlongZ ? pz : px) - flagPoleCoord);
+      const isPole = distFromPole <= flagPoleBand || h < 0.22;
+      if (isPole) {
+        const isFinial = h > 0.90;
+        partColors[p4] = isFinial ? 0.94 : 0.84;
+        partColors[p4 + 1] = isFinial ? 0.78 : 0.86;
+        partColors[p4 + 2] = isFinial ? 0.34 : 0.90;
+        partColors[p4 + 3] = 0.5;
+      } else {
+        partColors[p4] = shade;
+        partColors[p4 + 1] = shade;
+        partColors[p4 + 2] = shade;
+        partColors[p4 + 3] = 0.0;
+      }
+    } else {
+      partColors[p4] = shade;
+      partColors[p4 + 1] = shade;
+      partColors[p4 + 2] = shade;
+      partColors[p4 + 3] = defaultRole;
+    }
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  out.setAttribute('aPartColor', new THREE.BufferAttribute(partColors, 4));
+  const idx = rawGeom.getIndex();
+  if (idx) {
+    out.setIndex(idx.clone());
+  }
+  if (!normAttr) {
+    out.computeVertexNormals();
+  }
+  out.computeBoundingBox();
+  out.computeBoundingSphere();
+  return out;
 }
 
 /** 1. Authentic DP2 Marker silhouette: receiver + ported barrel + grip/ASA + mini speedball hopper. */
@@ -566,6 +948,92 @@ function getSharedKindBaseGeometries(): Record<BspPickupKind, THREE.BufferGeomet
   return cachedKindBaseGeoms;
 }
 
+/** Exposes shared procedural fallback base geometries for reuse by `droppedGearVfx.ts` & tests. */
+export function getSharedPickupBaseGeometry(kind: BspPickupKind): THREE.BufferGeometry {
+  return getSharedKindBaseGeometries()[kind];
+}
+
+// Module-wide normalized real `.md3`/`.md2` geometry cache (ONE shared template per subtype across the entire app!)
+const realPickupGeometryCache = new Map<string, THREE.BufferGeometry>();
+const realPickupLoadPromises = new Map<string, Promise<THREE.BufferGeometry | null>>();
+
+/** Registers a pre-loaded/parsed real `.md3`/`.md2` geometry into the shared subtype cache (idempotent). */
+export function registerRealPickupGeometry(
+  subtypeKey: string,
+  rawGeom: THREE.BufferGeometry,
+  options?: NormalizePickupGeometryOptions,
+): THREE.BufferGeometry {
+  const existing = realPickupGeometryCache.get(subtypeKey);
+  if (existing) return existing;
+  const normalized = createNormalizedPickupGeometry(rawGeom, options);
+  realPickupGeometryCache.set(subtypeKey, normalized);
+  return normalized;
+}
+
+/** Returns a cached normalized real geometry for `subtypeKey`, or `null` if not loaded yet. */
+export function getCachedRealPickupGeometry(subtypeKey: string): THREE.BufferGeometry | null {
+  return realPickupGeometryCache.get(subtypeKey) ?? null;
+}
+
+/** Clears cached real pickup template geometries (primarily for deterministic unit test teardown). */
+export function clearRealPickupGeometryCache(): void {
+  for (const geom of realPickupGeometryCache.values()) {
+    geom.dispose();
+  }
+  realPickupGeometryCache.clear();
+  realPickupLoadPromises.clear();
+}
+
+/**
+ * Optional item loader delegate (wired directly to `md3Loader.ts`'s `loadItemMd3` / `loadItemMd2`).
+ * Silently resolves to `null` when unavailable so standalone mode has zero console errors.
+ */
+async function fetchNormalizedRealPickupGeometry(
+  spec: PickupRealModelSpec,
+): Promise<THREE.BufferGeometry | null> {
+  const cached = realPickupGeometryCache.get(spec.subtypeKey);
+  if (cached) return cached;
+
+  let pending = realPickupLoadPromises.get(spec.subtypeKey);
+  if (!pending) {
+    pending = (async (): Promise<THREE.BufferGeometry | null> => {
+      if (typeof fetch !== 'function') return null;
+      try {
+        let rawGeom: THREE.BufferGeometry | null = null;
+        if (spec.format === 'marker_md3' && spec.markerId) {
+          const grp = await loadThirdPersonMarkerMd3(spec.markerId);
+          if (grp) {
+            for (const ch of grp.children) {
+              if (ch instanceof THREE.Mesh && ch.geometry) {
+                rawGeom = ch.geometry;
+                break;
+              }
+            }
+          }
+        } else if (spec.format === 'md3') {
+          rawGeom = await loadItemMd3(spec.relPath);
+        } else if (spec.format === 'md2') {
+          rawGeom = await loadItemMd2(spec.relPath);
+        }
+        if (!rawGeom) return null;
+        const normalized = createNormalizedPickupGeometry(rawGeom, {
+          targetMaxExtentMeters: spec.targetMaxExtentMeters,
+          tiltZ: spec.tiltZ,
+          tiltX: spec.tiltX,
+          rotateY: spec.rotateY,
+          defaultRole: spec.defaultRole,
+        });
+        realPickupGeometryCache.set(spec.subtypeKey, normalized);
+        return normalized;
+      } catch {
+        return null;
+      }
+    })();
+    realPickupLoadPromises.set(spec.subtypeKey, pending);
+  }
+  return pending;
+}
+
 function createInstancedFromTemplate(
   template: THREE.BufferGeometry,
   capacity: number,
@@ -579,12 +1047,28 @@ function createInstancedFromTemplate(
   return geom;
 }
 
+function replaceInstancedBaseTemplate(
+  geom: THREE.InstancedBufferGeometry,
+  template: THREE.BufferGeometry,
+): void {
+  geom.setIndex(template.index ? template.index : null);
+  geom.setAttribute('position', template.attributes.position);
+  geom.setAttribute('normal', template.attributes.normal);
+  geom.setAttribute('uv', template.attributes.uv);
+  geom.setAttribute('aPartColor', template.attributes.aPartColor);
+  geom.boundingSphere = template.boundingSphere ? template.boundingSphere.clone() : null;
+  geom.boundingBox = template.boundingBox ? template.boundingBox.clone() : null;
+}
+
 // ============================================================================
-// WORLD PICKUPS SYSTEM (MAX 7 INSTANCED DRAW CALLS TOTAL!)
+// WORLD PICKUPS SYSTEM (ULTRA-LOW INSTANCED DRAW CALLS + REAL MD3/MD2 UPGRADE)
 // ============================================================================
 
 interface KindBatch {
+  batchKey: string;
   kind: BspPickupKind;
+  subtypeKey: string | null;
+  usesRealModel: boolean;
   mesh: THREE.Mesh;
   geom: THREE.InstancedBufferGeometry;
   count: number;
@@ -602,12 +1086,20 @@ interface KindBatch {
 interface TrackedPickupState {
   kind: BspPickupKind;
   subtype: string;
+  subtypeKey: string;
   respawnSec: number;
   available: boolean;
   takenAtSec: number;
   visScale: number;
-  batchKind: BspPickupKind;
+  batchKey: string;
   batchSlot: number;
+  settledX: number;
+  settledY: number;
+  settledZ: number;
+  phase: number;
+  baseScale: number;
+  colorHex: number;
+  metalBoost: number;
 }
 
 const PROBE_A: Vec3 = [0, 0, 0];
@@ -684,13 +1176,15 @@ export interface WorldPickupsStats {
   availablePickups: number;
   activeDrawCalls: number;
   byKind: Record<BspPickupKind, number>;
+  realModelsLoaded: number;
 }
 
 /**
  * High-refresh GPU-Instanced 3D DP2 World Pickups + Diegetic Floor Radial-Fill Respawn Rings.
  *
  * - Strictly uses `InstancedBufferGeometry` + `InstancedBufferAttribute` + TSL `NodeMaterial`
- *   (<= 7 vertex attributes per geometry, max 7 draw calls total across 200+ pads!).
+ *   (<= 7 vertex attributes per geometry, max 7 draw calls in procedural mode and 1 shared
+ *   geometry per promoted real `.md3`/`.md2` subtype!).
  * - Zero CPU matrix math for hover/spin (driven by a single `uTime` uniform!).
  * - Zero per-frame heap allocations in `update()`.
  */
@@ -705,10 +1199,12 @@ export class WorldPickupsSystem {
 
   private simTime = 0;
   private qualityPreset: PickupQualityPreset = 'esports';
-  private batches: Partial<Record<BspPickupKind, KindBatch>> = {};
+  private batches = new Map<string, KindBatch>();
   private tracked: TrackedPickupState[] = [];
   private availScratch = new Uint8Array(0);
   private lastTeam1Hex = -1;
+  private mapGeneration = 0;
+  private disposed = false;
 
   // Diegetic floor radial-fill respawn rings (1 InstancedBufferGeometry draw call for ALL pads!)
   private ringMesh: THREE.Mesh | null = null;
@@ -722,6 +1218,7 @@ export class WorldPickupsSystem {
   constructor() {
     this.group.name = 'dp2_world_pickups';
     this.group.userData.dp3NoDynamicShadow = true;
+    this.group.userData.dp3NoReflection = true;
     this.group.userData.dp3NoReflectiveOverride = true;
     const uTime = this.uTime;
 
@@ -815,7 +1312,9 @@ export class WorldPickupsSystem {
       // Clockwise sweep [0..1] starting at 12 o'clock (epsilon avoids atan2(0,0) edge case)
       const angNorm = atan(p.x.negate(), p.y.negate().add(1e-5)).div(PI2).add(0.5);
       const tipDist = abs(angNorm.sub(progress));
-      const tipGlow = smoothstep(float(0.06), float(0.0), tipDist).mul(float(1.0).sub(avail)).mul(step(float(0.02), progress));
+      const tipGlow = smoothstep(float(0.06), float(0.0), tipDist)
+        .mul(float(1.0).sub(avail))
+        .mul(step(float(0.02), progress));
       // Warm-white leading edge spark on radial countdown arc; crisp category tint when available
       const base = mix(col.mul(0.95), col.mul(1.22), avail);
       return mix(base, vec3(1.0, 1.0, 1.0), tipGlow.mul(0.72));
@@ -855,13 +1354,12 @@ export class WorldPickupsSystem {
   }
 
   private clearMapMeshes(): void {
-    for (const kind of ALL_PICKUP_KINDS) {
-      const batch = this.batches[kind];
-      if (!batch) continue;
+    this.mapGeneration++;
+    for (const batch of this.batches.values()) {
       this.group.remove(batch.mesh);
       batch.geom.dispose();
     }
-    this.batches = {};
+    this.batches.clear();
     if (this.ringMesh) {
       this.group.remove(this.ringMesh);
       this.ringMesh = null;
@@ -875,16 +1373,105 @@ export class WorldPickupsSystem {
     this.lastTeam1Hex = -1;
   }
 
+  private createBatchFromIndices(
+    batchKey: string,
+    kind: BspPickupKind,
+    subtypeKey: string | null,
+    indices: readonly number[],
+    template: THREE.BufferGeometry,
+    usesRealModel: boolean,
+  ): KindBatch {
+    const count = indices.length;
+    const geom = createInstancedFromTemplate(template, count);
+    const globalIndices = new Int32Array(count);
+    const posPhase = new Float32Array(count * 4);
+    const scaleVis = new Float32Array(count * 4);
+    const colorMeta = new Float32Array(count * 4);
+
+    let anyVisible = false;
+    for (let s = 0; s < count; s++) {
+      const gi = indices[s];
+      const tr = this.tracked[gi];
+      globalIndices[s] = gi;
+      tr.batchKey = batchKey;
+      tr.batchSlot = s;
+
+      const o = s * 4;
+      posPhase[o] = tr.settledX;
+      posPhase[o + 1] = tr.settledY;
+      posPhase[o + 2] = tr.settledZ;
+      posPhase[o + 3] = tr.phase;
+
+      // Real subtype-specific meshes (e.g. co2/12g..20oz, g_pgp..g_carbine) already carry exact physical scale!
+      const sc = usesRealModel && subtypeKey !== null ? 1.0 : tr.baseScale;
+      scaleVis[o] = sc;
+      scaleVis[o + 1] = sc;
+      scaleVis[o + 2] = sc;
+      scaleVis[o + 3] = tr.visScale;
+      if (tr.visScale > 0.005) anyVisible = true;
+
+      SCRATCH_COLOR.setHex(tr.colorHex);
+      colorMeta[o] = SCRATCH_COLOR.r;
+      colorMeta[o + 1] = SCRATCH_COLOR.g;
+      colorMeta[o + 2] = SCRATCH_COLOR.b;
+      colorMeta[o + 3] = tr.metalBoost;
+    }
+
+    const posPhaseAttr = new THREE.InstancedBufferAttribute(posPhase, 4);
+    const scaleVisAttr = new THREE.InstancedBufferAttribute(scaleVis, 4);
+    scaleVisAttr.setUsage(THREE.DynamicDrawUsage);
+    const colorMetaAttr = new THREE.InstancedBufferAttribute(colorMeta, 4);
+
+    geom.setAttribute('aInstPosPhase', posPhaseAttr);
+    geom.setAttribute('aInstScaleVis', scaleVisAttr);
+    geom.setAttribute('aInstColor', colorMetaAttr);
+
+    const mesh = new THREE.Mesh(geom, this.pickupMat);
+    mesh.name = `pickups_${batchKey.replace(/[^a-z0-9_]+/gi, '_')}`;
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.visible = anyVisible;
+    mesh.userData.dp3NoDynamicShadow = true;
+    mesh.userData.dp3NoReflection = true;
+    mesh.userData.dp3NoReflectiveOverride = true;
+    this.group.add(mesh);
+
+    const batch: KindBatch = {
+      batchKey,
+      kind,
+      subtypeKey,
+      usesRealModel,
+      mesh,
+      geom,
+      count,
+      globalIndices,
+      posPhase,
+      scaleVis,
+      colorMeta,
+      posPhaseAttr,
+      scaleVisAttr,
+      colorMetaAttr,
+      scaleDirty: false,
+    };
+    this.batches.set(batchKey, batch);
+    return batch;
+  }
+
   /**
    * Builds compact GPU-instanced batches for all pickups in `map.pickups` (max 6 pickup draw calls +
-   * 1 floor ring draw call = 7 draw calls total regardless of pickup count!).
+   * 1 floor ring draw call = 7 draw calls synchronously with procedural fallback, then seamlessly
+   * promotes subtypes in the background to shared real `.md3`/`.md2` geometries when served!).
    */
   setMap(map: BspMapData, collider?: BspCollider | null): void {
     this.clearMapMeshes();
+    if (this.disposed) return;
+
     const raw = map.pickups;
     const total = raw.length;
     if (total === 0) return;
 
+    const gen = this.mapGeneration;
     this.availScratch = new Uint8Array(total);
     this.tracked = new Array<TrackedPickupState>(total);
 
@@ -896,9 +1483,6 @@ export class WorldPickupsSystem {
       ammo: [],
       grenade: [],
     };
-    const settledX = new Float32Array(total);
-    const settledY = new Float32Array(total);
-    const settledZ = new Float32Array(total);
     const floorYArr = new Float32Array(total);
     const minMapFloorQ2Z = map.bounds.mins[2];
     const minMapFloorY = minMapFloorQ2Z * Q2_TO_M;
@@ -913,96 +1497,43 @@ export class WorldPickupsSystem {
       const threeY = settled.pickupQ2Z * Q2_TO_M + 0.16;
       const threeZ = -oy * Q2_TO_M;
       const floorY = Math.max(minMapFloorY, settled.floorQ2Z * Q2_TO_M) + 0.024;
-
-      settledX[i] = threeX;
-      settledY[i] = Math.max(floorY + 0.42, threeY);
-      settledZ[i] = threeZ;
+      const finalY = Math.max(floorY + 0.42, threeY);
       floorYArr[i] = floorY;
 
       const list = indicesByKind[pk.kind];
       const slot = list.length;
       list.push(i);
 
+      const metalBoost =
+        pk.kind === 'barrel' ? 0.88 : pk.kind === 'co2' ? 0.78 : pk.kind === 'marker' ? 0.66 : 0.34;
+
       this.tracked[i] = {
         kind: pk.kind,
         subtype: pk.subtype,
+        subtypeKey: resolvePickupSubtypeKey(pk.kind, pk.subtype),
         respawnSec: PICKUP_RESPAWN_SECONDS[pk.kind] ?? 15,
         available: true,
         takenAtSec: 0,
         visScale: 1.0,
-        batchKind: pk.kind,
+        batchKey: pk.kind,
         batchSlot: slot,
+        settledX: threeX,
+        settledY: finalY,
+        settledZ: threeZ,
+        phase: (i * 1.6180339) % (Math.PI * 2),
+        baseScale: getPickupSubtypeScale(pk.kind, pk.subtype),
+        colorHex: getPickupKindColorHex(pk.kind, pk.subtype, map.teamColors),
+        metalBoost,
       };
     }
 
     const templates = getSharedKindBaseGeometries();
 
-    // Build 1 InstancedBufferGeometry draw call per present pickup kind
+    // Build 1 InstancedBufferGeometry draw call per present pickup kind (promotes to real MD3/MD2 in-place or per-subtype!)
     for (const kind of ALL_PICKUP_KINDS) {
       const list = indicesByKind[kind];
-      const count = list.length;
-      if (count === 0) continue;
-
-      const geom = createInstancedFromTemplate(templates[kind], count);
-      const globalIndices = new Int32Array(count);
-      const posPhase = new Float32Array(count * 4);
-      const scaleVis = new Float32Array(count * 4);
-      const colorMeta = new Float32Array(count * 4);
-
-      const metalBoost = kind === 'barrel' ? 0.88 : kind === 'co2' ? 0.78 : kind === 'marker' ? 0.66 : 0.34;
-
-      for (let s = 0; s < count; s++) {
-        const gi = list[s];
-        const pk = raw[gi];
-        globalIndices[s] = gi;
-
-        const o = s * 4;
-        posPhase[o] = settledX[gi];
-        posPhase[o + 1] = settledY[gi];
-        posPhase[o + 2] = settledZ[gi];
-        posPhase[o + 3] = (gi * 1.6180339) % (Math.PI * 2);
-
-        const sc = getPickupSubtypeScale(kind, pk.subtype);
-        scaleVis[o] = sc;
-        scaleVis[o + 1] = sc;
-        scaleVis[o + 2] = sc;
-        scaleVis[o + 3] = 1.0;
-
-        SCRATCH_COLOR.setHex(getPickupKindColorHex(kind, pk.subtype, map.teamColors));
-        colorMeta[o] = SCRATCH_COLOR.r;
-        colorMeta[o + 1] = SCRATCH_COLOR.g;
-        colorMeta[o + 2] = SCRATCH_COLOR.b;
-        colorMeta[o + 3] = metalBoost;
-      }
-
-      const posPhaseAttr = new THREE.InstancedBufferAttribute(posPhase, 4);
-      const scaleVisAttr = new THREE.InstancedBufferAttribute(scaleVis, 4);
-      scaleVisAttr.setUsage(THREE.DynamicDrawUsage);
-      const colorMetaAttr = new THREE.InstancedBufferAttribute(colorMeta, 4);
-
-      geom.setAttribute('aInstPosPhase', posPhaseAttr);
-      geom.setAttribute('aInstScaleVis', scaleVisAttr);
-      geom.setAttribute('aInstColor', colorMetaAttr);
-
-      const mesh = new THREE.Mesh(geom, this.pickupMat);
-      mesh.name = `pickups_${kind}`;
-      mesh.frustumCulled = false;
-      this.group.add(mesh);
-
-      this.batches[kind] = {
-        kind,
-        mesh,
-        geom,
-        count,
-        globalIndices,
-        posPhase,
-        scaleVis,
-        colorMeta,
-        posPhaseAttr,
-        scaleVisAttr,
-        colorMetaAttr,
-        scaleDirty: false,
-      };
+      if (list.length === 0) continue;
+      this.createBatchFromIndices(kind, kind, null, list, templates[kind], false);
     }
 
     // Build 1 InstancedBufferGeometry draw call for ALL diegetic floor radial-fill respawn rings!
@@ -1016,12 +1547,13 @@ export class WorldPickupsSystem {
 
     for (let i = 0; i < total; i++) {
       const pk = raw[i];
+      const tr = this.tracked[i];
       const o4 = i * 4;
       const o3 = i * 3;
       const radius = pk.kind === 'marker' ? 0.96 : pk.kind === 'barrel' ? 0.88 : 0.78;
-      ringPosRadius[o4] = settledX[i];
+      ringPosRadius[o4] = tr.settledX;
       ringPosRadius[o4 + 1] = floorYArr[i];
-      ringPosRadius[o4 + 2] = settledZ[i];
+      ringPosRadius[o4 + 2] = tr.settledZ;
       ringPosRadius[o4 + 3] = radius;
 
       SCRATCH_COLOR.setHex(PICKUP_CATEGORY_HEX[pk.kind] ?? 0x57e86b);
@@ -1048,8 +1580,13 @@ export class WorldPickupsSystem {
     const ringMesh = new THREE.Mesh(ringGeom, this.ringMat);
     ringMesh.name = 'pickup_respawn_rings';
     ringMesh.frustumCulled = false;
+    ringMesh.castShadow = false;
+    ringMesh.receiveShadow = false;
     ringMesh.renderOrder = 1;
     ringMesh.visible = this.qualityPreset !== 'raw';
+    ringMesh.userData.dp3NoDynamicShadow = true;
+    ringMesh.userData.dp3NoReflection = true;
+    ringMesh.userData.dp3NoReflectiveOverride = true;
     this.group.add(ringMesh);
 
     this.ringMesh = ringMesh;
@@ -1059,6 +1596,126 @@ export class WorldPickupsSystem {
     this.ringState = ringState;
     this.ringStateAttr = ringStateAttr;
     this.ringPendingUpload = false;
+
+    // Kick off non-blocking real `.md3`/`.md2` hydration (fails silently when DP3_PBALL_DIR is absent!)
+    void this.hydrateRealModelsForGeneration(gen);
+  }
+
+  /**
+   * Promotes all pickups on the current map matching `subtypeKey` to a shared normalized real
+   * `.md3`/`.md2` geometry (1 `InstancedBufferGeometry` draw call per unique subtype across the map;
+   * zero extra draw calls when a kind has a single subtype!).
+   */
+  promoteSubtypeGeometry(subtypeKey: string, rawOrNormalizedGeom: THREE.BufferGeometry): boolean {
+    if (this.disposed || this.tracked.length === 0) return false;
+
+    // Locate all tracked pickup indices matching this subtypeKey
+    const matchingIndices: number[] = [];
+    let matchedKind: BspPickupKind | null = null;
+    for (let i = 0; i < this.tracked.length; i++) {
+      if (this.tracked[i].subtypeKey === subtypeKey) {
+        matchingIndices.push(i);
+        matchedKind = this.tracked[i].kind;
+      }
+    }
+    if (matchingIndices.length === 0 || !matchedKind) return false;
+
+    const spec = resolvePickupRealModelSpec(matchedKind, this.tracked[matchingIndices[0]].subtype);
+    const template = rawOrNormalizedGeom.getAttribute('aPartColor')
+      ? rawOrNormalizedGeom
+      : registerRealPickupGeometry(subtypeKey, rawOrNormalizedGeom, {
+          targetMaxExtentMeters: spec?.targetMaxExtentMeters ?? 0.45,
+          tiltZ: spec?.tiltZ,
+          tiltX: spec?.tiltX,
+          rotateY: spec?.rotateY,
+          defaultRole: spec?.defaultRole ?? 0,
+        });
+
+    // Check if an existing subtype batch already exists -> swap template in-place
+    const existingSub = this.batches.get(subtypeKey);
+    if (existingSub) {
+      replaceInstancedBaseTemplate(existingSub.geom, template);
+      existingSub.usesRealModel = true;
+      return true;
+    }
+
+    // Check if the kind-level batch contains ONLY this subtype -> promote in-place (ZERO extra draw calls!)
+    const kindBatch = this.batches.get(matchedKind);
+    if (kindBatch && kindBatch.count === matchingIndices.length) {
+      replaceInstancedBaseTemplate(kindBatch.geom, template);
+      kindBatch.subtypeKey = subtypeKey;
+      kindBatch.usesRealModel = true;
+      for (let s = 0; s < kindBatch.count; s++) {
+        const o = s * 4;
+        kindBatch.scaleVis[o] = 1.0;
+        kindBatch.scaleVis[o + 1] = 1.0;
+        kindBatch.scaleVis[o + 2] = 1.0;
+      }
+      kindBatch.scaleVisAttr.needsUpdate = true;
+      return true;
+    }
+
+    // Multiple subtypes share this kind -> split matching subtype into its own shared InstancedBufferGeometry
+    if (kindBatch) {
+      const remaining: number[] = [];
+      for (let s = 0; s < kindBatch.count; s++) {
+        const gi = kindBatch.globalIndices[s];
+        if (this.tracked[gi].subtypeKey !== subtypeKey) {
+          remaining.push(gi);
+        }
+      }
+      this.group.remove(kindBatch.mesh);
+      kindBatch.geom.dispose();
+      this.batches.delete(matchedKind);
+
+      if (remaining.length > 0) {
+        const fallbackTemplate = getSharedKindBaseGeometries()[matchedKind];
+        this.createBatchFromIndices(matchedKind, matchedKind, null, remaining, fallbackTemplate, false);
+      }
+    }
+
+    this.createBatchFromIndices(subtypeKey, matchedKind, subtypeKey, matchingIndices, template, true);
+    return true;
+  }
+
+  /**
+   * Asynchronously hydrates unique real `.md3`/`.md2` pickup meshes present on the active map,
+   * sharing ONE normalized geometry per subtype across all pads. Safe to await in tests or fire-and-forget.
+   */
+  async hydrateRealModels(): Promise<number> {
+    return this.hydrateRealModelsForGeneration(this.mapGeneration);
+  }
+
+  private async hydrateRealModelsForGeneration(gen: number): Promise<number> {
+    if (this.disposed || this.tracked.length === 0) return 0;
+
+    // Collect unique specs present on the current map
+    const specs = new Map<string, PickupRealModelSpec>();
+    for (let i = 0; i < this.tracked.length; i++) {
+      const tr = this.tracked[i];
+      if (specs.has(tr.subtypeKey)) continue;
+      const spec = resolvePickupRealModelSpec(tr.kind, tr.subtype);
+      if (spec) specs.set(tr.subtypeKey, spec);
+    }
+    if (specs.size === 0) return 0;
+
+    const results = await Promise.all(
+      Array.from(specs.values()).map(async (spec) => ({
+        spec,
+        geom: await fetchNormalizedRealPickupGeometry(spec),
+      })),
+    );
+
+    if (this.disposed || this.mapGeneration !== gen) return 0;
+
+    let promoted = 0;
+    for (const { spec, geom } of results) {
+      if (!geom) continue;
+      if (this.promoteSubtypeGeometry(spec.subtypeKey, geom)) {
+        promoted++;
+      }
+    }
+    return promoted;
   }
 
   /**
@@ -1077,6 +1734,11 @@ export class WorldPickupsSystem {
     }
   }
 
+  /** Alias matching Wave 2 VFX systems (`setPreset('esports' | 'ultra' | 'raw')`). */
+  setPreset(preset: PickupQualityPreset): void {
+    this.setQualityPreset(preset);
+  }
+
   getQualityPreset(): PickupQualityPreset {
     return this.qualityPreset;
   }
@@ -1088,7 +1750,7 @@ export class WorldPickupsSystem {
   update(
     dt: number,
     pickupMask?: number[],
-    teamColors?: { 1: TeamColor; 2: TeamColor },
+    teamColors?: TeamColorsMap,
   ): void {
     const safeDt = Number.isFinite(dt) ? Math.min(0.05, Math.max(0, dt)) : 0;
     this.simTime += safeDt;
@@ -1102,17 +1764,17 @@ export class WorldPickupsSystem {
       const t1Hex = TEAM_HEX[teamColors[1]];
       if (t1Hex !== this.lastTeam1Hex) {
         this.lastTeam1Hex = t1Hex;
-        const ammoBatch = this.batches.ammo;
-        if (ammoBatch) {
+        for (const batch of this.batches.values()) {
+          if (batch.kind !== 'ammo') continue;
           SCRATCH_COLOR.setHex(t1Hex);
-          const cm = ammoBatch.colorMeta;
-          for (let s = 0; s < ammoBatch.count; s++) {
+          const cm = batch.colorMeta;
+          for (let s = 0; s < batch.count; s++) {
             const o = s * 4;
             cm[o] = SCRATCH_COLOR.r;
             cm[o + 1] = SCRATCH_COLOR.g;
             cm[o + 2] = SCRATCH_COLOR.b;
           }
-          ammoBatch.colorMetaAttr.needsUpdate = true;
+          batch.colorMetaAttr.needsUpdate = true;
         }
       }
     }
@@ -1140,7 +1802,7 @@ export class WorldPickupsSystem {
       if (Math.abs(tr.visScale - targetVis) > 0.002) {
         tr.visScale += (targetVis - tr.visScale) * (popSpeed > 0 ? popSpeed : 1);
         if (Math.abs(tr.visScale - targetVis) <= 0.005) tr.visScale = targetVis;
-        const batch = this.batches[tr.batchKind];
+        const batch = this.batches.get(tr.batchKey);
         if (batch) {
           batch.scaleVis[tr.batchSlot * 4 + 3] = tr.visScale;
           batch.scaleDirty = true;
@@ -1162,13 +1824,11 @@ export class WorldPickupsSystem {
       }
     }
 
-    for (const kind of ALL_PICKUP_KINDS) {
-      const batch = this.batches[kind];
-      if (!batch) continue;
+    for (const batch of this.batches.values()) {
       if (batch.scaleDirty) {
         batch.scaleDirty = false;
         batch.scaleVisAttr.needsUpdate = true;
-        // Skip draw call completely if every pickup of this kind is currently taken
+        // Skip draw call completely if every pickup in this batch is currently taken
         let anyVisible = false;
         for (let s = 0; s < batch.count; s++) {
           if (batch.scaleVis[s * 4 + 3] > 0.005) {
@@ -1207,9 +1867,10 @@ export class WorldPickupsSystem {
       if (tr.available) availablePickups++;
     }
     let activeDrawCalls = 0;
-    for (const kind of ALL_PICKUP_KINDS) {
-      const b = this.batches[kind];
-      if (b && b.mesh.visible) activeDrawCalls++;
+    let realModelsLoaded = 0;
+    for (const b of this.batches.values()) {
+      if (b.mesh.visible) activeDrawCalls++;
+      if (b.usesRealModel) realModelsLoaded++;
     }
     if (this.ringMesh && this.ringMesh.visible && this.tracked.length > 0) {
       activeDrawCalls++;
@@ -1219,10 +1880,12 @@ export class WorldPickupsSystem {
       availablePickups,
       activeDrawCalls,
       byKind,
+      realModelsLoaded,
     };
   }
 
   dispose(): void {
+    this.disposed = true;
     this.clearMapMeshes();
     this.pickupMat.dispose();
     this.ringMat.dispose();

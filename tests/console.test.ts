@@ -38,6 +38,7 @@ import {
   VALID_CALLVOTE_KINDS,
   VALID_GAME_MODES,
   VALID_SPECTATE_MODES,
+  VALID_TEAM_CHOICES,
   attachDp2Console,
   tokenizeCommandLine,
 } from '../apps/client/src/console/index.js';
@@ -284,10 +285,16 @@ describe('Round 6 Lane J: KeybindStore (Q2/DP2 keybinds & safe defaults)', () =>
     expect(store.getBinding('r')).toBe('wipevisor');
     expect(store.getBinding('f2')).toBe('toggle r_preset raw esports ultra');
     expect(store.getBinding('~')).toBe('toggleconsole');
+    expect(store.getBinding('y')).toBe('messagemode');
+    expect(store.getBinding('u')).toBe('messagemode2');
     expect(store.resolveKeyEvent('KeyW')).toBe('+forward');
+    expect(store.resolveKeyEvent('KeyY')).toBe('messagemode');
+    expect(store.resolveKeyEvent('KeyU')).toBe('messagemode2');
     expect(store.resolveMouseButton(0)).toBe('+attack');
     expect(store.resolveWheel(120)).toBe('+moveup');
     expect(DEFAULT_KEYBINDS['~']).toBe('toggleconsole');
+    expect(DEFAULT_KEYBINDS['y']).toBe('messagemode');
+    expect(DEFAULT_KEYBINDS['u']).toBe('messagemode2');
   });
 
   it('supports bind, unbind, unbindall safe-default preservation, semicolon chaining, and persistence', () => {
@@ -719,6 +726,96 @@ describe('Round 6 Lane J: ConsoleEngine (Q2/DP2 parser, commands, scrollback, hi
     const bare = new ConsoleEngine({ greeting: false });
     bare.execute('record; stop; playdemo; highlight 12');
     expect(bare.getLines().filter((l) => l.level === 'warn').length).toBe(4);
+  });
+
+  it('executes classic DP2 chat, 4-team join, gear-drop, and messagemode commands with Tab-autocomplete', () => {
+    const sendChat = vi.fn((scope: 'all' | 'team', text: string) => `CHAT:${scope}:${text}`);
+    const setTeam = vi.fn((choice: string) => `TEAM:${choice}`);
+    const dropGear = vi.fn((kind: string) => `DROP:${kind}`);
+    const openChatInput = vi.fn();
+
+    const engine = new ConsoleEngine({
+      bridge: { sendChat, setTeam, dropGear, openChatInput },
+      greeting: false,
+    });
+
+    // say & say_team
+    engine.execute('say gg wp everyone');
+    expect(sendChat).toHaveBeenNthCalledWith(1, 'all', 'gg wp everyone');
+    engine.execute('say_team rushing left bunker');
+    expect(sendChat).toHaveBeenNthCalledWith(2, 'team', 'rushing left bunker');
+    expect(engine.getLines().some((l) => l.text === 'CHAT:team:rushing left bunker')).toBe(true);
+
+    // Empty say/say_team emits usage warning without calling bridge
+    engine.execute('say; say_team');
+    expect(sendChat).toHaveBeenCalledTimes(2);
+    expect(engine.getLines().filter((l) => l.level === 'warn').length).toBeGreaterThanOrEqual(2);
+
+    // join & widened team (all 4 teams + color names + short aliases + auto + obs/spectate)
+    engine.execute('join red; join blue; join yellow; join purple; join 3; join 4; join auto; join obs; join spectate');
+    expect(setTeam.mock.calls.map((c) => c[0])).toEqual([
+      'red',
+      'blue',
+      'yellow',
+      'purple',
+      '3',
+      '4',
+      'auto',
+      'obs',
+      'spectate',
+    ]);
+    engine.execute('team y; team p; team observer; join swap');
+    expect(setTeam.mock.calls.slice(9).map((c) => c[0])).toEqual(['yellow', 'purple', 'spectate', 'auto']);
+
+    // Invalid join warns cleanly
+    const callsBeforeInvalid = setTeam.mock.calls.length;
+    engine.execute('join chartreuse; join');
+    expect(setTeam.mock.calls.length).toBe(callsBeforeInvalid);
+
+    // Spectate fallback when neither setTeam nor switchTeam is bound
+    const spectateOnly = vi.fn();
+    const specEngine = new ConsoleEngine({ bridge: { spectate: spectateOnly }, greeting: false });
+    specEngine.execute('join obs; join spectate');
+    expect(spectateOnly).toHaveBeenCalledTimes(2);
+    expect(spectateOnly).toHaveBeenCalledWith('chase');
+
+    // Gear-drop commands: dropgun, dropflag, dropco2, emptyco2
+    engine.execute('dropgun; dropflag; dropco2; emptyco2');
+    expect(dropGear.mock.calls.map((c) => c[0])).toEqual(['gun', 'flag', 'co2', 'emptyco2']);
+    expect(engine.getLines().some((l) => l.text === 'DROP:emptyco2')).toBe(true);
+
+    // messagemode / messagemode2 open [Y]/[U] chat prompts
+    engine.execute('messagemode; messagemode2');
+    expect(openChatInput).toHaveBeenNthCalledWith(1, 'all');
+    expect(openChatInput).toHaveBeenNthCalledWith(2, 'team');
+
+    // Included in help, cmdlist, and Tab-autocomplete
+    engine.clear();
+    engine.execute('help');
+    const helpText = engine.getLines().map((l) => l.text).join('\n');
+    for (const cmd of ['say', 'say_team', 'join', 'dropgun', 'dropflag', 'dropco2', 'emptyco2']) {
+      expect(helpText).toContain(cmd);
+    }
+
+    engine.clear();
+    engine.execute('cmdlist');
+    const cmdText = engine.getLines().map((l) => l.text).join('\n');
+    for (const cmd of ['say', 'say_team', 'join', 'dropgun', 'dropflag', 'dropco2', 'emptyco2']) {
+      expect(cmdText).toContain(cmd);
+    }
+
+    expect(engine.autocomplete('say_').matches).toContain('say_team');
+    expect(engine.autocomplete('drop').matches).toEqual(
+      expect.arrayContaining(['dropco2', 'dropflag', 'dropgun']),
+    );
+    expect(engine.autocomplete('emptyc').matches).toContain('emptyco2');
+    expect(engine.autocomplete('join ').matches).toEqual(expect.arrayContaining([...VALID_TEAM_CHOICES]));
+    expect(engine.autocomplete('team ').matches).toEqual(expect.arrayContaining([...VALID_TEAM_CHOICES]));
+
+    // Bare bridge warns gracefully on chat & gear-drop commands
+    const bare = new ConsoleEngine({ greeting: false });
+    bare.execute('say hello; say_team hi; dropgun; dropflag; dropco2; emptyco2');
+    expect(bare.getLines().filter((l) => l.level === 'warn').length).toBe(6);
   });
 });
 

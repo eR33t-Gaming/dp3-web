@@ -90,6 +90,7 @@ const V_CLIP: Vec3 = [0, 0, 0];
 const V_PRIMAL_V: Vec3 = [0, 0, 0];
 const V_SHRUNK_MINS: Vec3 = [0, 0, 0];
 const V_SHRUNK_MAXS: Vec3 = [0, 0, 0];
+const V_UNSTICK: Vec3 = [0, 0, 0];
 const PLANES_X = new Float32Array(5);
 const PLANES_Y = new Float32Array(5);
 const PLANES_Z = new Float32Array(5);
@@ -316,7 +317,7 @@ function traceWithPlatsInto(
       out.endpos[0] = sx + (ex - sx) * out.fraction;
       out.endpos[1] = sy + (ey - sy) * out.fraction;
       out.endpos[2] = sz + (ez - sz) * out.fraction;
-    } else if (out.startsolid) {
+    } else if (out.allsolid || (out.startsolid && sx === ex && sy === ey && sz === ez)) {
       out.hit = true;
       out.endpos[0] = sx;
       out.endpos[1] = sy;
@@ -324,6 +325,136 @@ function traceWithPlatsInto(
     }
   }
   return out;
+}
+
+const UNSTICK_EPS = 0.0625;
+const UNSTICK_AXIS_PEN = new Float64Array(6);
+const UNSTICK_AXIS_TARGET = new Float64Array(6);
+const UNSTICK_AXIS_ORDER = new Int8Array(6);
+
+/**
+ * Zero-allocation anti-snag depenetration against dynamic solid boxes (moving `func_door`s,
+ * `func_plat`s, intact `func_breakable`s). Prefers pushing along a moving box's velocity axis
+ * when penetration is shallow, falling back to minimum penetration while verifying against BSP
+ * so players are never trapped or shoved into solid walls.
+ */
+function resolveDynamicBoxOverlap(
+  collider: BspCollider,
+  origin: Vec3,
+  maxs: Vec3,
+  plats: readonly PlatColliderBox[],
+): void {
+  const minX = PLAYER_MINS[0];
+  const minY = PLAYER_MINS[1];
+  const minZ = PLAYER_MINS[2];
+  const maxX = maxs[0];
+  const maxY = maxs[1];
+  const maxZ = maxs[2];
+
+  for (let i = 0; i < plats.length; i++) {
+    const box = plats[i];
+    const loX = box.mins[0] - maxX;
+    const hiX = box.maxs[0] - minX;
+    const loY = box.mins[1] - maxY;
+    const hiY = box.maxs[1] - minY;
+    const loZ = box.mins[2] - maxZ;
+    const hiZ = box.maxs[2] - minZ;
+
+    const ox = origin[0];
+    const oy = origin[1];
+    const oz = origin[2];
+    if (ox <= loX || ox >= hiX || oy <= loY || oy >= hiY || oz <= loZ || oz >= hiZ) {
+      continue;
+    }
+
+    // 6 candidate escape faces: 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
+    UNSTICK_AXIS_PEN[0] = ox - loX;
+    UNSTICK_AXIS_TARGET[0] = loX - UNSTICK_EPS;
+    UNSTICK_AXIS_PEN[1] = hiX - ox;
+    UNSTICK_AXIS_TARGET[1] = hiX + UNSTICK_EPS;
+    UNSTICK_AXIS_PEN[2] = oy - loY;
+    UNSTICK_AXIS_TARGET[2] = loY - UNSTICK_EPS;
+    UNSTICK_AXIS_PEN[3] = hiY - oy;
+    UNSTICK_AXIS_TARGET[3] = hiY + UNSTICK_EPS;
+    UNSTICK_AXIS_PEN[4] = oz - loZ;
+    UNSTICK_AXIS_TARGET[4] = loZ - UNSTICK_EPS;
+    UNSTICK_AXIS_PEN[5] = hiZ - oz;
+    UNSTICK_AXIS_TARGET[5] = hiZ + UNSTICK_EPS;
+
+    for (let k = 0; k < 6; k++) UNSTICK_AXIS_ORDER[k] = k;
+
+    // Insertion-sort 6 axes by ascending penetration depth
+    for (let a = 1; a < 6; a++) {
+      const idx = UNSTICK_AXIS_ORDER[a];
+      const pen = UNSTICK_AXIS_PEN[idx];
+      let b = a - 1;
+      while (b >= 0 && UNSTICK_AXIS_PEN[UNSTICK_AXIS_ORDER[b]] > pen) {
+        UNSTICK_AXIS_ORDER[b + 1] = UNSTICK_AXIS_ORDER[b];
+        b--;
+      }
+      UNSTICK_AXIS_ORDER[b + 1] = idx;
+    }
+
+    // If box is actively moving along an axis and that travel-side push is shallow (<= 24u), try it first
+    const vx = box.velocityX ?? 0;
+    const vy = box.velocityY ?? 0;
+    const vz = box.velocityZ;
+    const ax = Math.abs(vx);
+    const ay = Math.abs(vy);
+    const az = Math.abs(vz);
+    let preferred = -1;
+    if (ax >= ay && ax >= az && ax > 1) {
+      preferred = vx > 0 ? 1 : 0;
+    } else if (ay >= az && ay > 1) {
+      preferred = vy > 0 ? 3 : 2;
+    } else if (az > 1) {
+      preferred = vz > 0 ? 5 : 4;
+    }
+    if (preferred >= 0 && UNSTICK_AXIS_PEN[preferred] <= 24) {
+      let pos = 0;
+      for (; pos < 6; pos++) {
+        if (UNSTICK_AXIS_ORDER[pos] === preferred) break;
+      }
+      for (let m = pos; m > 0; m--) {
+        UNSTICK_AXIS_ORDER[m] = UNSTICK_AXIS_ORDER[m - 1];
+      }
+      UNSTICK_AXIS_ORDER[0] = preferred;
+    }
+
+    // Shrink BSP clearance check by 0.0625u so flush floor/wall tangents (e.g. z=24 on z=0 floor)
+    // are not misclassified as solid while real wall penetration is still strictly rejected.
+    V_SHRUNK_MINS[0] = minX + UNSTICK_EPS;
+    V_SHRUNK_MINS[1] = minY + UNSTICK_EPS;
+    V_SHRUNK_MINS[2] = minZ + UNSTICK_EPS;
+    V_SHRUNK_MAXS[0] = maxX - UNSTICK_EPS;
+    V_SHRUNK_MAXS[1] = maxY - UNSTICK_EPS;
+    V_SHRUNK_MAXS[2] = maxZ - UNSTICK_EPS;
+
+    for (let k = 0; k < 6; k++) {
+      const axis = UNSTICK_AXIS_ORDER[k];
+      V_UNSTICK[0] = ox;
+      V_UNSTICK[1] = oy;
+      V_UNSTICK[2] = oz;
+      if (axis === 0 || axis === 1) V_UNSTICK[0] = UNSTICK_AXIS_TARGET[axis];
+      else if (axis === 2 || axis === 3) V_UNSTICK[1] = UNSTICK_AXIS_TARGET[axis];
+      else V_UNSTICK[2] = UNSTICK_AXIS_TARGET[axis];
+
+      const tr = collider.traceBoxInto(
+        V_SHRUNK_MINS,
+        V_SHRUNK_MAXS,
+        V_UNSTICK,
+        V_UNSTICK,
+        MASK_PLAYERSOLID,
+        TR_A,
+      );
+      if (!tr.allsolid && !tr.startsolid) {
+        origin[0] = V_UNSTICK[0];
+        origin[1] = V_UNSTICK[1];
+        origin[2] = V_UNSTICK[2];
+        break;
+      }
+    }
+  }
 }
 
 function clipVelocityInto(
@@ -1020,6 +1151,16 @@ export function stepPmove(
   const fwd3Z = sinP;
 
   catWaterJumpTime = state.waterJumpTime ?? 0;
+
+  // 0. Ensure moving dynamic boxes (doors/plats) never leave a player snagged startsolid
+  if (activePlats) {
+    resolveDynamicBoxOverlap(
+      collider,
+      state.origin,
+      state.ducked ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS,
+      activePlats,
+    );
+  }
 
   // 1. Initial duck hull + first position categorization (ground, ramp, water)
   let maxs = checkDuck(collider, state, input, cfg, activePlats);

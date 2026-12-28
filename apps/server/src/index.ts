@@ -19,6 +19,7 @@ import {
   encodeServerPing,
   isGameMode,
   isSpectateMode,
+  isTeamId,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
 import { ClientConnection, GameRoom, RoomManager } from './roomManager.js';
@@ -127,7 +128,13 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
       return;
     }
 
-    // Read-only stream of DP2 maps / DP3 remastered PBR textures / skies / sounds
+    if (url.pathname === '/api/demos') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ demos: maps.listDemos(), pballMounted: Boolean(maps.pballDir) }));
+      return;
+    }
+
+    // Read-only stream of DP2 maps / DP3 remastered PBR textures / skies / sounds / models / demos
     if (url.pathname.startsWith('/assets/pball/')) {
       const rel = url.pathname.slice('/assets/pball/'.length);
       const full = maps.resolveSafeAssetPath(rel);
@@ -333,11 +340,34 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
 
       if (msg.type === 'input') {
         currentRoom.handleInput(playerId, msg.input);
+      } else if (msg.type === 'chat') {
+        if ((msg.scope === 'all' || msg.scope === 'team') && typeof msg.text === 'string') {
+          currentRoom.handleChat(playerId, msg.scope, msg.text);
+        }
+      } else if (msg.type === 'join_team') {
+        if (msg.team === 0 || msg.team === 'auto' || isTeamId(msg.team)) {
+          if (currentRoom.joinTeam(playerId, msg.team)) {
+            currentRoom.broadcastMeta(manager.listSummaries());
+          }
+        }
+      } else if (msg.type === 'drop_item') {
+        if (
+          msg.kind === 'gun' ||
+          msg.kind === 'flag' ||
+          msg.kind === 'co2' ||
+          msg.kind === 'hopper' ||
+          msg.kind === 'barrel'
+        ) {
+          currentRoom.dropItem(playerId, msg.kind);
+        }
+      } else if (msg.type === 'empty_co2') {
+        currentRoom.emptyCo2(playerId);
       } else if (msg.type === 'switch_marker') {
         const p = currentRoom.world.players.get(playerId);
         if (p) currentRoom.world.selectMarker(p, msg.marker);
       } else if (msg.type === 'switch_team') {
-        currentRoom.world.switchTeam(playerId);
+        currentRoom.switchTeam(playerId);
+        currentRoom.broadcastMeta(manager.listSummaries());
       } else if (msg.type === 'spectate_cycle') {
         currentRoom.cycleSpectate(playerId, msg.dir === -1 ? -1 : 1);
       } else if (msg.type === 'spectate_mode') {
