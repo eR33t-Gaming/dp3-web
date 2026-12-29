@@ -27,13 +27,22 @@ export const FEATURED_DP2_MAPS = [
 
 export type FeaturedDp2Map = (typeof FEATURED_DP2_MAPS)[number];
 
-export const VALID_GAME_MODES = ['ctf', 'elim', 'duel', 'instagib'] as const;
+export const VALID_GAME_MODES = [
+  'ctf',
+  'elim',
+  'duel',
+  'instagib',
+  'koth',
+  'tdm',
+  'siege',
+  'pong',
+] as const;
 export type ConsoleGameMode = (typeof VALID_GAME_MODES)[number];
 
 export const VALID_CALLVOTE_KINDS = ['map', 'mode', 'preset'] as const;
 export type ConsoleCallvoteKind = (typeof VALID_CALLVOTE_KINDS)[number];
 
-export const VALID_SPECTATE_MODES = ['chase', 'free', 'none'] as const;
+export const VALID_SPECTATE_MODES = ['chase', 'free', 'auto', 'none'] as const;
 export type ConsoleSpectateMode = (typeof VALID_SPECTATE_MODES)[number];
 
 export const VALID_TEAM_CHOICES = [

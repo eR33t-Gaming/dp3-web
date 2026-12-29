@@ -43,6 +43,23 @@ import {
   isScrimOrMatchStandDown,
   updateBunkerPeekAndSnapInto,
 } from './tacticalBehaviors.js';
+import {
+  ModeRuntimeState,
+  PongShotPlanOutput,
+  Wave6BotDiagnostics,
+  Wave6GoalContext,
+  Wave6GoalOutput,
+  Wave6ModeKind,
+  Wave6TacticalRole,
+  chooseWave6ModeGoalInto,
+  evaluatePongOrbShotInto,
+  getPreparedTeamBotCount,
+  getPreparedTeamOrd,
+  getWave6ModeKind,
+  isPreparedPongSweeper,
+  prepareWave6TeamFrame,
+  readWave6ModeState,
+} from './modeBehaviors.js';
 
 // Zero-allocation module-level scratch structures (single-threaded synchronous server tick)
 const TR_A = createTraceResult();
@@ -101,6 +118,34 @@ const SCRATCH_ESCORT_OUT: EscortGoalOutput = {
   goalZ: 0,
   screeningThreat: false,
   priorityThreatId: null,
+};
+
+const SCRATCH_WAVE6_GOAL: Wave6GoalOutput = {
+  handled: false,
+  modeRole: null,
+  goalX: 0,
+  goalY: 0,
+  goalZ: 0,
+  preferredLane: 99,
+  repathIntervalMs: 850,
+  priorityEnemyId: null,
+  grenadeTargetActive: false,
+  grenadeTargetX: 0,
+  grenadeTargetY: 0,
+  grenadeTargetZ: 0,
+  smokeTargetActive: false,
+  smokeTargetX: 0,
+  smokeTargetY: 0,
+  smokeTargetZ: 0,
+};
+
+const SCRATCH_PONG_SHOT: PongShotPlanOutput = {
+  shootOrb: false,
+  aimX: 0,
+  aimY: 0,
+  aimZ: 0,
+  pushAlignment: -1,
+  distToOrb: Infinity,
 };
 
 const EDGE_JUMP = 1;
@@ -1806,6 +1851,82 @@ export class BspNavGraph {
   }
 
   /**
+   * Fast O(1) spatial-grid search for a cover-adjacent nav node in `[minRadius..maxRadius]`
+   * around `(cx, cy, cz)`, biased toward `(biasDirX, biasDirY)` (used by KOTH anchors & Siege defenders).
+   */
+  findCoverNodeInRing(
+    cx: number,
+    cy: number,
+    cz: number,
+    minRadius: number,
+    maxRadius: number,
+    biasDirX: number,
+    biasDirY: number,
+    seed: number,
+    requiredComponent = -1,
+  ): number {
+    const n = this.nodes.length;
+    if (n === 0) return -1;
+
+    const minSq = minRadius * minRadius;
+    const maxSq = maxRadius * maxRadius;
+    const midR = (minRadius + maxRadius) * 0.5;
+    const bLen = Math.hypot(biasDirX, biasDirY);
+    const bdx = bLen > 0.001 ? biasDirX / bLen : 0;
+    const bdy = bLen > 0.001 ? biasDirY / bLen : 0;
+
+    const cellRadius = Math.max(1, Math.min(6, Math.ceil(maxRadius / this.gridCell) + 1));
+    const gx = Math.floor(cx / this.gridCell) - this.gridMinX;
+    const gy = Math.floor(cy / this.gridCell) - this.gridMinY;
+
+    let bestIdx = -1;
+    let bestScore = -Infinity;
+
+    for (let oy = -cellRadius; oy <= cellRadius; oy++) {
+      const cyCell = gy + oy;
+      if (cyCell < 0 || cyCell >= this.gridH) continue;
+      const row = cyCell * this.gridW;
+      for (let ox = -cellRadius; ox <= cellRadius; ox++) {
+        const cxCell = gx + ox;
+        if (cxCell < 0 || cxCell >= this.gridW) continue;
+        const ci = row + cxCell;
+        for (let k = this.gridStart[ci]; k < this.gridStart[ci + 1]; k++) {
+          const idx = this.gridNodes[k];
+          if (requiredComponent >= 0 && this.componentId[idx] !== requiredComponent) continue;
+          const dx = this.nodeX[idx] - cx;
+          const dy = this.nodeY[idx] - cy;
+          const dSq = dx * dx + dy * dy;
+          if (dSq < minSq || dSq > maxSq) continue;
+          const dz = this.nodeZ[idx] - cz;
+          if (dz > 160 || dz < -160) continue;
+
+          const dist = Math.sqrt(dSq) || 1;
+          const cov = this.coverScore[idx];
+          const covBonus = cov >= 1 && cov <= 4 ? 95 : cov >= 5 ? 35 : 0;
+          const alignBonus = bLen > 0.001 ? ((dx * bdx + dy * bdy) / dist) * 70 : 0;
+          const ringFit = -Math.abs(dist - midR) * 0.22;
+          const elevBonus = dz > 16 ? Math.min(28, dz * 0.25) : 0;
+          // Mild deterministic seed jitter spreads teammates cleanly across distinct cover spots
+          const jitter = (((idx * 37 + seed * 17) & 15) - 7) * 3.5;
+          const score = covBonus + alignBonus + ringFit + elevBonus + jitter;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = idx;
+          }
+        }
+      }
+    }
+    return bestIdx;
+  }
+
+  pickMidfieldNodeForLane(lane: -1 | 0 | 1, seed: number): number {
+    const list = this.midfieldByLane[lane];
+    if (list.length === 0) return -1;
+    const span = Math.min(list.length, 10);
+    return list[Math.abs(seed) % span];
+  }
+
+  /**
    * Zero-GC binary-heap A* writing node IDs & edge flags directly into caller's preallocated buffers.
    * Returns number of waypoints written (0 if direct move to goal).
    */
@@ -2088,6 +2209,20 @@ interface BotMemory {
   breakTargetY: number;
   breakTargetZ: number;
   breakWaitStartMs: number;
+  // Wave 6: KOTH / TDM / Siege / Pong tactical state (zero-GC primitive fields)
+  wave6Role: Wave6TacticalRole | null;
+  wave6LanePref: -1 | 0 | 1 | 99;
+  wave6RepathMs: number;
+  shootingPongOrb: boolean;
+  nextSmokeTryMs: number;
+  tacticalGrenadeActive: boolean;
+  tacticalGrenadeX: number;
+  tacticalGrenadeY: number;
+  tacticalGrenadeZ: number;
+  tacticalSmokeActive: boolean;
+  tacticalSmokeX: number;
+  tacticalSmokeY: number;
+  tacticalSmokeZ: number;
 }
 
 function wrapAngleDelta(delta: number): number {
@@ -2192,6 +2327,25 @@ export class BotDirector {
     };
   }
 
+  /**
+   * Read-only Wave 6 diagnostic snapshot for KOTH, TDM, Siege, & Pong tactical state.
+   */
+  getBotWave6Diagnostics(botId: string): Wave6BotDiagnostics | null {
+    const modeKind = getWave6ModeKind(String(this.world.mode));
+    if (!modeKind) return null;
+    const bot = this.world.players.get(botId);
+    const mem = this.memories.get(botId);
+    if (!bot || !mem || !mem.wave6Role) return null;
+    return {
+      botId,
+      team: bot.team,
+      modeKind,
+      modeRole: mem.wave6Role,
+      shootingPongOrb: mem.shootingPongOrb,
+      priorityEnemyId: mem.priorityThreatId,
+    };
+  }
+
   nextBotCallsign(): string {
     const idx = this.botCounter++;
     const base = BOT_CALLSIGNS[idx % BOT_CALLSIGNS.length];
@@ -2272,6 +2426,19 @@ export class BotDirector {
         breakTargetY: 0,
         breakTargetZ: 0,
         breakWaitStartMs: 0,
+        wave6Role: null,
+        wave6LanePref: 99,
+        wave6RepathMs: 850,
+        shootingPongOrb: false,
+        nextSmokeTryMs: now + 2200 + (ord % 4) * 1100,
+        tacticalGrenadeActive: false,
+        tacticalGrenadeX: 0,
+        tacticalGrenadeY: 0,
+        tacticalGrenadeZ: 0,
+        tacticalSmokeActive: false,
+        tacticalSmokeX: 0,
+        tacticalSmokeY: 0,
+        tacticalSmokeZ: 0,
       };
       this.memories.set(bot.id, mem);
     }
@@ -2522,6 +2689,8 @@ export class BotDirector {
     mem: BotMemory,
     players: SimPlayer[],
     now: number,
+    wave6Kind: Wave6ModeKind | null = null,
+    wave6State: ModeRuntimeState | null = null,
   ): void {
     const team = bot.team;
     const mode = this.world.mode;
@@ -2531,6 +2700,8 @@ export class BotDirector {
     const bx = bot.pmove.origin[0];
     const by = bot.pmove.origin[1];
     mem.detourActive = false;
+    mem.tacticalGrenadeActive = false;
+    mem.tacticalSmokeActive = false;
 
     // 1. Carrying flag -> sprint home to OUR team's base to capture!
     if (bot.carryingFlagId) {
@@ -2549,6 +2720,53 @@ export class BotDirector {
         this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
         return;
       }
+    }
+
+    // 1b2. Wave 6 Modes (`koth` / `tdm` / `siege` / `pong`) dedicated tactical dispatch!
+    if (wave6Kind) {
+      mem.priorityThreatId = null;
+      mem.rolloutKind = 'none';
+      const ctx: Wave6GoalContext = {
+        world: this.world,
+        nav: this.nav,
+        modeKind: wave6Kind,
+        modeState: wave6State,
+        bot,
+        players,
+        teamBaseCenters: this.teamBaseCenters,
+        arenaCenterX: this.arenaCenterX,
+        arenaCenterY: this.arenaCenterY,
+        now,
+        teamOrd: getPreparedTeamOrd(bot.slot),
+        teamBotCount: getPreparedTeamBotCount(bot.team),
+        isDesignatedSweeper: isPreparedPongSweeper(bot.team, bot.slot),
+        assignedLane: mem.lane,
+        nextGrenadeTryMs: mem.nextGrenadeTryMs,
+        nextSmokeTryMs: mem.nextSmokeTryMs,
+      };
+      chooseWave6ModeGoalInto(ctx, SCRATCH_WAVE6_GOAL);
+      if (SCRATCH_WAVE6_GOAL.handled) {
+        mem.wave6Role = SCRATCH_WAVE6_GOAL.modeRole;
+        mem.wave6LanePref = SCRATCH_WAVE6_GOAL.preferredLane;
+        mem.wave6RepathMs = SCRATCH_WAVE6_GOAL.repathIntervalMs;
+        mem.priorityThreatId = SCRATCH_WAVE6_GOAL.priorityEnemyId;
+        if (SCRATCH_WAVE6_GOAL.grenadeTargetActive) {
+          mem.tacticalGrenadeActive = true;
+          mem.tacticalGrenadeX = SCRATCH_WAVE6_GOAL.grenadeTargetX;
+          mem.tacticalGrenadeY = SCRATCH_WAVE6_GOAL.grenadeTargetY;
+          mem.tacticalGrenadeZ = SCRATCH_WAVE6_GOAL.grenadeTargetZ;
+        }
+        if (SCRATCH_WAVE6_GOAL.smokeTargetActive) {
+          mem.tacticalSmokeActive = true;
+          mem.tacticalSmokeX = SCRATCH_WAVE6_GOAL.smokeTargetX;
+          mem.tacticalSmokeY = SCRATCH_WAVE6_GOAL.smokeTargetY;
+          mem.tacticalSmokeZ = SCRATCH_WAVE6_GOAL.smokeTargetZ;
+        }
+        this.setGoal(mem, SCRATCH_WAVE6_GOAL.goalX, SCRATCH_WAVE6_GOAL.goalY, SCRATCH_WAVE6_GOAL.goalZ);
+        return;
+      }
+    } else {
+      mem.wave6Role = null;
     }
 
     // 1c. Opportunistic nearby safe dropped upgrade / needed CO2 within ~160u
@@ -2877,6 +3095,8 @@ export class BotDirector {
     const isElim = mode === 'elim';
     const isDuel = mode === 'duel';
     const isInstagib = mode === 'instagib';
+    const wave6Kind = getWave6ModeKind(String(mode));
+    const wave6State = wave6Kind ? readWave6ModeState(this.world) : null;
 
     // Reuse scratch player list & 4-team tactical caches (ZERO per-tick array allocation!)
     const players = this.playersBuf;
@@ -2979,6 +3199,17 @@ export class BotDirector {
       this.nav.teamAnchors,
       this.roleAssignCb,
     );
+
+    if (wave6Kind) {
+      prepareWave6TeamFrame(
+        players,
+        this.world.activeTeamCount,
+        wave6Kind,
+        wave6State,
+        this.teamBaseCenters,
+        this.nav.teamAnchors,
+      );
+    }
 
     this.interceptAssigned[1] = 0;
     this.interceptAssigned[2] = 0;
@@ -3267,7 +3498,7 @@ export class BotDirector {
       }
 
       if (now >= mem.nextRepathMs || (mem.pathLen === 0 && !mem.detourActive)) {
-        this.chooseGoalInto(bot, mem, players, now);
+        this.chooseGoalInto(bot, mem, players, now, wave6Kind, wave6State);
         SCRATCH_P0[0] = mem.goalX;
         SCRATCH_P0[1] = mem.goalY;
         SCRATCH_P0[2] = mem.goalZ;
@@ -3277,6 +3508,17 @@ export class BotDirector {
           mem.pathLen = 0;
           mem.pathIdx = 0;
           mem.nextRepathMs = now + 750;
+        } else if (wave6Kind) {
+          mem.pathLen = this.nav.findPathInto(
+            bot.pmove.origin,
+            SCRATCH_P0,
+            mem.pathIds,
+            mem.pathFlags,
+            mem.wave6LanePref,
+          );
+          mem.pathIdx = 0;
+          const jitterMod = wave6Kind === 'pong' ? 140 : 360;
+          mem.nextRepathMs = now + mem.wave6RepathMs + ((bot.slot * 173 + tick * 7) % jitterMod);
         } else {
           // Runners carrying flags, active escorts, noAir CO2 sprints & 1v1 duelists take fastest route; else lane cohesion
           const activelyEscorting = mem.role === 'escort' && mem.escortCarrierId !== null;
@@ -3582,14 +3824,47 @@ export class BotDirector {
       mem.wasOnGround = bot.pmove.onGround;
 
       // -----------------------------------------------------------------------
-      // 4. Aiming, Ballistic Lead, Breakable Shattering & CO2/Ammo-Gated Pre-Fire Suppression
+      // 4. Aiming, Ballistic Lead, Wave 6 Orb-Driving / Throws & CO2-Gated Suppression
       // -----------------------------------------------------------------------
       let desiredYaw = moveYaw;
       let desiredPitch = 0;
       let wantFire = false;
       let wantGrenade = false;
+      let wantSmoke = false;
+      let shootingPongOrb = false;
+
+      if (wave6Kind === 'pong' && wave6State?.pongOrigin && !bot.noAir) {
+        const hasCloseThreat = Boolean(target && mem.targetDistSq < 340 * 340);
+        evaluatePongOrbShotInto(
+          this.world,
+          this.nav,
+          wave6State,
+          bot,
+          mem.wave6Role === 'pong_sweeper',
+          hasCloseThreat,
+          this.teamBaseCenters,
+          eyeZ,
+          SCRATCH_PONG_SHOT,
+        );
+        if (SCRATCH_PONG_SHOT.shootOrb) {
+          SCRATCH_EYE_B[0] = wave6State.pongOrigin[0];
+          SCRATCH_EYE_B[1] = wave6State.pongOrigin[1];
+          SCRATCH_EYE_B[2] = wave6State.pongOrigin[2];
+          if (
+            !this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) &&
+            !this.isLineBlockedByDoor(SCRATCH_EYE_A, SCRATCH_EYE_B, activeDoors)
+          ) {
+            const orbTr = this.world.collider.traceRayInto(SCRATCH_EYE_A, SCRATCH_EYE_B, MASK_SHOT, TR_LOS);
+            if (!orbTr.hit || orbTr.fraction > 0.9) {
+              shootingPongOrb = true;
+            }
+          }
+        }
+      }
+      mem.shootingPongOrb = shootingPongOrb;
+
       let suppressing = false;
-      if (!target && !breakingDoorway && mem.suppressBallsRemaining > 0 && now < mem.suppressUntilMs) {
+      if (!shootingPongOrb && !target && !breakingDoorway && mem.suppressBallsRemaining > 0 && now < mem.suppressUntilMs) {
         if (shotsFiredSinceLastTick > 0) {
           mem.suppressBallsRemaining = Math.max(0, mem.suppressBallsRemaining - shotsFiredSinceLastTick);
         }
@@ -3614,7 +3889,52 @@ export class BotDirector {
       }
       mem.wasSuppressing = suppressing;
 
-      if (target) {
+      if (shootingPongOrb) {
+        // Drive live paintballs straight into the Pong Orb toward enemyGoal!
+        const dx = SCRATCH_PONG_SHOT.aimX - bx;
+        const dy = SCRATCH_PONG_SHOT.aimY - by;
+        const dz = SCRATCH_PONG_SHOT.aimZ - eyeZ;
+        const horiz = Math.hypot(dx, dy) || 1;
+        desiredYaw = Math.atan2(dy, dx);
+        desiredPitch = Math.max(-1.05, Math.min(1.05, Math.atan2(dz, horiz)));
+        wantFire = true;
+      } else if (
+        wave6Kind === 'siege' &&
+        mem.tacticalSmokeActive &&
+        bot.smokeGrenades > 0 &&
+        !bot.smokeHeld &&
+        now >= mem.nextSmokeTryMs &&
+        (!target || mem.targetDistSq > 340 * 340)
+      ) {
+        // Siege attacker smoke throw onto defender choke sightline!
+        const dx = mem.tacticalSmokeX - bx;
+        const dy = mem.tacticalSmokeY - by;
+        const dz = mem.tacticalSmokeZ - eyeZ;
+        const horiz = Math.hypot(dx, dy) || 1;
+        desiredYaw = Math.atan2(dy, dx);
+        desiredPitch = Math.max(-0.5, Math.min(0.65, Math.atan2(dz, horiz) + 0.16));
+        wantSmoke = true;
+        mem.tacticalSmokeActive = false;
+        mem.nextSmokeTryMs = now + 8500;
+      } else if (
+        wave6Kind === 'koth' &&
+        mem.tacticalGrenadeActive &&
+        bot.grenades > 0 &&
+        !bot.grenadeHeld &&
+        now >= mem.nextGrenadeTryMs &&
+        (!target || mem.targetDistSq > 320 * 320)
+      ) {
+        // KOTH flanker bank/lob paint grenade into enemy-held hill!
+        const dx = mem.tacticalGrenadeX - bx;
+        const dy = mem.tacticalGrenadeY - by;
+        const dz = mem.tacticalGrenadeZ - eyeZ;
+        const horiz = Math.hypot(dx, dy) || 1;
+        desiredYaw = Math.atan2(dy, dx);
+        desiredPitch = Math.max(-0.4, Math.min(0.66, Math.atan2(dz, horiz) + 0.22));
+        wantGrenade = true;
+        mem.tacticalGrenadeActive = false;
+        mem.nextGrenadeTryMs = now + 7000;
+      } else if (target) {
         const ruleset = this.world.getRuleset();
         const dist = Math.sqrt(mem.targetDistSq);
         let ballSpeed: number;
@@ -3743,8 +4063,8 @@ export class BotDirector {
       const pitchDiff = desiredPitch - bot.pitch;
       const lookPitch = bot.pitch + Math.max(-maxPitchTurn, Math.min(maxPitchTurn, pitchDiff));
 
-      // Verify gun barrel isn't blocked by our own bunker lip (checked at 32Hz when firing)
-      if (wantFire && Math.abs(yawDiff) < 0.32) {
+      // Verify gun barrel isn't blocked by our own bunker lip (checked at 32Hz when firing or throwing)
+      if ((wantFire || wantGrenade || wantSmoke) && Math.abs(yawDiff) < 0.34) {
         if (((tick + mem.stagger) & 1) === 0) {
           const cp = Math.cos(lookPitch);
           SCRATCH_EYE_B[0] = bx + cp * Math.cos(lookYaw) * 44;
@@ -3770,7 +4090,7 @@ export class BotDirector {
       const nearNode = curNodeIdx >= 0 ? curNodeIdx : this.nav.nearestNode(bot.pmove.origin);
       const nearCover = nearNode >= 0 ? this.nav.coverScore[nearNode] : 0;
 
-      if (target) {
+      if (target && !shootingPongOrb) {
         mem.snapState.strafeSign = mem.strafeSign;
         mem.snapState.slideUntilMs = mem.slideUntilMs;
         mem.snapState.slideCooldownMs = mem.slideCooldownMs;
@@ -3950,6 +4270,7 @@ export class BotDirector {
       bot.pitch = lookPitch;
       bot.firing = fire;
       bot.wantThrowGrenade = wantGrenade && Math.abs(yawDiff) < 0.25 && mem.muzzleClear;
+      bot.wantThrowSmoke = wantSmoke && Math.abs(yawDiff) < 0.34 && mem.muzzleClear;
       const inp = bot.pendingInput;
       inp.forward = forward < -1 ? -1 : forward > 1 ? 1 : forward;
       inp.right = right < -1 ? -1 : right > 1 ? 1 : right;

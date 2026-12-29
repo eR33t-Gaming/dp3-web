@@ -19,6 +19,7 @@ import {
   DropItemKind,
   EliminatedPose,
   GameMode,
+  HitZone,
   INSTAGIB_GRAVITY,
   LagCompMode,
   MARKER_PROFILES,
@@ -57,6 +58,10 @@ import {
   type PaintballStepParams,
 } from '@dp3/sim';
 import { FootstepSurface, SoundEngine } from './audio/soundEngine.js';
+import {
+  MapSoundscapeController,
+  extractTargetSpeakersFromEntities,
+} from './ambient/mapSoundscape.js';
 import { Dp3NetClient } from './net/clientNet.js';
 import { BuiltBspScene, buildBspSceneInstant, Q2_TO_M, q2ToThreeInto } from './render/bspMesh.js';
 import { loadSharedAthleteAtlas } from './render/characterRig.js';
@@ -101,19 +106,24 @@ import {
   type DemoStudioHandle,
   type ReplayPovMode,
 } from './replay/index.js';
+import { KillcamController, type KillcamFrameState } from './replay/killcamController.js';
 import {
   ChatHudController,
   ControlsPanelController,
   Dp2HudWidgets,
+  GamemodeHudController,
   LobbyMenuController,
   MapBrowserController,
   MatchHeatmapCardController,
   ScoreboardHudController,
   ScrimPanelController,
+  SpectatorBroadcastHudController,
   buildScrimInviteUrl,
   isWeaponVisualStyle,
   parseScrimDeepLink,
+  parseSpectateDeepLink,
   toJoinTeamTarget,
+  type BroadcastCameraMode,
   type ClientRecentMatchRecord,
   type DemoCatalogEntry,
   type ScoreboardInput,
@@ -155,6 +165,14 @@ import {
   normalizeObjectiveHudMode,
 } from './visuals/objectiveHud.js';
 import { PracticeOverlayVfx } from './visuals/practiceVfx.js';
+import {
+  AtmosphereController,
+  isAtmospherePresetId,
+  isWeatherModeId,
+  type AtmospherePresetId,
+  type WeatherModeId,
+} from './visuals/atmospherePacks.js';
+import { GamemodeVfxController } from './visuals/gamemodeVfx.js';
 import { VisorOpticsOverlay } from './visuals/visorOptics.js';
 import {
   DEFAULT_TEAM_PALETTE_MODE,
@@ -287,6 +305,10 @@ interface UserSettings {
   highContrastRim: boolean;
   armoryFinish: AnodizedFinishId;
   weaponStyle: FirstPersonVisualStyle;
+  atmosphere: AtmospherePresetId;
+  weather: WeatherModeId;
+  ambientVolume: number;
+  killcam: boolean;
 }
 
 const SETTINGS_KEY = 'dp3_web_settings_v1';
@@ -321,6 +343,10 @@ function loadSettings(): UserSettings {
     highContrastRim: false,
     armoryFinish: 'factory_classic',
     weaponStyle: 'hero_sota',
+    atmosphere: 'default',
+    weather: 'off',
+    ambientVolume: 0.35,
+    killcam: true,
   };
   try {
     const raw = window.localStorage.getItem(SETTINGS_KEY);
@@ -355,6 +381,13 @@ function loadSettings(): UserSettings {
         typeof parsed.highContrastRim === 'boolean' ? parsed.highContrastRim : defaults.highContrastRim,
       armoryFinish: isAnodizedFinishId(parsed.armoryFinish) ? parsed.armoryFinish : defaults.armoryFinish,
       weaponStyle: isWeaponVisualStyle(parsed.weaponStyle) ? parsed.weaponStyle : defaults.weaponStyle,
+      atmosphere: isAtmospherePresetId(parsed.atmosphere) ? parsed.atmosphere : defaults.atmosphere,
+      weather: isWeatherModeId(parsed.weather) ? parsed.weather : defaults.weather,
+      ambientVolume:
+        typeof parsed.ambientVolume === 'number' && Number.isFinite(parsed.ambientVolume)
+          ? clampNum(parsed.ambientVolume, 0, 1)
+          : defaults.ambientVolume,
+      killcam: typeof parsed.killcam === 'boolean' ? parsed.killcam : defaults.killcam,
     };
   } catch {
     return defaults;
@@ -433,6 +466,7 @@ class Dp3WebApp {
     scrimSlug?: string;
     mapName?: string;
     mode?: GameMode;
+    spectate?: boolean;
   } | null = null;
   private pendingAutoRejoin = false;
   private userDisconnected = false;
@@ -474,10 +508,29 @@ class Dp3WebApp {
   private readonly practiceSession = new PracticeSessionController();
   private readonly practiceHud: PracticeHudController;
   private readonly practiceVfx: PracticeOverlayVfx;
+  private readonly gamemodeHud = new GamemodeHudController();
+  private readonly gamemodeVfx: GamemodeVfxController;
+  private readonly atmosphere: AtmosphereController;
+  private readonly mapSoundscape: MapSoundscapeController;
+  private readonly killcam: KillcamController;
+  private readonly spectatorBroadcastHud: SpectatorBroadcastHudController;
   private practiceWorld: MatchWorld | null = null;
   private practiceActive = false;
   private readonly practicePlayerId = 'practice_local';
   private pendingPracticeDeepLink = false;
+  private pendingSpectateDeepLink = false;
+  private broadcastCasterClean = false;
+  private broadcastAutoDirector = false;
+  private broadcastJumpTargetId: string | null = null;
+  private lastSlotHighlightMarker: MarkerId | null = null;
+  private lastAttackerInfo: {
+    id: string;
+    name: string;
+    team: TeamId;
+    marker: MarkerId;
+    hitZone?: HitZone;
+    atMs: number;
+  } | null = null;
   private matchHeatmapBrowserLoaded = false;
   private intermissionHeatmapFetchedKey = '';
   private localShotSeq = 0;
@@ -532,6 +585,11 @@ class Dp3WebApp {
   private readonly fovValEl = document.getElementById('fov-val')!;
   private readonly volSlider = document.getElementById('vol-slider') as HTMLInputElement;
   private readonly volValEl = document.getElementById('vol-val')!;
+  private readonly atmosphereSelect = document.getElementById('atmosphere-select') as HTMLSelectElement | null;
+  private readonly weatherSelect = document.getElementById('weather-select') as HTMLSelectElement | null;
+  private readonly ambientVolSlider = document.getElementById('ambient-vol-slider') as HTMLInputElement | null;
+  private readonly ambientVolValEl = document.getElementById('ambient-vol-val');
+  private readonly killcamToggle = document.getElementById('killcam-toggle') as HTMLInputElement | null;
 
   private readonly perfChip = document.getElementById('perf-chip')!;
   private readonly frametimeWrap = document.getElementById('frametime-wrap')!;
@@ -603,9 +661,15 @@ class Dp3WebApp {
   private loadedMapName = '';
   private mapLoadTarget = '';
   private mapLoadPromise: Promise<void> | null = null;
+  private mapLoadingInProgress = false;
+  private mapLoadActiveCount = 0;
+  private lastRenderErrorLogPerfMs = 0;
   private readonly loadingBarrier = new LoadingBarrierController();
   private readonly loadingCurtain: LoadingCurtainOverlay;
   private selectedMode: GameMode = 'ctf';
+  private activeRoomMode: GameMode = 'ctf';
+  private lastSwitchDispatchKey = '';
+  private lastSwitchDispatchPerfMs = 0;
   private catalog: MapCatalogEntry[] = [];
   private rooms: RoomSummary[] = [];
 
@@ -834,6 +898,49 @@ class Dp3WebApp {
     this.engine.scene.add(this.droppedGear.group);
     this.engine.attachWorldEntities(this.worldEntities);
     this.practiceVfx = new PracticeOverlayVfx(this.engine.scene);
+    this.gamemodeVfx = new GamemodeVfxController(this.engine.scene);
+    this.atmosphere = new AtmosphereController(this.engine.scene);
+    this.atmosphere.setAtmosphere(this.settings.atmosphere);
+    this.atmosphere.setWeather(this.settings.weather);
+    this.mapSoundscape = new MapSoundscapeController({
+      assetBaseUrl: '/assets/pball/',
+      initialVolume: this.settings.ambientVolume,
+    });
+    this.killcam = new KillcamController({ enabled: this.settings.killcam });
+    this.gamemodeHud.mount(this.hudEl);
+    this.spectatorBroadcastHud = new SpectatorBroadcastHudController({
+      onPrevPlayer: () => {
+        this.broadcastJumpTargetId = null;
+        this.broadcastAutoDirector = false;
+        this.net.cycleSpectate(-1);
+      },
+      onNextPlayer: () => {
+        this.broadcastJumpTargetId = null;
+        this.broadcastAutoDirector = false;
+        this.net.cycleSpectate(1);
+      },
+      onCycleCameraMode: (nextMode) => {
+        this.applyBroadcastCameraMode(nextMode);
+      },
+      onJumpToPlayer: (targetId) => {
+        this.broadcastJumpTargetId = targetId;
+        this.broadcastAutoDirector = false;
+        this.lastChaseTargetId = targetId;
+        this.net.setSpectateMode('chase');
+      },
+      onJoinMatch: () => {
+        this.broadcastCasterClean = false;
+        this.broadcastAutoDirector = false;
+        this.broadcastJumpTargetId = null;
+        this.spectatorBroadcastHud.setCasterClean(false);
+        this.net.joinTeam('auto');
+      },
+      onSkipKillcam: () => {
+        this.killcam.skip();
+        this.spectatorBroadcastHud.renderKillcam(null);
+      },
+    });
+    this.spectatorBroadcastHud.mount(this.hudEl);
     this.fpRig = createFirstPersonMarkerRig('blue', {
       finish: this.settings.armoryFinish,
       visualStyle: this.settings.weaponStyle,
@@ -919,6 +1026,17 @@ class Dp3WebApp {
         if (this.mapSelect.value !== entry.name) {
           this.mapSelect.value = entry.name;
         }
+        // If player changed selectedMode in Maps & Match and clicked the currently ACTIVE map card,
+        // dispatch switch_map for the same map + new mode instead of silently ignoring!
+        if (
+          this.joinedRoomId &&
+          !this.practiceActive &&
+          entry.name === this.loadedMapName &&
+          this.selectedMode !== this.getCurrentRoomMode()
+        ) {
+          this.sound.unlock();
+          this.dispatchRoomMapOrModeSwitch(entry.name, this.selectedMode);
+        }
       },
       onLoadMap: (entry) => {
         this.sound.unlock();
@@ -926,10 +1044,14 @@ class Dp3WebApp {
         if (this.practiceActive) {
           void this.enterSoloPractice(entry.name);
         } else if (this.joinedRoomId) {
-          this.net.send({ type: 'switch_map', mapName: entry.name, mode: this.selectedMode });
-          this.lobbyEl.classList.add('hidden');
-          this.hudEl.classList.remove('hidden');
-          this.requestRawPointerLock();
+          const currentRoomMode = this.getCurrentRoomMode();
+          if (entry.name !== this.loadedMapName || this.selectedMode !== currentRoomMode) {
+            this.dispatchRoomMapOrModeSwitch(entry.name, this.selectedMode);
+          } else {
+            this.lobbyEl.classList.add('hidden');
+            this.hudEl.classList.remove('hidden');
+            this.requestRawPointerLock();
+          }
         } else {
           this.joinMatch(undefined, entry.name, this.selectedMode);
         }
@@ -1074,6 +1196,11 @@ class Dp3WebApp {
     this.demoStudio = createDemoStudio({
       onReplayStart: (header) => {
         this.sendNeutralSuspendInput();
+        this.killcam.reset();
+        this.spectatorBroadcastHud.renderKillcam(null);
+        this.spectatorBroadcastHud.update(null);
+        this.gamemodeHud.update(null);
+        this.gamemodeVfx.clear();
         this.replayFreeCamInitialized = false;
         this.replayDragLooking = false;
         this.chatHud.closeInput();
@@ -1184,6 +1311,15 @@ class Dp3WebApp {
           return;
         }
         this.sendNeutralSuspendInput();
+        this.killcam.reset();
+        this.spectatorBroadcastHud.renderKillcam(null);
+        this.spectatorBroadcastHud.update(null);
+        this.gamemodeHud.update(null);
+        this.gamemodeVfx.clear();
+        this.broadcastCasterClean = false;
+        this.broadcastAutoDirector = false;
+        this.broadcastJumpTargetId = null;
+        this.lastSlotHighlightMarker = null;
         this.userDisconnected = true;
         this.lastSession = null;
         this.pendingAutoRejoin = false;
@@ -1430,6 +1566,9 @@ class Dp3WebApp {
       },
       { passive: true },
     );
+    window.addEventListener('beforeunload', () => {
+      this.disposeWave6Subsystems();
+    });
 
     this.net = new Dp3NetClient({
       onOpen: () => {
@@ -1444,6 +1583,7 @@ class Dp3WebApp {
             ...(prev.scrimSlug ? { scrimSlug: prev.scrimSlug } : {}),
             ...(prev.mapName ? { mapName: prev.mapName } : {}),
             ...(prev.mode ? { mode: prev.mode } : {}),
+            ...(prev.spectate ? { spectate: true } : {}),
             binary: true,
           });
         } else {
@@ -1505,6 +1645,14 @@ class Dp3WebApp {
           this.needsSpawnYawSync = true;
           this.lastRoundNumber = 0;
           this.fpTeamColor = null;
+          this.lastSlotHighlightMarker = null;
+          this.lastAttackerInfo = null;
+          this.broadcastJumpTargetId = null;
+          this.killcam.reset();
+          this.spectatorBroadcastHud.renderKillcam(null);
+          this.spectatorBroadcastHud.update(null);
+          this.gamemodeHud.update(null);
+          this.gamemodeVfx.clear();
           this.predictedStep = 0;
           this.localStrideDist = 0;
           this.prevLocalAirVz = 0;
@@ -1544,6 +1692,7 @@ class Dp3WebApp {
           this.rooms = msg.rooms;
           const joinedRoomSummary = msg.rooms.find((r) => r.id === msg.roomId);
           if (joinedRoomSummary && isGameMode(joinedRoomSummary.mode)) {
+            this.activeRoomMode = joinedRoomSummary.mode;
             this.setSelectedMode(joinedRoomSummary.mode);
           }
           this.applyAuthoritativeRoomSettings(msg.settings);
@@ -1567,7 +1716,12 @@ class Dp3WebApp {
         } else if (msg.type === 'meta') {
           this.rooms = msg.rooms;
           if (isGameMode(msg.mode)) {
-            this.setSelectedMode(msg.mode);
+            const modeChangedOnServer = msg.mode !== this.activeRoomMode;
+            this.activeRoomMode = msg.mode;
+            // Preserve pending mode choices in Maps & Match when an unrelated meta tick arrives!
+            if (modeChangedOnServer || this.lobbyEl.classList.contains('hidden')) {
+              this.setSelectedMode(msg.mode);
+            }
           }
           if (msg.scrim !== undefined) {
             this.activeScrimState = msg.scrim ?? null;
@@ -1620,6 +1774,7 @@ class Dp3WebApp {
       this.pendingScrimDeepLink = parseScrimDeepLink(window.location.search, window.location.pathname);
       this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
       this.pendingPracticeDeepLink = practiceRaw === '1' || practiceRaw === 'true';
+      this.pendingSpectateDeepLink = parseSpectateDeepLink(window.location.search);
     } catch {
       this.inviteRoomId = null;
       this.inviteMapName = null;
@@ -1628,7 +1783,56 @@ class Dp3WebApp {
       this.pendingScrimDeepLink = null;
       this.pendingArmoryDeepLink = false;
       this.pendingPracticeDeepLink = false;
+      this.pendingSpectateDeepLink = false;
     }
+  }
+
+  private syncWeaponSlotHighlight(marker: MarkerId): void {
+    if (this.lastSlotHighlightMarker === marker) return;
+    this.lastSlotHighlightMarker = marker;
+    for (let i = 0; i < this.slotButtons.length; i++) {
+      const btn = this.slotButtons[i];
+      btn.classList.toggle('active', btn.getAttribute('data-marker') === marker);
+    }
+  }
+
+  private getBroadcastCameraMode(me: PlayerSnapshot | undefined): BroadcastCameraMode {
+    if (me?.spectateMode === 'free') return 'free';
+    if (me?.spectateMode === 'auto' || this.broadcastAutoDirector) return 'auto_director';
+    return this.chasePov === 'first' ? 'follow_1p' : 'chase_3p';
+  }
+
+  private applyBroadcastCameraMode(nextMode: BroadcastCameraMode): void {
+    if (!this.joinedRoomId) return;
+    if (nextMode === 'follow_1p') {
+      this.broadcastAutoDirector = false;
+      this.chasePov = 'first';
+      this.net.setSpectateMode('chase');
+    } else if (nextMode === 'chase_3p') {
+      this.broadcastAutoDirector = false;
+      this.chasePov = 'third';
+      this.net.setSpectateMode('chase');
+    } else if (nextMode === 'free') {
+      this.broadcastAutoDirector = false;
+      this.net.setSpectateMode('free');
+    } else {
+      this.broadcastAutoDirector = true;
+      this.broadcastJumpTargetId = null;
+      this.net.setSpectateMode('auto');
+    }
+    this.lastSpectateBannerDigest = '';
+  }
+
+  private disposeWave6Subsystems(): void {
+    this.gamemodeVfx.dispose();
+    this.atmosphere.dispose();
+    this.mapSoundscape.dispose();
+    this.killcam.reset();
+    this.spectatorBroadcastHud.destroy();
+    this.gamemodeHud.destroy();
+    this.controlsPanel.dispose();
+    this.practiceVfx.dispose();
+    this.practiceHud.destroy();
   }
 
   private isInPlayableSession(): boolean {
@@ -1714,6 +1918,11 @@ class Dp3WebApp {
     }
 
     this.clearRemoteRigs();
+    this.killcam.reset();
+    this.spectatorBroadcastHud.renderKillcam(null);
+    this.spectatorBroadcastHud.update(null);
+    this.gamemodeHud.update(null);
+    this.gamemodeVfx.clear();
     this.chatHud.clear();
     this.dp2Hud.reset();
     this.scoreboardHud.setVisible(false);
@@ -1778,6 +1987,7 @@ class Dp3WebApp {
     this.activeMarker = simPlayer.marker;
     this.activeBarrel = simPlayer.barrel;
     this.fpRig.setMarker(simPlayer.marker, simPlayer.barrel);
+    this.syncWeaponSlotHighlight(simPlayer.marker);
 
     const initSnap = pw.buildSnapshot([], []);
     this.latestSnap = initSnap;
@@ -2436,6 +2646,15 @@ class Dp3WebApp {
     this.volValEl.textContent = `${volPct}%`;
     this.sound.setMasterVolume(this.settings.volume);
 
+    if (this.atmosphereSelect) this.atmosphereSelect.value = this.settings.atmosphere;
+    if (this.weatherSelect) this.weatherSelect.value = this.settings.weather;
+    const ambPct = Math.round(this.settings.ambientVolume * 100);
+    if (this.ambientVolSlider) this.ambientVolSlider.value = String(ambPct);
+    if (this.ambientVolValEl) this.ambientVolValEl.textContent = `${ambPct}%`;
+    if (this.killcamToggle) this.killcamToggle.checked = this.settings.killcam;
+    this.mapSoundscape?.setVolume(this.settings.ambientVolume);
+    this.killcam?.setEnabled(this.settings.killcam);
+
     this.engine.preset = this.settings.preset;
     this.syncVisualQualityPresets(this.settings.preset);
     this.syncPresetButtons(this.settings.preset);
@@ -2460,6 +2679,25 @@ class Dp3WebApp {
       const btn = this.modeBtns[i];
       btn.classList.toggle('active', btn.dataset.mode === mode);
     }
+  }
+
+  private getCurrentRoomMode(): GameMode {
+    return this.latestSnap?.mode ?? this.activeRoomMode;
+  }
+
+  private dispatchRoomMapOrModeSwitch(mapName: string, mode: GameMode): void {
+    const targetMap = mapName || this.loadedMapName || this.mapSelect.value || 'pbcup';
+    const now = performance.now();
+    const key = `${targetMap}|${mode}`;
+    if (key === this.lastSwitchDispatchKey && now - this.lastSwitchDispatchPerfMs < 250) {
+      return;
+    }
+    this.lastSwitchDispatchKey = key;
+    this.lastSwitchDispatchPerfMs = now;
+    this.net.send({ type: 'switch_map', mapName: targetMap, mode });
+    this.lobbyEl.classList.add('hidden');
+    this.hudEl.classList.remove('hidden');
+    this.requestRawPointerLock();
   }
 
   private syncRoomSettingsUi(): void {
@@ -2565,9 +2803,13 @@ class Dp3WebApp {
     cv.set('cl_camera_feel', this.settings.cameraFeel, { silent: true });
     cv.set('cl_speed_fov', this.settings.speedFov, { silent: true });
     cv.set('hud_waypoints', this.settings.hudWaypoints, { silent: true });
+    cv.set('cl_killcam', this.settings.killcam, { silent: true });
     cv.set('r_preset', this.engine.preset, { silent: true });
     cv.set('r_gtao', this.engine.gtaoEnabled, { silent: true });
+    cv.set('r_atmosphere', this.settings.atmosphere, { silent: true });
+    cv.set('r_weather', this.settings.weather, { silent: true });
     cv.set('s_volume', this.settings.volume, { silent: true });
+    cv.set('s_ambient_volume', this.settings.ambientVolume, { silent: true });
     cv.set('sv_lagcomp_mode', this.roomSettings.lagCompMode, { silent: true });
     cv.set('sv_physics_preset', this.roomSettings.physicsPreset, { silent: true });
     cv.set('sv_ruleset', this.roomSettings.ruleset, { silent: true });
@@ -2632,6 +2874,42 @@ class Dp3WebApp {
         this.settings.hudWaypoints = mode;
         this.objectiveHud.setMode(mode);
         if (this.hudWaypointsSelect) this.hudWaypointsSelect.value = mode;
+        saveSettings(this.settings);
+        break;
+      }
+      case 'cl_killcam': {
+        const enabled = Boolean(value);
+        this.settings.killcam = enabled;
+        this.killcam.setEnabled(enabled);
+        if (!enabled) this.spectatorBroadcastHud.renderKillcam(null);
+        if (this.killcamToggle) this.killcamToggle.checked = enabled;
+        saveSettings(this.settings);
+        break;
+      }
+      case 'r_atmosphere': {
+        const preset: AtmospherePresetId = isAtmospherePresetId(value) ? value : 'default';
+        this.settings.atmosphere = preset;
+        if (this.atmosphereSelect) this.atmosphereSelect.value = preset;
+        this.engine.applyAtmospherePack(this.atmosphere, preset);
+        saveSettings(this.settings);
+        break;
+      }
+      case 'r_weather': {
+        const weather: WeatherModeId = isWeatherModeId(value) ? value : 'off';
+        this.settings.weather = weather;
+        if (this.weatherSelect) this.weatherSelect.value = weather;
+        this.atmosphere.setWeather(weather);
+        void this.mapSoundscape.setWeather(weather);
+        saveSettings(this.settings);
+        break;
+      }
+      case 's_ambient_volume': {
+        const vol = clampNum(Number(value), 0, 1);
+        this.settings.ambientVolume = vol;
+        const pct = Math.round(vol * 100);
+        if (this.ambientVolSlider) this.ambientVolSlider.value = String(pct);
+        if (this.ambientVolValEl) this.ambientVolValEl.textContent = `${pct}%`;
+        this.mapSoundscape.setVolume(vol);
         saveSettings(this.settings);
         break;
       }
@@ -2844,6 +3122,16 @@ class Dp3WebApp {
     } else if (this.pendingPracticeDeepLink) {
       this.pendingPracticeDeepLink = false;
       await this.enterSoloPractice(this.inviteMapName ?? undefined);
+    } else if (this.pendingSpectateDeepLink) {
+      this.pendingSpectateDeepLink = false;
+      this.broadcastCasterClean = true;
+      this.broadcastAutoDirector = true;
+      this.joinMatch(
+        this.inviteRoomId ?? undefined,
+        this.inviteMapName ?? this.catalog[0]?.name ?? 'pbcup',
+        this.inviteMode ?? this.selectedMode,
+        { spectate: true },
+      );
     } else {
       if (this.pendingArmoryDeepLink) {
         this.pendingArmoryDeepLink = false;
@@ -2934,7 +3222,15 @@ class Dp3WebApp {
             ? 'INSTAGIB'
             : r.mode === 'elim'
               ? 'ELIM'
-              : 'CTF';
+              : r.mode === 'koth'
+                ? 'KOTH'
+                : r.mode === 'tdm'
+                  ? 'TDM'
+                  : r.mode === 'siege'
+                    ? 'SIEGE'
+                    : r.mode === 'pong'
+                      ? 'PONG'
+                      : 'CTF';
       const scoreSummary =
         r.activeTeamCount === 4
           ? `${getTeamColor(r.teamColors, 1).toUpperCase()} ${getTeamScore(r.scores, 1)} · ${getTeamColor(r.teamColors, 2).toUpperCase()} ${getTeamScore(r.scores, 2)} · ${getTeamColor(r.teamColors, 3).toUpperCase()} ${getTeamScore(r.scores, 3)} · ${getTeamColor(r.teamColors, 4).toUpperCase()} ${getTeamScore(r.scores, 4)}`
@@ -3082,6 +3378,46 @@ class Dp3WebApp {
       saveSettings(this.settings);
     });
 
+    this.atmosphereSelect?.addEventListener('change', () => {
+      const raw = this.atmosphereSelect!.value;
+      const preset: AtmospherePresetId = isAtmospherePresetId(raw) ? raw : 'default';
+      this.settings.atmosphere = preset;
+      this.engine.applyAtmospherePack(this.atmosphere, preset);
+      this.dp2Console.cvars.set('r_atmosphere', preset, { silent: true, archive: true });
+      saveSettings(this.settings);
+    });
+
+    this.weatherSelect?.addEventListener('change', () => {
+      const raw = this.weatherSelect!.value;
+      const weather: WeatherModeId = isWeatherModeId(raw) ? raw : 'off';
+      this.settings.weather = weather;
+      this.atmosphere.setWeather(weather);
+      void this.mapSoundscape.setWeather(weather);
+      this.dp2Console.cvars.set('r_weather', weather, { silent: true, archive: true });
+      saveSettings(this.settings);
+    });
+
+    this.ambientVolSlider?.addEventListener('input', () => {
+      const pct = clampNum(Math.round(parseFloat(this.ambientVolSlider!.value) || 0), 0, 100);
+      this.settings.ambientVolume = pct / 100;
+      if (this.ambientVolValEl) this.ambientVolValEl.textContent = `${pct}%`;
+      this.mapSoundscape.setVolume(this.settings.ambientVolume);
+      this.dp2Console.cvars.set('s_ambient_volume', this.settings.ambientVolume, {
+        silent: true,
+        archive: true,
+      });
+      saveSettings(this.settings);
+    });
+
+    this.killcamToggle?.addEventListener('change', () => {
+      const enabled = this.killcamToggle!.checked;
+      this.settings.killcam = enabled;
+      this.killcam.setEnabled(enabled);
+      if (!enabled) this.spectatorBroadcastHud.renderKillcam(null);
+      this.dp2Console.cvars.set('cl_killcam', enabled, { silent: true, archive: true });
+      saveSettings(this.settings);
+    });
+
     this.dynamicChToggle.addEventListener('change', () => {
       this.settings.dynamicCrosshair = this.dynamicChToggle.checked;
       this.crosshairBloom = 0;
@@ -3148,22 +3484,40 @@ class Dp3WebApp {
         void this.enterSoloPractice(this.mapSelect.value);
         return;
       }
-      this.net.send({
-        type: 'switch_map',
-        mapName: this.mapSelect.value,
-        mode: this.selectedMode,
-      });
-      this.lobbyEl.classList.add('hidden');
-      this.hudEl.classList.remove('hidden');
-      this.requestRawPointerLock();
+      this.dispatchRoomMapOrModeSwitch(
+        this.mapSelect.value || this.loadedMapName || 'pbcup',
+        this.selectedMode,
+      );
     });
 
     this.spectateBtn?.addEventListener('click', () => {
-      if (!this.joinedRoomId) return;
       this.sound.unlock();
+      this.mapSoundscape.resumeFromUserGesture();
+      if (!this.joinedRoomId) {
+        this.broadcastAutoDirector = true;
+        this.joinMatch(
+          this.inviteRoomId ?? undefined,
+          this.inviteMapName ?? this.mapSelect.value,
+          this.selectedMode,
+          { spectate: true },
+        );
+        return;
+      }
       const me = this.getLocalPlayerSnap();
-      const currentlySpec = me?.spectateMode === 'chase' || me?.spectateMode === 'free';
-      this.net.setSpectateMode(currentlySpec ? 'none' : 'chase');
+      const currentlySpec =
+        Boolean(me?.isSpectator) ||
+        me?.spectateMode === 'chase' ||
+        me?.spectateMode === 'free' ||
+        me?.spectateMode === 'auto';
+      if (currentlySpec) {
+        this.broadcastCasterClean = false;
+        this.broadcastAutoDirector = false;
+        this.broadcastJumpTargetId = null;
+        this.spectatorBroadcastHud.setCasterClean(false);
+        this.net.joinTeam('auto');
+      } else {
+        this.net.setSpectateMode('chase');
+      }
       this.lobbyEl.classList.add('hidden');
       this.hudEl.classList.remove('hidden');
       if (!this.isIntermissionVoteActive()) {
@@ -3191,12 +3545,13 @@ class Dp3WebApp {
     roomId?: string,
     mapName?: string,
     mode?: GameMode,
-    opts?: { scrimSlug?: string; createNew?: boolean },
+    opts?: { scrimSlug?: string; createNew?: boolean; spectate?: boolean },
   ): void {
     if (this.practiceActive) {
       this.exitSoloPractice(false);
     }
     this.sound.unlock();
+    this.mapSoundscape.resumeFromUserGesture();
     const callsign = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
     if (callsign !== this.settings.callsign) {
       this.settings.callsign = callsign;
@@ -3212,6 +3567,7 @@ class Dp3WebApp {
       scrimSlug: opts?.scrimSlug,
       mapName: chosenMap,
       mode: chosenMode,
+      spectate: opts?.spectate,
     };
     this.net.send({
       type: 'join',
@@ -3219,6 +3575,7 @@ class Dp3WebApp {
       ...(roomId ? { roomId } : {}),
       ...(opts?.scrimSlug ? { scrimSlug: opts.scrimSlug } : {}),
       ...(opts?.createNew ? { createNew: true } : {}),
+      ...(opts?.spectate ? { spectate: true } : {}),
       mapName: chosenMap,
       mode: chosenMode,
       binary: true, // Opt into zero-GC full 64Hz binary fast path!
@@ -3586,7 +3943,14 @@ class Dp3WebApp {
 
   private isLocalSpectating(snap: WorldSnapshot | null, me: PlayerSnapshot | undefined): boolean {
     if (!snap || !me) return false;
-    if (me.spectateMode === 'chase' || me.spectateMode === 'free') return true;
+    if (
+      Boolean(me.isSpectator) ||
+      me.spectateMode === 'chase' ||
+      me.spectateMode === 'free' ||
+      me.spectateMode === 'auto'
+    ) {
+      return true;
+    }
     return !me.alive && me.respawnMs === 0 && (snap.mode === 'elim' || snap.mode === 'duel');
   }
 
@@ -3788,6 +4152,17 @@ class Dp3WebApp {
 
   private resolveChaseTarget(snap: WorldSnapshot, me: PlayerSnapshot): PlayerSnapshot | null {
     const players = snap.players;
+    if (this.broadcastJumpTargetId) {
+      let foundAlive = false;
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (p.id === this.broadcastJumpTargetId && p.alive && p.id !== me.id) {
+          foundAlive = true;
+          return p;
+        }
+      }
+      if (!foundAlive) this.broadcastJumpTargetId = null;
+    }
     if (me.spectateTargetId) {
       for (let i = 0; i < players.length; i++) {
         const p = players[i];
@@ -4215,13 +4590,17 @@ class Dp3WebApp {
         this.isInPlayableSession() && this.lobbyEl.classList.contains('hidden') && !this.isIntermissionVoteActive(),
       );
       if (inMatchCanvas && this.isCurrentlySpectating()) {
+        this.sound.unlock();
+        this.mapSoundscape.resumeFromUserGesture();
         if (e.button === 0) {
-          this.sound.unlock();
-          this.net.cycleSpectate(1);
+          this.broadcastJumpTargetId = null;
+          this.broadcastAutoDirector = false;
+          this.net.cycleSpectate(-1);
         } else if (e.button === 2) {
           e.preventDefault();
-          this.sound.unlock();
-          this.net.cycleSpectate(-1);
+          this.broadcastJumpTargetId = null;
+          this.broadcastAutoDirector = false;
+          this.net.cycleSpectate(1);
         }
         return;
       }
@@ -4231,6 +4610,7 @@ class Dp3WebApp {
       }
       if (inMatchCanvas) {
         this.sound.unlock();
+        this.mapSoundscape.resumeFromUserGesture();
         if (e.button === 0 && !this.pointerLocked) {
           this.requestRawPointerLock();
         }
@@ -4378,6 +4758,24 @@ class Dp3WebApp {
         this.isInPlayableSession() && lobbyHidden && !this.isIntermissionVoteActive(),
       );
 
+      this.mapSoundscape.resumeFromUserGesture();
+
+      // Wave 6 Instant Killcam [Space] Skip + Live Spectator Broadcast hotkeys ([Space], [1-8])
+      if (lobbyHidden && !this.isIntermissionVoteActive() && !e.repeat) {
+        if (this.killcam.isActive() && e.code === 'Space') {
+          e.preventDefault();
+          this.killcam.skip();
+          this.spectatorBroadcastHud.renderKillcam(null);
+          return;
+        }
+        if (this.joinedRoomId && this.isCurrentlySpectating() && this.spectatorBroadcastHud.isVisible()) {
+          if (this.spectatorBroadcastHud.handleHotkey(e.code)) {
+            e.preventDefault();
+            return;
+          }
+        }
+      }
+
       // Spectator 1st/3rd person POV toggle ([V] while spectating)
       if (e.code === 'KeyV' && !e.repeat && this.joinedRoomId && lobbyHidden && this.isCurrentlySpectating()) {
         this.chasePov = this.chasePov === 'third' ? 'first' : 'third';
@@ -4461,10 +4859,7 @@ class Dp3WebApp {
     } else if (this.joinedRoomId) {
       this.net.send({ type: 'switch_marker', marker });
     }
-    for (let i = 0; i < this.slotButtons.length; i++) {
-      const btn = this.slotButtons[i];
-      btn.classList.toggle('active', btn.getAttribute('data-marker') === marker);
-    }
+    this.syncWeaponSlotHighlight(marker);
   }
 
   private triggerHitMarker(nowPerfMs = performance.now(), isElimination = true): void {
@@ -4526,211 +4921,248 @@ class Dp3WebApp {
     if (this.loadedMapName === mapName && this.currentMap) return;
     // P1-03: Monotonic generation guard + transactional commit ONLY after BSP parse/collider succeed!
     const loadGen = ++this.mapLoadGen;
-    this.lowFpsAdvisor.reset();
-    this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
-    const tStart = performance.now();
-    this.statusLine.textContent = `Loading ${mapName}...`;
+    this.mapLoadActiveCount++;
+    this.mapLoadingInProgress = true;
+    try {
+      this.lowFpsAdvisor.reset();
+      this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
+      const tStart = performance.now();
+      this.statusLine.textContent = `Loading ${mapName}...`;
 
-    const entry = this.catalog.find((c) => c.name === mapName);
-    const assets = entry?.assets;
-    const curtainMode: LoadingCurtainMode =
-      opts?.curtainMode ?? (this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm');
+      const entry = this.catalog.find((c) => c.name === mapName);
+      const assets = entry?.assets;
+      const curtainMode: LoadingCurtainMode =
+        opts?.curtainMode ?? (this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm');
 
-    let mapData: BspMapData | null = null;
-    let built: BuiltBspScene | null = null;
-    let loadFailed = false;
+      let mapData: BspMapData | null = null;
+      let built: BuiltBspScene | null = null;
+      let loadFailed = false;
+      let shaderCompilePromise: Promise<void> | null = null;
 
-    const warmupResult = await this.loadingBarrier.runWarmup(
-      {
-        mapName,
-        mapTitle: entry?.title || mapName,
-        modeLabel: opts?.modeLabel ?? this.selectedMode.toUpperCase(),
-        presetKey: this.engine.preset,
-        presetLabel: formatPresetLabel(this.engine.preset, this.engine.gtaoEnabled),
-        isDemo: opts?.isDemo,
-        demoName: opts?.demoName,
-      },
-      {
-        loadGeometry: async (report) => {
-          let parsedMap: BspMapData;
-          let matLookup: Record<string, BspMaterialDef> = {};
-          let entText: string | undefined;
+      const warmupResult = await this.loadingBarrier.runWarmup(
+        {
+          mapName,
+          mapTitle: entry?.title || mapName,
+          modeLabel: opts?.modeLabel ?? this.selectedMode.toUpperCase(),
+          presetKey: this.engine.preset,
+          presetLabel: formatPresetLabel(this.engine.preset, this.engine.gtaoEnabled),
+          isDemo: opts?.isDemo,
+          demoName: opts?.demoName,
+        },
+        {
+          loadGeometry: async (report) => {
+            let parsedMap: BspMapData;
+            let matLookup: Record<string, BspMaterialDef> = {};
+            let entText: string | undefined;
 
-          if (source === 'bsp') {
-            report(0.15, `${mapName}.bsp`);
-            // Separate REQUIRED .bsp fetch from OPTIONAL .mat/.ent fetches so optional failure NEVER discards a valid BSP!
-            const optionalGlobalMatP =
-              assets?.globalMaterials !== false
-                ? fetch('/assets/pball/materials/pball.mat').catch(() => null)
+            if (source === 'bsp') {
+              report(0.15, `${mapName}.bsp`);
+              // Separate REQUIRED .bsp fetch from OPTIONAL .mat/.ent fetches so optional failure NEVER discards a valid BSP!
+              const optionalGlobalMatP =
+                assets?.globalMaterials !== false
+                  ? fetch('/assets/pball/materials/pball.mat').catch(() => null)
+                  : Promise.resolve(null);
+              const optionalMapMatP = entry?.hasRemasteredMat
+                ? fetch(`/assets/pball/maps/${mapName}.mat`).catch(() => null)
                 : Promise.resolve(null);
-            const optionalMapMatP = entry?.hasRemasteredMat
-              ? fetch(`/assets/pball/maps/${mapName}.mat`).catch(() => null)
-              : Promise.resolve(null);
-            const optionalEntP = assets?.entityOverlay
-              ? fetch(`/assets/pball/maps/ent/${mapName}.ent`).catch(() => null)
-              : Promise.resolve(null);
+              const optionalEntP = assets?.entityOverlay
+                ? fetch(`/assets/pball/maps/ent/${mapName}.ent`).catch(() => null)
+                : Promise.resolve(null);
 
-            try {
-              const bspResp = await fetch(`/assets/pball/maps/${mapName}.bsp`);
-              if (!bspResp.ok) throw new Error('BSP HTTP ' + bspResp.status);
-              const bspBytes = new Uint8Array(await bspResp.arrayBuffer());
-              if (this.mapLoadGen !== loadGen) return;
+              try {
+                const bspResp = await fetch(`/assets/pball/maps/${mapName}.bsp`);
+                if (!bspResp.ok) throw new Error('BSP HTTP ' + bspResp.status);
+                const bspBytes = new Uint8Array(await bspResp.arrayBuffer());
+                if (this.mapLoadGen !== loadGen) return;
 
-              const [globalMatResp, mapMatResp, entResp] = await Promise.all([
-                optionalGlobalMatP,
-                optionalMapMatP,
-                optionalEntP,
-              ]);
-              if (this.mapLoadGen !== loadGen) return;
+                const [globalMatResp, mapMatResp, entResp] = await Promise.all([
+                  optionalGlobalMatP,
+                  optionalMapMatP,
+                  optionalEntP,
+                ]);
+                if (this.mapLoadGen !== loadGen) return;
 
-              report(0.55, 'Parsing BSP');
-              entText = entResp?.ok ? await entResp.text().catch(() => undefined) : undefined;
-              parsedMap = parseBsp(bspBytes, mapName, entText);
+                report(0.55, 'Parsing BSP');
+                entText = entResp?.ok ? await entResp.text().catch(() => undefined) : undefined;
+                parsedMap = parseBsp(bspBytes, mapName, entText);
 
-              if (globalMatResp?.ok) {
-                const txt = await globalMatResp.text().catch(() => '');
-                if (txt) matLookup = { ...matLookup, ...parseMatFile(txt) };
+                if (globalMatResp?.ok) {
+                  const txt = await globalMatResp.text().catch(() => '');
+                  if (txt) matLookup = { ...matLookup, ...parseMatFile(txt) };
+                }
+                if (mapMatResp?.ok) {
+                  const txt = await mapMatResp.text().catch(() => '');
+                  if (txt) matLookup = { ...matLookup, ...parseMatFile(txt) };
+                }
+              } catch (err) {
+                if (this.mapLoadGen !== loadGen) return;
+                // Never silently substitute builtin_speedball during a live authoritative match!
+                if (this.joinedRoomId) {
+                  loadFailed = true;
+                  const reason = err instanceof Error ? err.message : 'network error';
+                  this.statusLine.textContent = `Map "${mapName}" failed to load (${reason}) — retrying on next sync...`;
+                  this.showStudioToast(`MAP LOAD FAILED: ${mapName.toUpperCase()} (${reason}) — RETRYING`, 3600);
+                  return;
+                }
+                parsedMap = buildBuiltinSpeedballMap();
               }
-              if (mapMatResp?.ok) {
-                const txt = await mapMatResp.text().catch(() => '');
-                if (txt) matLookup = { ...matLookup, ...parseMatFile(txt) };
-              }
-            } catch (err) {
-              if (this.mapLoadGen !== loadGen) return;
-              // Never silently substitute builtin_speedball during a live authoritative match!
-              if (this.joinedRoomId) {
-                loadFailed = true;
-                const reason = err instanceof Error ? err.message : 'network error';
-                this.statusLine.textContent = `Map "${mapName}" failed to load (${reason}) — retrying on next sync...`;
-                this.showStudioToast(`MAP LOAD FAILED: ${mapName.toUpperCase()} (${reason}) — RETRYING`, 3600);
-                return;
-              }
+            } else {
               parsedMap = buildBuiltinSpeedballMap();
             }
-          } else {
-            parsedMap = buildBuiltinSpeedballMap();
-          }
 
-          if (this.mapLoadGen !== loadGen) return;
-          report(0.8, 'Building arena');
+            if (this.mapLoadGen !== loadGen) return;
+            report(0.8, 'Building arena');
 
-          const nextCollider = new BspCollider(parsedMap);
-          if (this.mapLoadGen !== loadGen) return;
+            const nextCollider = new BspCollider(parsedMap);
+            if (this.mapLoadGen !== loadGen) return;
 
-          // Commit map identity ONLY after BSP parse + collider build succeed!
-          mapData = parsedMap;
-          this.loadedMapName = parsedMap.name;
-          this.currentMap = parsedMap;
-          this.currentCollider = nextCollider;
-          this.mapSurface = inferSurfaceForMap(parsedMap.name);
-          this.predictedStep = 0;
-          this.clearLocalPredictedBalls();
-          this.visor.clear();
-          this.engine.setUnderwaterState(false);
-          this.cancelGrenadeCook();
+            // Commit map identity ONLY after BSP parse + collider build succeed!
+            mapData = parsedMap;
+            this.loadedMapName = parsedMap.name;
+            this.currentMap = parsedMap;
+            this.currentCollider = nextCollider;
+            this.mapSurface = inferSurfaceForMap(parsedMap.name);
+            this.predictedStep = 0;
+            this.clearLocalPredictedBalls();
+            this.visor.clear();
+            this.engine.setUnderwaterState(false);
+            this.cancelGrenadeCook();
 
-          if (this.mapGroup) {
-            this.engine.scene.remove(this.mapGroup);
-            this.mapGroup = null;
-          }
-          this.worldScene = null;
-          this.platTracks.length = 0;
-          this.interpPlats.length = 0;
-          this.vfx.clearSplats();
-          for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
-          this.flagMeshes.clear();
+            if (this.mapGroup) {
+              this.engine.scene.remove(this.mapGroup);
+              this.mapGroup = null;
+            }
+            this.worldScene = null;
+            this.platTracks.length = 0;
+            this.interpPlats.length = 0;
+            this.vfx.clearSplats();
+            for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
+            this.flagMeshes.clear();
 
-          this.assetLoader.setRetailTextures(assets?.retailTextures);
-          built = buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
-          this.worldScene = built;
-          const builtAtlas = (built as { lightmapAtlas?: LightmapAtlasLookup | null }).lightmapAtlas ?? null;
-          this.vfx.setMap(parsedMap, builtAtlas);
-          this.vfx.setSmokeActorIrradiance(built.actorIrradiance ?? null);
-          this.pickups.setMap(parsedMap, this.currentCollider);
-          this.droppedGear.setMap(parsedMap, this.currentCollider);
-          this.worldEntities.bindBspScene(built, parsedMap);
-          this.engine.clearIntermissionCamera();
-          this.syncVisualQualityPresets(this.engine.preset);
-          this.lobbyDirector.reset();
-          this.mapGroup = built.group;
-          this.engine.scene.add(built.group);
-          this.engine.configureLightingForMap(parsedMap, null);
-          this.sound.setMapAmbience(parsedMap.name, entText);
-          this.mapBrowser.setActiveMap(parsedMap.name);
-          report(1);
+            this.assetLoader.setRetailTextures(assets?.retailTextures);
+            built = buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
+            this.worldScene = built;
+            const builtAtlas = (built as { lightmapAtlas?: LightmapAtlasLookup | null }).lightmapAtlas ?? null;
+            this.vfx.setMap(parsedMap, builtAtlas);
+            this.vfx.setSmokeActorIrradiance(built.actorIrradiance ?? null);
+            this.pickups.setMap(parsedMap, this.currentCollider);
+            this.droppedGear.setMap(parsedMap, this.currentCollider);
+            this.worldEntities.bindBspScene(built, parsedMap);
+            this.engine.clearIntermissionCamera();
+            this.syncVisualQualityPresets(this.engine.preset);
+            this.lobbyDirector.reset();
+            // Keep new map geometry hidden until compileSceneShaders() resolves so WebGPU never races uncompiled pipelines!
+            built.group.visible = false;
+            this.mapGroup = built.group;
+            this.engine.scene.add(built.group);
+            this.engine.configureLightingForMap(parsedMap, null);
+            this.engine.applyAtmospherePack(this.atmosphere, this.settings.atmosphere);
+            this.atmosphere.setWeather(this.settings.weather);
+            this.sound.setMapAmbience(parsedMap.name, entText);
+            const mapSpeakers =
+              parsedMap.speakers && parsedMap.speakers.length > 0
+                ? parsedMap.speakers
+                : extractTargetSpeakersFromEntities(parsedMap.entities);
+            void this.mapSoundscape.loadMap(parsedMap.name, mapSpeakers, entry?.tags);
+            void this.mapSoundscape.setWeather(this.settings.weather);
+            this.mapBrowser.setActiveMap(parsedMap.name);
+            report(1);
+          },
+          loadAssets: async (report) => {
+            if (loadFailed || !mapData || !built || this.mapLoadGen !== loadGen) return;
+            const targetMap = mapData;
+            const texPromises =
+              built.streamingPromises && built.streamingPromises.length > 0
+                ? [...built.streamingPromises]
+                : [built.streamingDone];
+
+            const skyCandidate = entry?.recommendedSky ?? targetMap.sky;
+            const skyPromise: Promise<void> =
+              targetMap.source === 'bsp'
+                ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
+                    if (this.mapLoadGen === loadGen && skyCube) {
+                      this.engine.configureLightingForMap(targetMap, skyCube);
+                      this.engine.applyAtmospherePack(this.atmosphere, this.settings.atmosphere);
+                    }
+                  })
+                : Promise.resolve();
+
+            const propsPromise = this.worldEntities.loadMapProps(targetMap).then(() => undefined);
+            const allAssetTasks: Promise<void>[] = [...texPromises, skyPromise, propsPromise];
+            const texCount = texPromises.length;
+
+            await trackPromiseListProgress(allAssetTasks, (done, total, frac) => {
+              const label =
+                done < texCount
+                  ? `${done}/${texCount} textures`
+                  : done < total
+                    ? 'Sky & map props'
+                    : 'Textures & sky ready';
+              report(frac, label);
+            });
+          },
+          loadModels: async (report) => {
+            if (loadFailed || this.mapLoadGen !== loadGen) return;
+            const marker = this.activeMarker;
+            const tasks: Promise<unknown>[] = [
+              loadSharedAthleteAtlas().catch(() => null),
+              loadPlayerIqm().catch(() => null),
+              loadViewModelMd3(marker).catch(() => null),
+              loadViewModelMaterials(marker).catch(() => null),
+            ];
+            await trackPromiseListProgress(tasks, (_done, _total, frac) => {
+              report(frac);
+            });
+          },
+          compileShaders: async () => {
+            if (loadFailed || this.mapLoadGen !== loadGen) return;
+            const compileP = this.engine.compileSceneShaders().then(
+              () => {
+                if (built && this.mapLoadGen === loadGen && !loadFailed) {
+                  built.group.visible = true;
+                }
+              },
+              () => {
+                if (built && this.mapLoadGen === loadGen && !loadFailed) {
+                  built.group.visible = true;
+                }
+              },
+            );
+            shaderCompilePromise = compileP;
+            await compileP;
+          },
+          bakeShadows: () => {
+            if (loadFailed || this.mapLoadGen !== loadGen || !built?.group.visible) return;
+            this.engine.bakeStaticShadows();
+          },
+          renderWarmupFrame: () => {
+            if (loadFailed || this.mapLoadGen !== loadGen || !built?.group.visible) return;
+            this.engine.renderWarmupFrame();
+          },
         },
-        loadAssets: async (report) => {
-          if (loadFailed || !mapData || !built || this.mapLoadGen !== loadGen) return;
-          const targetMap = mapData;
-          const texPromises =
-            built.streamingPromises && built.streamingPromises.length > 0
-              ? [...built.streamingPromises]
-              : [built.streamingDone];
+        curtainMode,
+      );
 
-          const skyCandidate = entry?.recommendedSky ?? targetMap.sky;
-          const skyPromise: Promise<void> =
-            targetMap.source === 'bsp'
-              ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
-                  if (this.mapLoadGen === loadGen && skyCube) {
-                    this.engine.configureLightingForMap(targetMap, skyCube);
-                  }
-                })
-              : Promise.resolve();
+      if (shaderCompilePromise) {
+        await shaderCompilePromise;
+      }
 
-          const propsPromise = this.worldEntities.loadMapProps(targetMap).then(() => undefined);
-          const allAssetTasks: Promise<void>[] = [...texPromises, skyPromise, propsPromise];
-          const texCount = texPromises.length;
+      if (loadFailed || this.mapLoadGen !== loadGen || !mapData || !built || warmupResult.status === 'cancelled') {
+        return;
+      }
 
-          await trackPromiseListProgress(allAssetTasks, (done, total, frac) => {
-            const label =
-              done < texCount
-                ? `${done}/${texCount} textures`
-                : done < total
-                  ? 'Sky & map props'
-                  : 'Textures & sky ready';
-            report(frac, label);
-          });
-        },
-        loadModels: async (report) => {
-          if (loadFailed || this.mapLoadGen !== loadGen) return;
-          const marker = this.activeMarker;
-          const tasks: Promise<unknown>[] = [
-            loadSharedAthleteAtlas().catch(() => null),
-            loadPlayerIqm().catch(() => null),
-            loadViewModelMd3(marker).catch(() => null),
-            loadViewModelMaterials(marker).catch(() => null),
-          ];
-          await trackPromiseListProgress(tasks, (_done, _total, frac) => {
-            report(frac);
-          });
-        },
-        compileShaders: async () => {
-          if (loadFailed || this.mapLoadGen !== loadGen) return;
-          await this.engine.compileSceneShaders();
-        },
-        bakeShadows: () => {
-          if (loadFailed || this.mapLoadGen !== loadGen) return;
-          this.engine.bakeStaticShadows();
-        },
-        renderWarmupFrame: () => {
-          if (loadFailed || this.mapLoadGen !== loadGen) return;
-          this.engine.renderWarmupFrame();
-        },
-      },
-      curtainMode,
-    );
-
-    if (loadFailed || this.mapLoadGen !== loadGen || !mapData || !built || warmupResult.status === 'cancelled') {
-      return;
+      const loadedMap: BspMapData = mapData;
+      const loadedBuilt: BuiltBspScene = built;
+      loadedBuilt.group.visible = true;
+      const totalMs = Math.round(performance.now() - tStart);
+      this.lastFramePerfMs = performance.now();
+      this.lowFpsAdvisor.reset();
+      this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
+      this.statusLine.textContent = `${loadedMap.title} ready (${totalMs}ms, ${loadedBuilt.drawCalls} world calls, ${loadedMap.brushes.length} brushes)`;
+    } finally {
+      this.mapLoadActiveCount = Math.max(0, this.mapLoadActiveCount - 1);
+      this.mapLoadingInProgress = this.mapLoadActiveCount > 0;
     }
-
-    const totalMs = Math.round(performance.now() - tStart);
-    this.lastFramePerfMs = performance.now();
-    this.lowFpsAdvisor.reset();
-    this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
-    const loadedMap: BspMapData = mapData;
-    const loadedBuilt: BuiltBspScene = built;
-    this.statusLine.textContent = `${loadedMap.title} ready (${totalMs}ms, ${loadedBuilt.drawCalls} world calls, ${loadedMap.brushes.length} brushes)`;
   }
 
   private pushRemoteSample(
@@ -4761,6 +5193,7 @@ class Dp3WebApp {
     const now = performance.now();
     this.demoStudio.pushLiveSnapshot(snap, now);
     this.latestSnap = snap;
+    this.activeRoomMode = snap.mode;
     this.lastSnapAtPerfMs = now;
     if (this.demoStudio.isReplaying()) {
       return;
@@ -4827,6 +5260,19 @@ class Dp3WebApp {
         if (sp.hitPlayerId === this.playerId) {
           this.visor.addSplash(sp.color);
           this.fpRig.addPaintSplash?.(sp.color, 0.85);
+          if (sp.shooterId && sp.shooterId !== this.playerId) {
+            const atk = snap.players.find((p) => p.id === sp.shooterId);
+            if (atk) {
+              this.lastAttackerInfo = {
+                id: atk.id,
+                name: atk.name,
+                team: atk.team,
+                marker: atk.marker,
+                hitZone: sp.hitZone,
+                atMs: now,
+              };
+            }
+          }
         } else {
           const hitRem = this.remotes.get(sp.hitPlayerId);
           if (hitRem) {
@@ -4906,6 +5352,24 @@ class Dp3WebApp {
 
     this.worldEntities.processShatterEvents(snap.shatterEvents);
 
+    // Wave 6 Instant Killcam: record active MP footage into rolling 3.5s ring (0 overhead in Practice/Replay/Spectate)
+    const isSpecOrObs = Boolean(
+      mySnap?.isSpectator ||
+        mySnap?.spectateMode === 'chase' ||
+        mySnap?.spectateMode === 'free' ||
+        mySnap?.spectateMode === 'auto',
+    );
+    this.killcam.recordFrame(snap, now, {
+      alive: Boolean(mySnap?.alive),
+      isSpectator: isSpecOrObs,
+      isPractice: this.practiceActive,
+      isReplay: this.demoStudio.isReplaying(),
+    });
+    if (snap.matchOver) {
+      this.killcam.notifyMatchEnd();
+      this.spectatorBroadcastHud.renderKillcam(null);
+    }
+
     // Reconcile local player prediction cleanly against authoritative 64Hz server (ZERO alloc!)
     if (mySnap && this.currentCollider) {
       const myTeamColor = getTeamColor(snap.teamColors, mySnap.team);
@@ -4945,8 +5409,55 @@ class Dp3WebApp {
       if (justEliminated) {
         this.combatFeedback.resetStreak();
         this.cameraJuice.resetSprings();
+        if (!snap.matchOver && !isSpecOrObs && !this.practiceActive && !this.demoStudio.isReplaying()) {
+          let killerId = '';
+          let killerName = '';
+          let killerTeam: TeamId = 1;
+          let killerMarker: MarkerId = 'autococker';
+          let hitZone: HitZone | undefined;
+
+          if (this.lastAttackerInfo && now - this.lastAttackerInfo.atMs < 2000) {
+            killerId = this.lastAttackerInfo.id;
+            killerName = this.lastAttackerInfo.name;
+            killerTeam = this.lastAttackerInfo.team;
+            killerMarker = this.lastAttackerInfo.marker;
+            hitZone = this.lastAttackerInfo.hitZone;
+          } else {
+            // Fallback to newest killfeed record targeting local player
+            for (let ki = snap.kills.length - 1; ki >= 0; ki--) {
+              const k = snap.kills[ki];
+              if (k.victimName === mySnap.name && k.killerName !== mySnap.name) {
+                const atk = snap.players.find((p) => p.name === k.killerName && p.team === k.killerTeam);
+                if (atk) {
+                  killerId = atk.id;
+                  killerName = atk.name;
+                  killerTeam = atk.team;
+                  killerMarker = atk.marker;
+                  break;
+                }
+              }
+            }
+          }
+          if (killerId && killerId !== this.playerId) {
+            this.killcam.triggerKillcam({
+              killerId,
+              victimId: this.playerId ?? undefined,
+              killerName,
+              killerTeam,
+              marker: killerMarker,
+              hitZone,
+              triggerTimeMs: now,
+              isSpectator: isSpecOrObs,
+              isPractice: this.practiceActive,
+              isReplay: this.demoStudio.isReplaying(),
+            });
+          }
+        }
       }
       if (justRespawned) {
+        this.killcam.notifyRespawn();
+        this.spectatorBroadcastHud.renderKillcam(null);
+        this.lastAttackerInfo = null;
         this.needsSpawnYawSync = true;
         this.visor.clear();
         this.fpRig.clearPaintSplash?.();
@@ -5108,11 +5619,9 @@ class Dp3WebApp {
         if (markerChanged && mySnap.alive && !justRespawned) {
           this.sound.playMarkerEquip(mySnap.marker);
         }
-        for (let i = 0; i < this.slotButtons.length; i++) {
-          const btn = this.slotButtons[i];
-          btn.classList.toggle('active', btn.getAttribute('data-marker') === mySnap.marker);
-        }
       }
+      // Wave 5 P3 Fix: Always synchronize bottom-right weapon-slot active highlight to authoritative me.marker!
+      this.syncWeaponSlotHighlight(mySnap.marker);
       this.updateHud(snap, mySnap);
     }
 
@@ -5286,6 +5795,7 @@ class Dp3WebApp {
 
     // Sync authentic original-DP2 HUD widgets (2/4-team scores, match clock, alive counters, goggle badge, pre-round countdown, CO2 spares & NO AIR)
     this.dp2Hud.updateFromSnapshot(snap, me);
+    this.syncWeaponSlotHighlight(me.marker);
 
     // Dirty-guard core HUD text nodes so 64Hz ticks don't force layout thrash!
     const hudDigest = `${getTeamScore(snap.scores, 1)}:${getTeamScore(snap.scores, 2)}:${getTeamScore(snap.scores, 3)}:${getTeamScore(snap.scores, 4)}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.hopperMax}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}:${this.net.rttMs}`;
@@ -5298,7 +5808,15 @@ class Dp3WebApp {
             ? 'INSTAGIB'
             : snap.mode === 'duel'
               ? `DUEL R${snap.roundNumber}`
-              : `ELIM R${snap.roundNumber}`;
+              : snap.mode === 'koth'
+                ? 'KOTH'
+                : snap.mode === 'tdm'
+                  ? 'TDM'
+                  : snap.mode === 'siege'
+                    ? `SIEGE R${snap.roundNumber}`
+                    : snap.mode === 'pong'
+                      ? 'PONG'
+                      : `ELIM R${snap.roundNumber}`;
 
       this.roomChip.textContent = `${snap.roomId.toUpperCase()} • ${humans}H / ${bots}B`;
 
@@ -5316,8 +5834,12 @@ class Dp3WebApp {
       this.smokeValEl.classList.toggle('empty', smokeCount <= 0);
 
       if (this.spectateBtn) {
-        const manualSpec = me.spectateMode === 'chase' || me.spectateMode === 'free';
-        this.spectateBtn.textContent = manualSpec ? 'LEAVE SPECTATE' : 'SPECTATE';
+        const manualSpec =
+          Boolean(me.isSpectator) ||
+          me.spectateMode === 'chase' ||
+          me.spectateMode === 'free' ||
+          me.spectateMode === 'auto';
+        this.spectateBtn.textContent = manualSpec ? 'JOIN MATCH' : 'SPECTATE';
       }
 
       if (me.carryingFlagId) {
@@ -5929,8 +6451,9 @@ class Dp3WebApp {
     this.vfx.updateParticles(dtSec);
     this.visor.update(dtSec);
     this.dp2Console.crosshair.renderIfDirty();
-    this.engine.render();
-    this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
+    if (this.renderEngineSafe(nowPerfMs)) {
+      this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
+    }
   }
 
   private updateSpeedometer(speed2d: number, crouchSliding: boolean, rampSliding: boolean): void {
@@ -5964,15 +6487,133 @@ class Dp3WebApp {
     }
   }
 
+  private renderKillcamFrame(kcFrame: KillcamFrameState, dtSec: number, nowPerfMs: number): void {
+    const snap = kcFrame.snapshot;
+    if (!snap) return;
+
+    this.elimOverlay.classList.add('hidden');
+    this.updateSpectateBanner(false, 'chase', '', '', '');
+    this.fpRig.root.visible = false;
+    this.dp2Console.crosshair.setVisible(true);
+    this.engine.setFov(this.settings.fov);
+
+    let killer: PlayerSnapshot | null = null;
+    if (kcFrame.focusPlayerId) {
+      for (let i = 0; i < snap.players.length; i++) {
+        if (snap.players[i].id === kcFrame.focusPlayerId) {
+          killer = snap.players[i];
+          break;
+        }
+      }
+    }
+
+    if (killer) {
+      const eyeZ = killer.origin[2] + (killer.ducked ? DUCK_EYE_Z : STAND_EYE_Z);
+      TMP_Q2[0] = killer.origin[0];
+      TMP_Q2[1] = killer.origin[1];
+      TMP_Q2[2] = eyeZ;
+      this.lastCameraQ2[0] = TMP_Q2[0];
+      this.lastCameraQ2[1] = TMP_Q2[1];
+      this.lastCameraQ2[2] = TMP_Q2[2];
+      q2ToThreeInto(TMP_Q2, TMP_EYE);
+      const cp = Math.cos(killer.pitch);
+      const sp = Math.sin(killer.pitch);
+      const cy = Math.cos(killer.yaw);
+      const sy = Math.sin(killer.yaw);
+      TMP_FWD.set(cp * cy, sp, -cp * sy);
+      TMP_LOOK.copy(TMP_EYE).add(TMP_FWD);
+      this.engine.camera.up.set(0, 1, 0);
+      this.engine.camera.position.copy(TMP_EYE);
+      this.engine.camera.lookAt(TMP_LOOK);
+      this.sound.updateListener(TMP_EYE, TMP_FWD, TMP_UP);
+      this.mapSoundscape.updateListener(TMP_Q2, killer.yaw, killer.pitch, nowPerfMs);
+    }
+
+    // Position existing 3P rigs directly from the interpolated Killcam snapshot (hiding killer POV rig)
+    let shadowCount = 0;
+    for (let i = 0; i < snap.players.length; i++) {
+      const p = snap.players[i];
+      const rem = this.remotes.get(p.id);
+      if (!rem) continue;
+      const hideRig = p.id === kcFrame.focusPlayerId || Boolean(p.isSpectator);
+      const show = p.alive && !hideRig;
+      rem.rig.root.visible = show;
+      if (!show) continue;
+      TMP_Q2[0] = p.origin[0];
+      TMP_Q2[1] = p.origin[1];
+      TMP_Q2[2] = p.origin[2];
+      q2ToThreeInto(TMP_Q2, TMP_POS);
+      rem.rig.root.position.copy(TMP_POS);
+      rem.rig.root.rotation.y = p.yaw - Math.PI / 2;
+      if (shadowCount < 24) {
+        const so = shadowCount * 3;
+        SHADOW_POS_BUF[so] = TMP_POS.x;
+        SHADOW_POS_BUF[so + 1] = TMP_POS.y;
+        SHADOW_POS_BUF[so + 2] = TMP_POS.z;
+        shadowCount++;
+      }
+      rem.poseVel[0] = p.velocity[0];
+      rem.poseVel[1] = p.velocity[1];
+      rem.poseVel[2] = p.velocity[2];
+      rem.poseExtra.onGround = p.onGround ?? true;
+      rem.poseExtra.marker = p.marker;
+      rem.poseExtra.alive = p.alive;
+      rem.poseExtra.dt = dtSec;
+      rem.rig.setPose(p.ducked, rem.stride, p.pitch, null, rem.poseExtra);
+    }
+
+    this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
+    this.vfx.updateBalls(snap.projectiles, 0);
+    this.vfx.updateParticles(dtSec);
+    this.vfx.updateSmokeClouds(snap.smokeClouds, dtSec, this.engine.camera.position);
+    this.gamemodeVfx.update(snap.modeState ?? null, snap.teamColors, nowPerfMs * 0.001, {
+      paletteMode: this.settings.teamPaletteMode,
+      localTeam: 0,
+    });
+    this.atmosphere.update(this.engine.camera.position, dtSec);
+    this.spectatorBroadcastHud.renderKillcam({
+      active: true,
+      remainingMs: kcFrame.remainingMs,
+      durationMs: kcFrame.durationMs,
+      attackerId: kcFrame.focusPlayerId,
+      attackerName: kcFrame.killerName,
+      attackerTeam: kcFrame.killerTeam ?? 1,
+      attackerTeamColor: kcFrame.killerTeam
+        ? getTeamColor(snap.teamColors, kcFrame.killerTeam)
+        : 'neutral',
+      marker: kcFrame.marker ?? 'autococker',
+      hitZone: kcFrame.hitZone,
+    });
+    this.dp2Console.crosshair.renderIfDirty();
+    if (this.renderEngineSafe(nowPerfMs)) {
+      this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
+    }
+  }
+
+  private renderEngineSafe(nowPerfMs: number): boolean {
+    if (this.mapLoadingInProgress) return false;
+    try {
+      this.engine.render();
+      return true;
+    } catch (err) {
+      if (nowPerfMs - this.lastRenderErrorLogPerfMs > 1000) {
+        this.lastRenderErrorLogPerfMs = nowPerfMs;
+        console.warn('[DP3 FrameLoop render recovered]', err);
+      }
+      return false;
+    }
+  }
+
   private frameLoop(nowPerfMs: number): void {
+    // Schedule next rAF at the top of frameLoop so no transient GPU/WebGPU exception can ever freeze the game!
+    requestAnimationFrame((t) => this.frameLoop(t));
     const rawFrameMs = Math.max(0.5, nowPerfMs - this.lastFramePerfMs);
     const dtSec = Math.min(0.05, rawFrameMs / 1000);
     this.lastFramePerfMs = nowPerfMs;
     const loadingState = this.loadingBarrier.getState();
     const loadingOpaque = loadingState.visible && !loadingState.fading;
-    if (loadingOpaque) {
-      // Keep main thread & GPU clear for texture decode, compileAsync(), shadow bake, and explicit warmup frames.
-      requestAnimationFrame((t) => this.frameLoop(t));
+    if (loadingOpaque || this.mapLoadingInProgress) {
+      // Keep main thread & GPU clear during map swap, texture decode, compileAsync(), shadow bake, and warmup frames.
       return;
     }
     this.updatePerfTelemetry(nowPerfMs, rawFrameMs);
@@ -5983,16 +6624,15 @@ class Dp3WebApp {
     // Wave 3: Interactive 3D WebGPU Armory Gun Bench branch (zero combat tick overhead while inspecting!)
     if (this.armoryBench.isOpen()) {
       this.armoryBench.update(dtSec);
-      this.engine.render();
-      this.captureStudio.captureIfArmed(this.canvas, `armory_${this.armoryBench.getState().marker}`);
-      requestAnimationFrame((t) => this.frameLoop(t));
+      if (this.renderEngineSafe(nowPerfMs)) {
+        this.captureStudio.captureIfArmed(this.canvas, `armory_${this.armoryBench.getState().marker}`);
+      }
       return;
     }
 
     // Lane L: Scrubbable Demo Replay branch (zero live net input while replaying!)
     if (this.demoStudio.isReplaying()) {
       this.renderReplayFrame(dtSec, nowPerfMs);
-      requestAnimationFrame((t) => this.frameLoop(t));
       return;
     }
 
@@ -6012,9 +6652,22 @@ class Dp3WebApp {
     const interpDelayMs = Math.max(20, Math.min(85, baseDelayMs + this.net.jitterMs * 2.4));
     const renderTimeMs = nowPerfMs - interpDelayMs;
 
-    // 1. Fixed 64Hz client-side jitmove prediction, spectator chasecam/free-cam, or lobby director
+    // 1. Fixed 64Hz client-side jitmove prediction, Killcam, spectator broadcast/chasecam/free-cam, or lobby director
     const lobbyOpen = !this.lobbyEl.classList.contains('hidden');
     const intermissionActive = this.isIntermissionVoteActive();
+
+    // Wave 6 3-Second Instant Killcam branch (smooth killer POV replay; Space/Respawn/Menu skips cleanly!)
+    if (this.joinedRoomId && !lobbyOpen && !intermissionActive && !this.practiceActive) {
+      const kcFrame = this.killcam.step(dtSec * 1000);
+      if (kcFrame.active && kcFrame.snapshot) {
+        this.renderKillcamFrame(kcFrame, dtSec, nowPerfMs);
+        return;
+      }
+    } else if (this.killcam.isActive()) {
+      this.killcam.skip();
+    }
+    this.spectatorBroadcastHud.renderKillcam(null);
+
     const spectating =
       !lobbyOpen &&
       !intermissionActive &&
@@ -6324,13 +6977,34 @@ class Dp3WebApp {
         this.cachedViewportW,
         this.cachedViewportH,
       );
+      this.spectatorBroadcastHud.update(null);
     } else if (spectating && this.latestSnap && me) {
-      this.dp2Console.crosshair.setVisible(me.spectateMode !== 'free' && this.chasePov === 'first');
+      const isAutoDir = me.spectateMode === 'auto' || this.broadcastAutoDirector;
+      this.dp2Console.crosshair.setVisible(!isAutoDir && me.spectateMode !== 'free' && this.chasePov === 'first');
       this.cancelGrenadeCook();
       this.fpRig.root.visible = false;
       this.engine.setFov(this.settings.fov);
+      let broadcastFollowedId: string | null = null;
 
-      if (me.spectateMode === 'free') {
+      if (isAutoDir) {
+        this.freeCamActive = false;
+        this.chaseCamInitialized = false;
+        this.lastChaseTargetId = null;
+        this.elimOverlay.classList.add('hidden');
+        this.lobbyDirector.update(
+          dtSec,
+          this.latestSnap,
+          this.currentMap,
+          this.currentCollider,
+          TMP_CAM,
+          TMP_LOOK,
+        );
+        this.engine.camera.up.set(0, 1, 0);
+        this.engine.camera.position.copy(TMP_CAM);
+        this.engine.camera.lookAt(TMP_LOOK);
+        TMP_FWD.subVectors(TMP_LOOK, TMP_CAM).normalize();
+        this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
+      } else if (me.spectateMode === 'free') {
         this.chaseCamInitialized = false;
         this.lastChaseTargetId = null;
         if (!this.freeCamActive) {
@@ -6524,6 +7198,7 @@ class Dp3WebApp {
           }
 
           this.lastChaseTargetId = target.id;
+          broadcastFollowedId = target.id;
           this.yaw = tYaw;
           this.pitch = tPitch;
           this.engine.camera.up.set(0, 1, 0);
@@ -6575,8 +7250,20 @@ class Dp3WebApp {
         this.cachedViewportW,
         this.cachedViewportH,
       );
+      this.updateSpectateBanner(false, 'chase', '', '', '');
+      this.spectatorBroadcastHud.update({
+        active: true,
+        casterClean: this.broadcastCasterClean,
+        cameraMode: this.getBroadcastCameraMode(me),
+        followedPlayerId: broadcastFollowedId,
+        players: this.latestSnap.players,
+        teamColors: this.latestSnap.teamColors,
+        activeTeamCount: this.latestSnap.activeTeamCount,
+        canJoinMatch: true,
+      });
     } else {
       this.dp2Console.crosshair.setVisible(false);
+      this.spectatorBroadcastHud.update(null);
       this.freeCamActive = false;
       this.chaseCamInitialized = false;
       this.lastChaseTargetId = null;
@@ -6759,14 +7446,36 @@ class Dp3WebApp {
     this.vfx.updateBalls(this.renderBalls, 0);
     this.vfx.updateParticles(dtSec);
     this.vfx.updateSmokeClouds(this.latestSnap?.smokeClouds, dtSec, this.engine.camera.position);
+
+    // Wave 6: Gamemode HUD + 3D Gamemode VFX + Weather Particles + 20 Hz Authentic Map Soundscape
+    if (this.joinedRoomId && this.latestSnap && !lobbyOpen && !this.practiceActive) {
+      this.gamemodeHud.update({
+        mode: this.latestSnap.mode,
+        modeState: this.latestSnap.modeState,
+        teamColors: this.latestSnap.teamColors,
+        scores: this.latestSnap.scores,
+        activeTeamCount: this.latestSnap.activeTeamCount,
+        localTeam: me?.team ?? 0,
+      });
+      this.gamemodeVfx.update(this.latestSnap.modeState ?? null, this.latestSnap.teamColors, nowPerfMs * 0.001, {
+        paletteMode: this.settings.teamPaletteMode,
+        localTeam: me?.team ?? 0,
+      });
+    } else {
+      this.gamemodeHud.update(null);
+      this.gamemodeVfx.clear();
+    }
+    this.atmosphere.update(this.engine.camera.position, dtSec);
+    this.mapSoundscape.updateListener(this.lastCameraQ2, this.yaw, this.pitch, nowPerfMs);
+
     this.visor.update(dtSec);
     this.dp2Console.crosshair.renderIfDirty();
     this.updateVoteUi(nowPerfMs);
 
     // 4. Render WebGPU frame + same-rAF Capture Studio PNG snapshot hook!
-    this.engine.render();
-    this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
-    requestAnimationFrame((t) => this.frameLoop(t));
+    if (this.renderEngineSafe(nowPerfMs)) {
+      this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
+    }
   }
 }
 

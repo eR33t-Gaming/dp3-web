@@ -32,10 +32,38 @@ export function getTeamAlive(alive: TeamAliveMap | undefined, team: TeamId): num
   return alive?.[team] ?? 0;
 }
 
-export type GameMode = 'ctf' | 'elim' | 'duel' | 'instagib';
+export type GameMode = 'ctf' | 'elim' | 'duel' | 'instagib' | 'koth' | 'tdm' | 'siege' | 'pong';
+export type ModeRuntimeKind = 'koth' | 'tdm' | 'siege' | 'pong';
 export type ProjectileKind = 'ball' | 'grenade' | 'smoke';
-export type SpectateMode = 'none' | 'chase' | 'free';
+export type SpectateMode = 'none' | 'chase' | 'free' | 'auto';
 export type PickupKind = BspPickupKind;
+
+export interface ModeRuntimeState {
+  kind: 'koth' | 'tdm' | 'siege' | 'pong';
+  scoreLimit: number;
+  // KOTH
+  hillOrigin?: Vec3;
+  hillRadius?: number;
+  hillOwnerTeam?: TeamId | 0;
+  hillCapturingTeam?: TeamId | 0;
+  hillCaptureProgress?: number; // 0..1
+  hillContested?: boolean;
+  // Siege
+  attackerTeam?: TeamId;
+  defenderTeam?: TeamId;
+  siegeTimeRemainingMs?: number;
+  siegeObjectiveOrigin?: Vec3;
+  siegeObjectiveRadius?: number;
+  siegeBreachProgress?: number; // 0..1
+  // Pong
+  pongOrigin?: Vec3;
+  pongVelocity?: Vec3;
+  pongRadius?: number;
+  pongLastTouchTeam?: TeamId | 0;
+  pongGoalTeam1?: Vec3;
+  pongGoalTeam2?: Vec3;
+  pongGoalRadius?: number;
+}
 
 export type ChatScope = 'all' | 'team' | 'system';
 
@@ -111,11 +139,20 @@ export interface BreakableShatterEvent {
 }
 
 export function isGameMode(value: unknown): value is GameMode {
-  return value === 'ctf' || value === 'elim' || value === 'duel' || value === 'instagib';
+  return (
+    value === 'ctf' ||
+    value === 'elim' ||
+    value === 'duel' ||
+    value === 'instagib' ||
+    value === 'koth' ||
+    value === 'tdm' ||
+    value === 'siege' ||
+    value === 'pong'
+  );
 }
 
 export function isSpectateMode(value: unknown): value is SpectateMode {
-  return value === 'none' || value === 'chase' || value === 'free';
+  return value === 'none' || value === 'chase' || value === 'free' || value === 'auto';
 }
 
 export interface PlayerInputPacket {
@@ -323,7 +360,7 @@ export interface AnnouncementEvent {
   text: string;
   accent: TeamColor | 'neutral';
   timestampMs: number;
-  kind?: 'flag' | 'round' | 'pickup' | 'grenade' | 'vote' | 'scrim';
+  kind?: 'flag' | 'round' | 'pickup' | 'grenade' | 'vote' | 'scrim' | 'mode';
   pickupKind?: PickupKind;
   flagAction?: 'grab' | 'capture' | 'return';
   actorId?: string;
@@ -406,6 +443,7 @@ export interface WorldSnapshot {
   pickupMask?: number[];
   settings?: RoomSettings;
   scrim?: ScrimState;
+  modeState?: ModeRuntimeState;
 }
 
 export type ClientMessage =
@@ -418,6 +456,7 @@ export type ClientMessage =
       binary?: boolean;
       scrimSlug?: string;
       createNew?: boolean;
+      spectate?: boolean;
     }
   | { type: 'leave_room' }
   | { type: 'input'; input: PlayerInputPacket }

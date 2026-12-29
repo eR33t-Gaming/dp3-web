@@ -227,6 +227,7 @@ const SAFE_PLAYERS_ASSET_RE =
 const SAFE_MODELS_ASSET_RE =
   /^models\/[A-Za-z0-9._/-]+\.(md3|md2|iqm|skm|skp|png|jpg|jpeg|tga|pcx|webp)$/i;
 const SAFE_DEMO_ASSET_RE = /^demos\/[A-Za-z0-9][A-Za-z0-9._-]*\.(dm2|dp3demo)$/i;
+export const SAFE_WORLD_SOUND_ASSET_RE = /^sound\/world\/[A-Za-z0-9][A-Za-z0-9._-]*\.wav$/i;
 const REEL_PREFIX_RE = /^reel(\d+)/i;
 
 const DEMO_TOKEN_DISPLAY: Record<string, string> = {
@@ -552,6 +553,59 @@ export class MapRepository {
     return this.resolveSafeAssetPath(`demos/${filename}`);
   }
 
+  /**
+   * Strictly resolves an ambient map sound `.wav` under `pball/sound/world/`.
+   * Accepts `'cricket.wav'`, `'world/cricket.wav'`, or `'sound/world/cricket.wav'`;
+   * rejects traversal (`..`), backslashes, subdirs, dotfiles, non-world paths, and non-`.wav` extensions.
+   */
+  resolveWorldSoundPath(fileOrRel: string): string | null {
+    if (!fileOrRel || typeof fileOrRel !== 'string') return null;
+    const trimmed = fileOrRel.trim();
+    if (!trimmed || trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('\0')) {
+      return null;
+    }
+    const stripped = trimmed.replace(/^\/+/, '');
+    let rel: string;
+    if (/^sound\/world\//i.test(stripped)) {
+      rel = `sound/world/${stripped.slice('sound/world/'.length)}`;
+    } else if (/^world\//i.test(stripped)) {
+      rel = `sound/world/${stripped.slice('world/'.length)}`;
+    } else if (!stripped.includes('/')) {
+      rel = `sound/world/${stripped}`;
+    } else {
+      return null;
+    }
+    if (!SAFE_WORLD_SOUND_ASSET_RE.test(rel)) return null;
+    return this.resolveSafeAssetPath(rel);
+  }
+
+  /**
+   * Lists mounted ambient `.wav` filenames under `pball/sound/world/` in natural sorted order.
+   * Returns `[]` cleanly when unmounted or when `sound/world/` is absent.
+   */
+  listAvailableWorldSounds(): string[] {
+    if (!this.pballDir) return [];
+    const worldDir = path.join(this.pballDir, 'sound', 'world');
+    if (!fs.existsSync(worldDir)) return [];
+
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(worldDir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const files: string[] = [];
+    for (const d of dirents) {
+      if (!d.isFile()) continue;
+      if (!SAFE_WORLD_SOUND_ASSET_RE.test(`sound/world/${d.name}`)) continue;
+      files.push(d.name);
+    }
+
+    files.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+    return files;
+  }
+
   resolveSafeAssetPath(relUrlPath: string): string | null {
     if (!this.pballDir || typeof relUrlPath !== 'string') return null;
     let decoded: string;
@@ -564,17 +618,20 @@ export class MapRepository {
     if (decoded.split('/').some((seg) => seg.length === 0 || seg.startsWith('.'))) return null;
 
     // Strict read-only allowlist:
-    // - Core BSP/map/material/texture/sky/audio roots (preserves maps/*.look.cfg & ent overlays)
+    // - Ambient world sounds (`sound/world/*.wav` — strictly single-segment WAV via SAFE_WORLD_SOUND_ASSET_RE)
+    // - Core BSP/map/material/texture/sky/combat-audio roots (preserves maps/*.look.cfg & ent overlays)
     // - Player kits & IQM skeletal models (`players/male/*.iqm`, textures, sounds — blocks .cfg/.bak/.disabled)
     // - Weapons (`models/weapons/{v_*,g_*}/*.{md3,md2,png,jpg,tga}`) & items (`models/items/**/*`)
     // - Single-segment `.dm2`/`.dp3demo` replays under `demos/` (zero `.cfg`/`.mvd2`/dotfile/subdir leaks)
     // - Flat normal-map overrides (`overrides/*_n.tga`)
-    const allowed =
-      /^(maps|textures|materials|env|sound)\//i.test(decoded) ||
-      SAFE_PLAYERS_ASSET_RE.test(decoded) ||
-      SAFE_MODELS_ASSET_RE.test(decoded) ||
-      SAFE_DEMO_ASSET_RE.test(decoded) ||
-      /^overrides\/[\w-]+_n\.tga$/i.test(decoded);
+    const isWorldSoundRequest = /^sound\/world\//i.test(decoded);
+    const allowed = isWorldSoundRequest
+      ? SAFE_WORLD_SOUND_ASSET_RE.test(decoded)
+      : /^(maps|textures|materials|env|sound)\//i.test(decoded) ||
+        SAFE_PLAYERS_ASSET_RE.test(decoded) ||
+        SAFE_MODELS_ASSET_RE.test(decoded) ||
+        SAFE_DEMO_ASSET_RE.test(decoded) ||
+        /^overrides\/[\w-]+_n\.tga$/i.test(decoded);
 
     if (!allowed) return null;
 

@@ -487,11 +487,15 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         }
         currentRoom = room;
         room.addHuman(conn, displayName);
+        if (msg.spectate === true) {
+          room.joinTeam(playerId, 0);
+          room.setSpectateMode(playerId, 'auto');
+        }
         if (!room.isScrim) {
           manager.ensureWarmOverflowRoom(room.id);
         }
-        sendWelcome(room);
-        if (room.isScrim) {
+        sendWelcome(room, msg.spectate === true);
+        if (room.isScrim || msg.spectate === true) {
           broadcastMetaToOthers(room);
         }
         startServerPingLoop();
@@ -561,10 +565,13 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         currentRoom.cycleSpectate(playerId, msg.dir === -1 ? -1 : 1);
       } else if (msg.type === 'spectate_mode') {
         currentRoom.setSpectateMode(playerId, isSpectateMode(msg.mode) ? msg.mode : undefined);
+        currentRoom.broadcastMeta(manager.listSummariesForRoom(currentRoom.id));
       } else if (msg.type === 'cast_vote') {
         if (currentRoom.castVote(playerId, msg)) {
           const summaries = manager.listSummariesForRoom(currentRoom.id);
-          if (!currentRoom.flushPendingMapRotation(summaries)) {
+          if (currentRoom.flushPendingMapRotation(summaries)) {
+            manager.bumpRoomsVersion();
+          } else {
             currentRoom.broadcastMeta(summaries);
           }
         }
@@ -572,10 +579,13 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         if (
           (msg.kind === 'map' || msg.kind === 'mode' || msg.kind === 'preset') &&
           typeof msg.value === 'string' &&
+          (msg.kind !== 'mode' || isGameMode(msg.value.trim().toLowerCase())) &&
           currentRoom.callVote(playerId, msg.kind, msg.value)
         ) {
           const summaries = manager.listSummariesForRoom(currentRoom.id);
-          if (!currentRoom.flushPendingMapRotation(summaries)) {
+          if (currentRoom.flushPendingMapRotation(summaries)) {
+            manager.bumpRoomsVersion();
+          } else {
             currentRoom.broadcastMeta(summaries);
           }
         }
@@ -585,11 +595,12 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
       } else if (msg.type === 'switch_map') {
         const nextMode = isGameMode(msg.mode) ? msg.mode : undefined;
         currentRoom.switchMap(msg.mapName, nextMode);
+        manager.bumpRoomsVersion();
         currentRoom.broadcastMapSwitch(manager.listSummariesForRoom(currentRoom.id));
       } else if (msg.type === 'create_room') {
         leaveCurrentRoom();
         const createdMode = isGameMode(msg.mode) ? msg.mode : 'ctf';
-        const created = manager.createRoom(msg.mapName, createdMode);
+        const created = manager.createRoom(msg.mapName || maps.getDefaultMapName(), createdMode);
         currentRoom = created;
         created.addHuman(conn, displayName);
         sendWelcome(created);

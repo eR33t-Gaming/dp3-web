@@ -2426,6 +2426,37 @@ body.hud-clean-mode #dp3-chat-hud {
   border-radius: 10px;
 }
 
+.wave6-env-card {
+  background: rgba(16, 24, 36, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wave6-env-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.wave6-env-grid .select-input {
+  margin-bottom: 0;
+}
+
+.wave6-env-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+}
+
+.wave6-killcam-toggle {
+  white-space: nowrap;
+}
+
 .armory-settings-card {
   background: rgba(16, 24, 36, 0.72);
   border: 1px solid rgba(56, 189, 248, 0.28);

@@ -21,6 +21,8 @@ import {
   HIT_ZONE_LIST,
   HitZone,
   MapVoteState,
+  ModeRuntimeKind,
+  ModeRuntimeState,
   PlayerInputPacket,
   ProjectileKind,
   ScrimState,
@@ -52,12 +54,14 @@ export const PLAYER_FLAG_ON_GROUND = 1 << 7;
 export const PLAYER_FLAG_JUMP_HELD = 1 << 8;
 export const PLAYER_FLAG_RAMP_SLIDING = 1 << 9;
 export const PLAYER_FLAG_CROUCH_SLIDING = 1 << 10;
-// Bits 11..12 pack spectateMode (0='none', 1='chase', 2='free')
+// Bits 11..12 pack spectateMode (0='none', 1='chase', 2='free', 3='auto')
 export const PLAYER_FLAG_SPECTATE_SHIFT = 11;
 // Bits 13..14 pack smokeGrenades count (0..3)
 export const PLAYER_FLAG_SMOKE_SHIFT = 13;
 // Bit 15 packs high bit of (team - 1) for 4-team CTF (team 1..4)
 export const PLAYER_FLAG_TEAM_HI = 1 << 15;
+
+export const ROUND_FLAG_MODE_STATE = 1 << 4;
 
 export const PLAYER_EXT_SPECTATOR = 1 << 0;
 export const PLAYER_EXT_NO_AIR = 1 << 1;
@@ -80,7 +84,8 @@ const MARKER_LIST: MarkerId[] = [
 const BARREL_LIST: BarrelId[] = ['none', 'brass', 'chrome', 'steel'];
 const COLOR_LIST: TeamColor[] = ['red', 'blue', 'purple', 'yellow'];
 const FLAG_STATE_LIST: FlagSnapshot['state'][] = ['home', 'carried', 'dropped'];
-const SPECTATE_MODE_LIST: SpectateMode[] = ['none', 'chase', 'free'];
+const SPECTATE_MODE_LIST: SpectateMode[] = ['none', 'chase', 'free', 'auto'];
+const MODE_KIND_LIST: ModeRuntimeKind[] = ['koth', 'tdm', 'siege', 'pong'];
 const PROJECTILE_KIND_LIST: ProjectileKind[] = ['ball', 'grenade', 'smoke'];
 const GRENADE_EVENT_KIND_LIST: GrenadeEventKind[] = ['bounce', 'detonate', 'smoke_deploy'];
 const PLAT_STATE_LIST: PlatState[] = ['bottom', 'up', 'top', 'down'];
@@ -118,7 +123,23 @@ const MARKER_TO_IDX: Record<MarkerId, number> = {
 const BARREL_TO_IDX: Record<BarrelId, number> = { none: 0, brass: 1, chrome: 2, steel: 3 };
 const COLOR_TO_IDX: Record<TeamColor, number> = { red: 0, blue: 1, purple: 2, yellow: 3 };
 const FLAG_STATE_TO_IDX: Record<FlagSnapshot['state'], number> = { home: 0, carried: 1, dropped: 2 };
-const SPECTATE_MODE_TO_IDX: Record<SpectateMode, number> = { none: 0, chase: 1, free: 2 };
+const SPECTATE_MODE_TO_IDX: Record<SpectateMode, number> = { none: 0, chase: 1, free: 2, auto: 3 };
+const MODE_KIND_TO_IDX: Record<ModeRuntimeKind, number> = { koth: 0, tdm: 1, siege: 2, pong: 3 };
+
+function getModeStateByteLength(kindIdx: number): number {
+  switch (kindIdx) {
+    case 0: // koth: 3B header + 12B origin + 2B radius + 1B flags + 2B progress
+      return 20;
+    case 1: // tdm: 3B header
+      return 3;
+    case 2: // siege: 3B header + 1B teams + 4B time + 12B origin + 2B radius + 2B progress
+      return 24;
+    case 3: // pong: 3B header + 12B origin + 6B vel + 2B radius + 1B touch + 12B g1 + 12B g2 + 2B gRad
+      return 50;
+    default:
+      return -1;
+  }
+}
 const PROJECTILE_KIND_TO_IDX: Record<ProjectileKind, number> = { ball: 0, grenade: 1, smoke: 2 };
 const GRENADE_EVENT_KIND_TO_IDX: Record<GrenadeEventKind, number> = {
   bounce: 0,
@@ -385,6 +406,10 @@ export function encodeBinarySnapshot(
   const hasTailExt = dCount > 0 || doorCount > 0 || brkCount > 0 || shatCount > 0;
   const is4Team =
     snap.activeTeamCount === 4 || snap.scores[3] !== undefined || snap.scores[4] !== undefined;
+  const modeState = snap.modeState;
+  const modeKindIdx = modeState !== undefined ? (MODE_KIND_TO_IDX[modeState.kind] ?? -1) : -1;
+  const modeStateBytes = modeKindIdx >= 0 ? getModeStateByteLength(modeKindIdx) : 0;
+  const hasModeState = modeState !== undefined && modeStateBytes > 0;
 
   let splatExtraBytes = 0;
   for (let i = 0; i < sCount; i++) {
@@ -404,7 +429,8 @@ export function encodeBinarySnapshot(
     smCount * 25 +
     plCount * 43 +
     shCount * 22 +
-    (hasTailExt ? 4 + dCount * 29 + doorCount * 39 + brkCount * 29 + shatCount * 46 : 0);
+    (hasTailExt ? 4 + dCount * 29 + doorCount * 39 + brkCount * 29 + shatCount * 46 : 0) +
+    modeStateBytes;
 
   const dv =
     byteLen <= SCRATCH_ENCODE_BUF.byteLength ? SCRATCH_ENCODE_VIEW : new DataView(new ArrayBuffer(byteLen));
@@ -416,6 +442,7 @@ export function encodeBinarySnapshot(
   if (snap.matchOver) roundFlags |= 2;
   if (is4Team) roundFlags |= 4;
   if (hasTailExt) roundFlags |= 8;
+  if (hasModeState) roundFlags |= ROUND_FLAG_MODE_STATE;
   dv.setUint8(off++, roundFlags);
   dv.setUint32(off, snap.tick >>> 0, true); off += 4;
   dv.setUint32(off, snap.serverTimeMs >>> 0, true); off += 4;
@@ -734,6 +761,60 @@ export function encodeBinarySnapshot(
     }
   }
 
+  // Optional Wave 6 classic DP2 modeState tail (0 bytes for CTF/Elim/Duel/Instagib!)
+  if (hasModeState) {
+    dv.setUint8(off++, modeKindIdx);
+    dv.setUint16(off, Math.min(65535, Math.max(0, Math.round(modeState.scoreLimit))), true); off += 2;
+    if (modeKindIdx === 0) {
+      // koth: 20B total
+      const ho = modeState.hillOrigin;
+      dv.setFloat32(off, ho ? ho[0] : 0, true); off += 4;
+      dv.setFloat32(off, ho ? ho[1] : 0, true); off += 4;
+      dv.setFloat32(off, ho ? ho[2] : 0, true); off += 4;
+      dv.setUint16(off, Math.min(65535, Math.max(0, Math.round(modeState.hillRadius ?? 144))), true); off += 2;
+      const owner = (modeState.hillOwnerTeam ?? 0) & 0x07;
+      const cap = (modeState.hillCapturingTeam ?? 0) & 0x07;
+      const contested = modeState.hillContested ? 0x40 : 0;
+      dv.setUint8(off++, owner | (cap << 3) | contested);
+      const prog = Math.min(1, Math.max(0, modeState.hillCaptureProgress ?? 0));
+      dv.setUint16(off, Math.round(prog * 10000), true); off += 2;
+    } else if (modeKindIdx === 2) {
+      // siege: 24B total
+      const atk = (modeState.attackerTeam ?? 1) & 0x07;
+      const def = (modeState.defenderTeam ?? 2) & 0x07;
+      dv.setUint8(off++, atk | (def << 3));
+      dv.setUint32(off, Math.max(0, Math.round(modeState.siegeTimeRemainingMs ?? 0)) >>> 0, true); off += 4;
+      const so = modeState.siegeObjectiveOrigin;
+      dv.setFloat32(off, so ? so[0] : 0, true); off += 4;
+      dv.setFloat32(off, so ? so[1] : 0, true); off += 4;
+      dv.setFloat32(off, so ? so[2] : 0, true); off += 4;
+      dv.setUint16(off, Math.min(65535, Math.max(0, Math.round(modeState.siegeObjectiveRadius ?? 128))), true); off += 2;
+      const breach = Math.min(1, Math.max(0, modeState.siegeBreachProgress ?? 0));
+      dv.setUint16(off, Math.round(breach * 10000), true); off += 2;
+    } else if (modeKindIdx === 3) {
+      // pong: 50B total
+      const po = modeState.pongOrigin;
+      dv.setFloat32(off, po ? po[0] : 0, true); off += 4;
+      dv.setFloat32(off, po ? po[1] : 0, true); off += 4;
+      dv.setFloat32(off, po ? po[2] : 0, true); off += 4;
+      const pv = modeState.pongVelocity;
+      dv.setInt16(off, clampI16((pv ? pv[0] : 0) * 4), true); off += 2;
+      dv.setInt16(off, clampI16((pv ? pv[1] : 0) * 4), true); off += 2;
+      dv.setInt16(off, clampI16((pv ? pv[2] : 0) * 4), true); off += 2;
+      dv.setUint16(off, Math.min(65535, Math.max(0, Math.round(modeState.pongRadius ?? 32))), true); off += 2;
+      dv.setUint8(off++, (modeState.pongLastTouchTeam ?? 0) & 0x07);
+      const g1 = modeState.pongGoalTeam1;
+      dv.setFloat32(off, g1 ? g1[0] : 0, true); off += 4;
+      dv.setFloat32(off, g1 ? g1[1] : 0, true); off += 4;
+      dv.setFloat32(off, g1 ? g1[2] : 0, true); off += 4;
+      const g2 = modeState.pongGoalTeam2;
+      dv.setFloat32(off, g2 ? g2[0] : 0, true); off += 4;
+      dv.setFloat32(off, g2 ? g2[1] : 0, true); off += 4;
+      dv.setFloat32(off, g2 ? g2[2] : 0, true); off += 4;
+      dv.setUint16(off, Math.min(65535, Math.max(0, Math.round(modeState.pongGoalRadius ?? 112))), true); off += 2;
+    }
+  }
+
   return copySlice ? u8.slice(0, off) : u8.subarray(0, off);
 }
 
@@ -757,6 +838,7 @@ export function decodeBinarySnapshot(
   const roundFlags = dv.getUint8(1);
   const is4Team = (roundFlags & 4) !== 0;
   const hasTailExt = (roundFlags & 8) !== 0;
+  const hasModeState = (roundFlags & ROUND_FLAG_MODE_STATE) !== 0;
 
   // Atomic bounds validation BEFORE mutating `base` so truncated/corrupt wire frames never throw RangeError
   const pCount = dv.getUint8(32);
@@ -799,6 +881,7 @@ export function decodeBinarySnapshot(
   let doorCount = 0;
   let brkCount = 0;
   let shatCount = 0;
+  let modeStateStartOff = expectedBaseLen;
   if (hasTailExt) {
     if (expectedBaseLen + 4 > byteLen) {
       return base;
@@ -809,6 +892,18 @@ export function decodeBinarySnapshot(
     shatCount = dv.getUint8(expectedBaseLen + 3);
     const expectedTailLen = 4 + dCount * 29 + doorCount * 39 + brkCount * 29 + shatCount * 46;
     if (expectedBaseLen + expectedTailLen > byteLen) {
+      return base;
+    }
+    modeStateStartOff = expectedBaseLen + expectedTailLen;
+  }
+
+  if (hasModeState) {
+    if (modeStateStartOff + 3 > byteLen) {
+      return base;
+    }
+    const modeKindIdx = dv.getUint8(modeStateStartOff);
+    const neededModeBytes = getModeStateByteLength(modeKindIdx);
+    if (neededModeBytes < 0 || modeStateStartOff + neededModeBytes > byteLen) {
       return base;
     }
   }
@@ -1243,147 +1338,270 @@ export function decodeBinarySnapshot(
     base.doors.length = 0;
     base.breakables.length = 0;
     base.shatterEvents.length = 0;
-    return base;
+  } else {
+    // Tail counts already bounds-checked at expectedBaseLen..expectedBaseLen+3
+    off += 4;
+
+    // Dropped items (pooled zero-GC reuse)
+    while (base.droppedItems.length < dCount) {
+      base.droppedItems.push({
+        id: 0,
+        kind: 'marker',
+        subtype: 'autococker',
+        origin: [0, 0, 0],
+        velocity: [0, 0, 0],
+        yaw: 0,
+        grounded: false,
+        ttlMs: 0,
+      });
+    }
+    base.droppedItems.length = dCount;
+    for (let i = 0; i < dCount; i++) {
+      const it = base.droppedItems[i];
+      it.id = dv.getUint32(off, true); off += 4;
+      const kf = dv.getUint8(off++);
+      const cf = dv.getUint8(off++);
+      const sub = dv.getUint8(off++);
+      const kind = DROPPED_KIND_LIST[kf & 0x07] ?? 'marker';
+      it.kind = kind;
+      it.grounded = (kf & 0x08) !== 0;
+      const rawTeam = (kf >> 4) & 0x07;
+      it.team = rawTeam <= 4 ? (rawTeam as 0 | TeamId) : undefined;
+      it.color = (cf & 1) !== 0 ? (COLOR_LIST[(cf >> 1) & 0x03] ?? 'blue') : undefined;
+      it.subtype = decodeDroppedSubtype(kind, sub, ctx.flagIds);
+      it.origin[0] = dv.getFloat32(off, true); off += 4;
+      it.origin[1] = dv.getFloat32(off, true); off += 4;
+      it.origin[2] = dv.getFloat32(off, true); off += 4;
+      it.velocity[0] = dv.getInt16(off, true) * 0.25; off += 2;
+      it.velocity[1] = dv.getInt16(off, true) * 0.25; off += 2;
+      it.velocity[2] = dv.getInt16(off, true) * 0.25; off += 2;
+      it.yaw = dv.getInt16(off, true) * 0.0001; off += 2;
+      it.ttlMs = dv.getUint16(off, true); off += 2;
+    }
+
+    // Doors (pooled zero-GC reuse)
+    while (base.doors.length < doorCount) {
+      base.doors.push({
+        id: '',
+        modelIndex: 0,
+        originOffset: [0, 0, 0],
+        mins: [0, 0, 0],
+        maxs: [0, 0, 0],
+        state: 'closed',
+      });
+    }
+    base.doors.length = doorCount;
+    for (let i = 0; i < doorCount; i++) {
+      const d = base.doors[i];
+      d.modelIndex = dv.getUint16(off, true); off += 2;
+      d.id = ctx.doorIds?.[i] ?? `door_${i}`;
+      d.state = DOOR_STATE_LIST[dv.getUint8(off++)] ?? 'closed';
+      d.originOffset[0] = dv.getFloat32(off, true); off += 4;
+      d.originOffset[1] = dv.getFloat32(off, true); off += 4;
+      d.originOffset[2] = dv.getFloat32(off, true); off += 4;
+      d.mins[0] = dv.getFloat32(off, true); off += 4;
+      d.mins[1] = dv.getFloat32(off, true); off += 4;
+      d.mins[2] = dv.getFloat32(off, true); off += 4;
+      d.maxs[0] = dv.getFloat32(off, true); off += 4;
+      d.maxs[1] = dv.getFloat32(off, true); off += 4;
+      d.maxs[2] = dv.getFloat32(off, true); off += 4;
+    }
+
+    // Breakables (pooled zero-GC reuse)
+    while (base.breakables.length < brkCount) {
+      base.breakables.push({
+        id: '',
+        modelIndex: 0,
+        mins: [0, 0, 0],
+        maxs: [0, 0, 0],
+        broken: false,
+        health: 1,
+        maxHealth: 1,
+        material: 'default',
+      });
+    }
+    base.breakables.length = brkCount;
+    for (let i = 0; i < brkCount; i++) {
+      const br = base.breakables[i];
+      br.modelIndex = dv.getUint16(off, true); off += 2;
+      br.id = ctx.breakableIds?.[i] ?? `breakable_${i}`;
+      const bf = dv.getUint8(off++);
+      br.broken = (bf & 1) !== 0;
+      br.material = BREAKABLE_MATERIAL_LIST[(bf >> 1) & 0x07] ?? 'default';
+      br.health = dv.getUint8(off++);
+      br.maxHealth = dv.getUint8(off++);
+      br.mins[0] = dv.getFloat32(off, true); off += 4;
+      br.mins[1] = dv.getFloat32(off, true); off += 4;
+      br.mins[2] = dv.getFloat32(off, true); off += 4;
+      br.maxs[0] = dv.getFloat32(off, true); off += 4;
+      br.maxs[1] = dv.getFloat32(off, true); off += 4;
+      br.maxs[2] = dv.getFloat32(off, true); off += 4;
+    }
+
+    // Shatter events (pooled zero-GC reuse)
+    while (base.shatterEvents.length < shatCount) {
+      base.shatterEvents.push({
+        id: 0,
+        breakableId: '',
+        modelIndex: 0,
+        origin: [0, 0, 0],
+        mins: [0, 0, 0],
+        maxs: [0, 0, 0],
+        material: 'default',
+      });
+    }
+    base.shatterEvents.length = shatCount;
+    for (let i = 0; i < shatCount; i++) {
+      const ev = base.shatterEvents[i];
+      ev.id = dv.getUint32(off, true); off += 4;
+      ev.modelIndex = dv.getUint16(off, true); off += 2;
+      const brkIdx = dv.getUint8(off++);
+      const sf = dv.getUint8(off++);
+      const shooterSlot = dv.getUint16(off, true); off += 2;
+      ev.breakableId =
+        brkIdx !== 0xff && base.breakables[brkIdx]
+          ? base.breakables[brkIdx].id
+          : (ctx.breakableIds?.[brkIdx] ?? `breakable_${ev.modelIndex}`);
+      ev.material = BREAKABLE_MATERIAL_LIST[sf & 0x07] ?? 'default';
+      ev.color = (sf & 0x08) !== 0 ? (COLOR_LIST[(sf >> 4) & 0x03] ?? 'blue') : undefined;
+      ev.shooterId =
+        (sf & 0x40) !== 0 && shooterSlot > 0
+          ? (ctx.slotToPlayer.get(shooterSlot)?.id ?? `slot_${shooterSlot}`)
+          : undefined;
+      ev.origin[0] = dv.getFloat32(off, true); off += 4;
+      ev.origin[1] = dv.getFloat32(off, true); off += 4;
+      ev.origin[2] = dv.getFloat32(off, true); off += 4;
+      ev.mins[0] = dv.getFloat32(off, true); off += 4;
+      ev.mins[1] = dv.getFloat32(off, true); off += 4;
+      ev.mins[2] = dv.getFloat32(off, true); off += 4;
+      ev.maxs[0] = dv.getFloat32(off, true); off += 4;
+      ev.maxs[1] = dv.getFloat32(off, true); off += 4;
+      ev.maxs[2] = dv.getFloat32(off, true); off += 4;
+    }
   }
 
-  // Tail counts already bounds-checked at expectedBaseLen..expectedBaseLen+3
-  off += 4;
-
-  // Dropped items (pooled zero-GC reuse)
-  while (base.droppedItems.length < dCount) {
-    base.droppedItems.push({
-      id: 0,
-      kind: 'marker',
-      subtype: 'autococker',
-      origin: [0, 0, 0],
-      velocity: [0, 0, 0],
-      yaw: 0,
-      grounded: false,
-      ttlMs: 0,
-    });
-  }
-  base.droppedItems.length = dCount;
-  for (let i = 0; i < dCount; i++) {
-    const it = base.droppedItems[i];
-    it.id = dv.getUint32(off, true); off += 4;
-    const kf = dv.getUint8(off++);
-    const cf = dv.getUint8(off++);
-    const sub = dv.getUint8(off++);
-    const kind = DROPPED_KIND_LIST[kf & 0x07] ?? 'marker';
-    it.kind = kind;
-    it.grounded = (kf & 0x08) !== 0;
-    const rawTeam = (kf >> 4) & 0x07;
-    it.team = rawTeam <= 4 ? (rawTeam as 0 | TeamId) : undefined;
-    it.color = (cf & 1) !== 0 ? (COLOR_LIST[(cf >> 1) & 0x03] ?? 'blue') : undefined;
-    it.subtype = decodeDroppedSubtype(kind, sub, ctx.flagIds);
-    it.origin[0] = dv.getFloat32(off, true); off += 4;
-    it.origin[1] = dv.getFloat32(off, true); off += 4;
-    it.origin[2] = dv.getFloat32(off, true); off += 4;
-    it.velocity[0] = dv.getInt16(off, true) * 0.25; off += 2;
-    it.velocity[1] = dv.getInt16(off, true) * 0.25; off += 2;
-    it.velocity[2] = dv.getInt16(off, true) * 0.25; off += 2;
-    it.yaw = dv.getInt16(off, true) * 0.0001; off += 2;
-    it.ttlMs = dv.getUint16(off, true); off += 2;
-  }
-
-  // Doors (pooled zero-GC reuse)
-  while (base.doors.length < doorCount) {
-    base.doors.push({
-      id: '',
-      modelIndex: 0,
-      originOffset: [0, 0, 0],
-      mins: [0, 0, 0],
-      maxs: [0, 0, 0],
-      state: 'closed',
-    });
-  }
-  base.doors.length = doorCount;
-  for (let i = 0; i < doorCount; i++) {
-    const d = base.doors[i];
-    d.modelIndex = dv.getUint16(off, true); off += 2;
-    d.id = ctx.doorIds?.[i] ?? `door_${i}`;
-    d.state = DOOR_STATE_LIST[dv.getUint8(off++)] ?? 'closed';
-    d.originOffset[0] = dv.getFloat32(off, true); off += 4;
-    d.originOffset[1] = dv.getFloat32(off, true); off += 4;
-    d.originOffset[2] = dv.getFloat32(off, true); off += 4;
-    d.mins[0] = dv.getFloat32(off, true); off += 4;
-    d.mins[1] = dv.getFloat32(off, true); off += 4;
-    d.mins[2] = dv.getFloat32(off, true); off += 4;
-    d.maxs[0] = dv.getFloat32(off, true); off += 4;
-    d.maxs[1] = dv.getFloat32(off, true); off += 4;
-    d.maxs[2] = dv.getFloat32(off, true); off += 4;
-  }
-
-  // Breakables (pooled zero-GC reuse)
-  while (base.breakables.length < brkCount) {
-    base.breakables.push({
-      id: '',
-      modelIndex: 0,
-      mins: [0, 0, 0],
-      maxs: [0, 0, 0],
-      broken: false,
-      health: 1,
-      maxHealth: 1,
-      material: 'default',
-    });
-  }
-  base.breakables.length = brkCount;
-  for (let i = 0; i < brkCount; i++) {
-    const br = base.breakables[i];
-    br.modelIndex = dv.getUint16(off, true); off += 2;
-    br.id = ctx.breakableIds?.[i] ?? `breakable_${i}`;
-    const bf = dv.getUint8(off++);
-    br.broken = (bf & 1) !== 0;
-    br.material = BREAKABLE_MATERIAL_LIST[(bf >> 1) & 0x07] ?? 'default';
-    br.health = dv.getUint8(off++);
-    br.maxHealth = dv.getUint8(off++);
-    br.mins[0] = dv.getFloat32(off, true); off += 4;
-    br.mins[1] = dv.getFloat32(off, true); off += 4;
-    br.mins[2] = dv.getFloat32(off, true); off += 4;
-    br.maxs[0] = dv.getFloat32(off, true); off += 4;
-    br.maxs[1] = dv.getFloat32(off, true); off += 4;
-    br.maxs[2] = dv.getFloat32(off, true); off += 4;
-  }
-
-  // Shatter events (pooled zero-GC reuse)
-  while (base.shatterEvents.length < shatCount) {
-    base.shatterEvents.push({
-      id: 0,
-      breakableId: '',
-      modelIndex: 0,
-      origin: [0, 0, 0],
-      mins: [0, 0, 0],
-      maxs: [0, 0, 0],
-      material: 'default',
-    });
-  }
-  base.shatterEvents.length = shatCount;
-  for (let i = 0; i < shatCount; i++) {
-    const ev = base.shatterEvents[i];
-    ev.id = dv.getUint32(off, true); off += 4;
-    ev.modelIndex = dv.getUint16(off, true); off += 2;
-    const brkIdx = dv.getUint8(off++);
-    const sf = dv.getUint8(off++);
-    const shooterSlot = dv.getUint16(off, true); off += 2;
-    ev.breakableId =
-      brkIdx !== 0xff && base.breakables[brkIdx]
-        ? base.breakables[brkIdx].id
-        : (ctx.breakableIds?.[brkIdx] ?? `breakable_${ev.modelIndex}`);
-    ev.material = BREAKABLE_MATERIAL_LIST[sf & 0x07] ?? 'default';
-    ev.color = (sf & 0x08) !== 0 ? (COLOR_LIST[(sf >> 4) & 0x03] ?? 'blue') : undefined;
-    ev.shooterId =
-      (sf & 0x40) !== 0 && shooterSlot > 0
-        ? (ctx.slotToPlayer.get(shooterSlot)?.id ?? `slot_${shooterSlot}`)
-        : undefined;
-    ev.origin[0] = dv.getFloat32(off, true); off += 4;
-    ev.origin[1] = dv.getFloat32(off, true); off += 4;
-    ev.origin[2] = dv.getFloat32(off, true); off += 4;
-    ev.mins[0] = dv.getFloat32(off, true); off += 4;
-    ev.mins[1] = dv.getFloat32(off, true); off += 4;
-    ev.mins[2] = dv.getFloat32(off, true); off += 4;
-    ev.maxs[0] = dv.getFloat32(off, true); off += 4;
-    ev.maxs[1] = dv.getFloat32(off, true); off += 4;
-    ev.maxs[2] = dv.getFloat32(off, true); off += 4;
+  // Optional Wave 6 classic DP2 modeState tail (zero-GC pooled reuse)
+  if (!hasModeState) {
+    base.modeState = undefined;
+  } else {
+    const modeKindIdx = dv.getUint8(off++);
+    const scoreLimit = dv.getUint16(off, true); off += 2;
+    const kind = MODE_KIND_LIST[modeKindIdx] ?? 'tdm';
+    if (modeKindIdx === 0) {
+      let ms: ModeRuntimeState;
+      if (base.modeState && base.modeState.kind === 'koth' && base.modeState.hillOrigin) {
+        ms = base.modeState;
+      } else {
+        ms = {
+          kind: 'koth',
+          scoreLimit,
+          hillOrigin: [0, 0, 0],
+          hillRadius: 144,
+          hillOwnerTeam: 0,
+          hillCapturingTeam: 0,
+          hillCaptureProgress: 0,
+          hillContested: false,
+        };
+        base.modeState = ms;
+      }
+      ms.scoreLimit = scoreLimit;
+      const ho = ms.hillOrigin!;
+      ho[0] = dv.getFloat32(off, true); off += 4;
+      ho[1] = dv.getFloat32(off, true); off += 4;
+      ho[2] = dv.getFloat32(off, true); off += 4;
+      ms.hillRadius = dv.getUint16(off, true); off += 2;
+      const flags = dv.getUint8(off++);
+      const rawOwner = flags & 0x07;
+      const rawCap = (flags >> 3) & 0x07;
+      ms.hillOwnerTeam = (rawOwner <= 4 ? rawOwner : 0) as TeamId | 0;
+      ms.hillCapturingTeam = (rawCap <= 4 ? rawCap : 0) as TeamId | 0;
+      ms.hillContested = (flags & 0x40) !== 0;
+      ms.hillCaptureProgress = dv.getUint16(off, true) / 10000; off += 2;
+    } else if (modeKindIdx === 1) {
+      if (base.modeState && base.modeState.kind === 'tdm') {
+        base.modeState.scoreLimit = scoreLimit;
+      } else {
+        base.modeState = { kind: 'tdm', scoreLimit };
+      }
+    } else if (modeKindIdx === 2) {
+      let ms: ModeRuntimeState;
+      if (base.modeState && base.modeState.kind === 'siege' && base.modeState.siegeObjectiveOrigin) {
+        ms = base.modeState;
+      } else {
+        ms = {
+          kind: 'siege',
+          scoreLimit,
+          attackerTeam: 1,
+          defenderTeam: 2,
+          siegeTimeRemainingMs: 90_000,
+          siegeObjectiveOrigin: [0, 0, 0],
+          siegeObjectiveRadius: 128,
+          siegeBreachProgress: 0,
+        };
+        base.modeState = ms;
+      }
+      ms.scoreLimit = scoreLimit;
+      const teams = dv.getUint8(off++);
+      const rawAtk = teams & 0x07;
+      const rawDef = (teams >> 3) & 0x07;
+      ms.attackerTeam = (rawAtk >= 1 && rawAtk <= 4 ? rawAtk : 1) as TeamId;
+      ms.defenderTeam = (rawDef >= 1 && rawDef <= 4 ? rawDef : 2) as TeamId;
+      ms.siegeTimeRemainingMs = dv.getUint32(off, true); off += 4;
+      const so = ms.siegeObjectiveOrigin!;
+      so[0] = dv.getFloat32(off, true); off += 4;
+      so[1] = dv.getFloat32(off, true); off += 4;
+      so[2] = dv.getFloat32(off, true); off += 4;
+      ms.siegeObjectiveRadius = dv.getUint16(off, true); off += 2;
+      ms.siegeBreachProgress = dv.getUint16(off, true) / 10000; off += 2;
+    } else if (modeKindIdx === 3) {
+      let ms: ModeRuntimeState;
+      if (
+        base.modeState &&
+        base.modeState.kind === 'pong' &&
+        base.modeState.pongOrigin &&
+        base.modeState.pongVelocity &&
+        base.modeState.pongGoalTeam1 &&
+        base.modeState.pongGoalTeam2
+      ) {
+        ms = base.modeState;
+      } else {
+        ms = {
+          kind: 'pong',
+          scoreLimit,
+          pongOrigin: [0, 0, 0],
+          pongVelocity: [0, 0, 0],
+          pongRadius: 32,
+          pongLastTouchTeam: 0,
+          pongGoalTeam1: [0, 0, 0],
+          pongGoalTeam2: [0, 0, 0],
+          pongGoalRadius: 112,
+        };
+        base.modeState = ms;
+      }
+      ms.scoreLimit = scoreLimit;
+      const po = ms.pongOrigin!;
+      po[0] = dv.getFloat32(off, true); off += 4;
+      po[1] = dv.getFloat32(off, true); off += 4;
+      po[2] = dv.getFloat32(off, true); off += 4;
+      const pv = ms.pongVelocity!;
+      pv[0] = dv.getInt16(off, true) * 0.25; off += 2;
+      pv[1] = dv.getInt16(off, true) * 0.25; off += 2;
+      pv[2] = dv.getInt16(off, true) * 0.25; off += 2;
+      ms.pongRadius = dv.getUint16(off, true); off += 2;
+      const rawTouch = dv.getUint8(off++) & 0x07;
+      ms.pongLastTouchTeam = (rawTouch <= 4 ? rawTouch : 0) as TeamId | 0;
+      const g1 = ms.pongGoalTeam1!;
+      g1[0] = dv.getFloat32(off, true); off += 4;
+      g1[1] = dv.getFloat32(off, true); off += 4;
+      g1[2] = dv.getFloat32(off, true); off += 4;
+      const g2 = ms.pongGoalTeam2!;
+      g2[0] = dv.getFloat32(off, true); off += 4;
+      g2[1] = dv.getFloat32(off, true); off += 4;
+      g2[2] = dv.getFloat32(off, true); off += 4;
+      ms.pongGoalRadius = dv.getUint16(off, true); off += 2;
+    } else {
+      base.modeState = { kind, scoreLimit };
+    }
   }
 
   return base;

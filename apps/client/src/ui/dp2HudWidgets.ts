@@ -3,6 +3,7 @@ import type {
   Co2BottleSize,
   Co2SpareInventory,
   PlayerSnapshot,
+  SpectateMode,
   TeamAliveMap,
   TeamColorsMap,
   TeamId,
@@ -16,7 +17,7 @@ export interface HudPlayerAliveLike {
   team: number;
   alive: boolean;
   isSpectator?: boolean;
-  spectateMode?: 'none' | 'chase' | 'free';
+  spectateMode?: SpectateMode;
 }
 
 export interface TeamAliveSummary {
@@ -328,7 +329,8 @@ export class Dp2HudWidgets {
       const isSpec =
         Boolean(localPlayer.isSpectator) ||
         localPlayer.spectateMode === 'chase' ||
-        localPlayer.spectateMode === 'free';
+        localPlayer.spectateMode === 'free' ||
+        localPlayer.spectateMode === 'auto';
       const myColor = isSpec
         ? null
         : (snap.teamColors[localPlayer.team] ?? DEFAULT_TEAM_COLOR_BY_ID[localPlayer.team]);

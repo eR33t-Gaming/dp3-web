@@ -166,6 +166,13 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     aliases: Object.freeze({ '0': 'off', '1': 'minimal', '2': 'full' }),
     description: 'Floating 3D objective flag overlays (off | minimal | full; aliases 0 | 1 | 2).',
   },
+  {
+    name: 'cl_killcam',
+    type: 'boolean',
+    defaultValue: true,
+    archive: true,
+    description: 'Show 3-second Instant Killcam replay banner on elimination (1/0).',
+  },
 
   // Renderer & Audio
   {
@@ -182,12 +189,37 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     description: 'Enable half-res Ground-Truth Ambient Occlusion in ULTRA preset.',
   },
   {
+    name: 'r_atmosphere',
+    type: 'enum',
+    defaultValue: 'default',
+    values: ['default', 'noon', 'dusk', 'night'] as const,
+    archive: true,
+    description: 'Opt-in time-of-day look pack override (default | noon | dusk | night).',
+  },
+  {
+    name: 'r_weather',
+    type: 'enum',
+    defaultValue: 'off',
+    values: ['off', 'snow', 'rain'] as const,
+    archive: true,
+    description: 'Opt-in atmospheric weather particles (off | snow | rain).',
+  },
+  {
     name: 's_volume',
     type: 'number',
     defaultValue: 0.85,
     min: 0,
     max: 1.5,
     description: 'Master Web Audio output gain (0.0-1.5).',
+  },
+  {
+    name: 's_ambient_volume',
+    type: 'number',
+    defaultValue: 0.35,
+    min: 0,
+    max: 1,
+    archive: true,
+    description: 'Authentic map ambient soundscape (target_speaker) volume (0.0-1.0).',
   },
 
   // Authoritative Server / Room Rule Presets

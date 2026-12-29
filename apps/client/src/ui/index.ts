@@ -10,3 +10,5 @@ export * from './scrimPanel.js';
 export * from './mapBrowser.js';
 export * from './controlsPanel.js';
 export * from './matchHeatmapCard.js';
+export * from './spectatorBroadcastHud.js';
+export * from './gamemodeHud.js';

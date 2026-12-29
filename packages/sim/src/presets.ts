@@ -1,3 +1,5 @@
+import type { GameMode } from './protocol.js';
+
 export type LagCompMode = 'off' | 'forward' | 'rewind';
 
 export type PhysicsPresetId = 'q2_plus_arena' | 'dp2_b48' | 'pure_q2';
@@ -170,7 +172,7 @@ export interface RoomSettings {
   ruleset: RulesetId;
   /** Enable authentic DP2 smoke grenades (default true when omitted). */
   smokeGrenadesEnabled?: boolean;
-  /** Match score limit (0 or omitted = auto per mode: CTF 5, Elim 5, Duel 5, Instagib 25). */
+  /** Match score limit (0 or omitted = auto per mode: KOTH 60, TDM/Instagib 25, CTF/Elim/Duel/Siege/Pong 5). */
   scoreLimit?: number;
   /** Match time limit in seconds (omitted = 600s; 0 = unlimited). */
   timeLimitSec?: number;
@@ -192,13 +194,15 @@ export function getEffectiveSmokeGrenadesEnabled(settings?: Readonly<RoomSetting
 }
 
 export function getEffectiveScoreLimit(
-  mode: 'ctf' | 'elim' | 'duel' | 'instagib',
+  mode: GameMode,
   settings?: Readonly<RoomSettings> | null,
 ): number {
   if (settings && typeof settings.scoreLimit === 'number' && Number.isFinite(settings.scoreLimit) && settings.scoreLimit > 0) {
     return Math.round(settings.scoreLimit);
   }
-  return mode === 'instagib' ? 25 : 5;
+  if (mode === 'koth') return 60;
+  if (mode === 'tdm' || mode === 'instagib') return 25;
+  return 5;
 }
 
 export function getEffectiveTimeLimitSec(settings?: Readonly<RoomSettings> | null): number {

@@ -21,6 +21,8 @@ import {
   WorldSnapshot,
   encodeBinarySnapshot,
   getEffectiveScoreLimit,
+  isGameMode,
+  isSpectateMode,
   normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
@@ -92,7 +94,8 @@ export class GameRoom {
     this.scrimSlug = scrimOpts ? scrimOpts.slug : null;
     this.emptySinceMs = this.isScrim ? Date.now() : null;
     const map = maps.getMap(mapName);
-    this.world = new MatchWorld(id, name, map, mode);
+    const safeMode: GameMode = isGameMode(mode) ? mode : 'ctf';
+    this.world = new MatchWorld(id, name, map, safeMode);
     this.world.setMapPool(maps.listCatalog());
     if (scrimOpts) {
       this.world.enableScrim(scrimOpts.slug, {
@@ -240,11 +243,12 @@ export class GameRoom {
   }
 
   /**
-   * Always keeps the room alive at target roster size (e.g. 4v4 = 8 on 2-team,
-   * 2v2v2v2 = 8 on 4-team maps like castle1/midnight/propaint1, or 1v1/2v2 in duel):
+   * Always keeps the room alive at target roster size across all 8 modes
+   * (e.g. 4v4 = 8 on 2-team, 2v2v2v2 = 8 on 4-team maps, or 1v1/2v2 in duel):
    * - As humans join, bots retire cleanly one-for-one until pure humans.
-   * - As humans leave or move to voluntary spectator, bots smoothly backfill!
-   * - After team switches, bots rebalance evenly across all active teams!
+   * - As humans leave or move to voluntary spectator (incl. Auto-Director), bots smoothly backfill!
+   * - After team switches, bots rebalance evenly across all active teams (1..activeTeamCount)!
+   * - Respects scrim `botsEnabled: false` by retiring all bots cleanly.
    */
   rebalanceBots(): void {
     if (this.world.scrim?.isScrim && !this.world.scrim.botsEnabled) {
@@ -467,6 +471,11 @@ export class GameRoom {
   }
 
   callVote(playerId: string, kind: 'map' | 'mode' | 'preset', value: string): boolean {
+    if (kind === 'mode') {
+      const normalized = value.trim().toLowerCase();
+      if (!isGameMode(normalized)) return false;
+      return this.world.callVote(playerId, kind, normalized);
+    }
     return this.world.callVote(playerId, kind, value);
   }
 
@@ -475,7 +484,7 @@ export class GameRoom {
   }
 
   setSpectateMode(playerId: string, mode?: SpectateMode): void {
-    this.world.setSpectateMode(playerId, mode);
+    this.world.setSpectateMode(playerId, isSpectateMode(mode) ? mode : undefined);
     this.rebalanceBots();
   }
 
@@ -529,7 +538,7 @@ export class GameRoom {
       this.finalizeCurrentMatch(Date.now());
     }
     const nextMap = this.maps.getMap(mapName);
-    const nextMode = mode ?? this.world.mode;
+    const nextMode: GameMode = isGameMode(mode) ? mode : this.world.mode;
     const prevSettings = { ...this.world.settings };
     const prevScrim = this.world.scrim
       ? {
@@ -547,6 +556,7 @@ export class GameRoom {
         name: p.name,
         team: p.team,
         isSpectator: Boolean(p.isSpectator || p.manualSpectate),
+        spectateMode: p.spectateMode,
       }));
 
     this.world = new MatchWorld(this.id, this.name, nextMap, nextMode, prevSettings);
@@ -566,6 +576,11 @@ export class GameRoom {
       c.lastSentMetaVersion = 0;
     }
     this.rebalanceBots();
+    for (const h of existingHumans) {
+      if (h.isSpectator && isSpectateMode(h.spectateMode) && h.spectateMode !== 'none') {
+        this.world.setSpectateMode(h.id, h.spectateMode);
+      }
+    }
     this.resetAnalytics(Date.now());
   }
 
@@ -719,12 +734,13 @@ export class RoomManager {
     const id = `room-${this.roomSeq}`;
     const label = `eR33t Live #${this.roomSeq}`;
     this.roomSeq++;
+    const safeMode: GameMode = isGameMode(mode) ? mode : 'ctf';
     const room = new GameRoom(
       id,
       label,
       this.maps,
       mapName,
-      mode,
+      safeMode,
       this.maxPlayersPerRoom,
       undefined,
       this.handleMatchComplete,
@@ -775,7 +791,7 @@ export class RoomManager {
     const id = `scrim-${slug}`;
     const label = `Scrim /${slug}`;
     const resolvedMap = mapName ?? this.maps.getDefaultMapName();
-    const resolvedMode = mode ?? 'ctf';
+    const resolvedMode: GameMode = isGameMode(mode) ? mode : 'ctf';
     const room = new GameRoom(
       id,
       label,
@@ -844,6 +860,7 @@ export class RoomManager {
   }
 
   assignRoomForJoin(requestedRoomId?: string, requestedMap?: string, requestedMode?: GameMode): GameRoom {
+    const validMode: GameMode | undefined = isGameMode(requestedMode) ? requestedMode : undefined;
     if (requestedRoomId) {
       const target = this.rooms.get(requestedRoomId);
       if (target && !target.isScrim && !target.isFullForHumans) {
@@ -855,12 +872,12 @@ export class RoomManager {
     const candidates = [...this.rooms.values()]
       .filter((r) => !r.isScrim && !r.isFullForHumans)
       .filter((r) => !requestedMap || r.world.map.name === requestedMap)
-      .filter((r) => !requestedMode || r.world.mode === requestedMode)
+      .filter((r) => !validMode || r.world.mode === validMode)
       .sort((a, b) => b.humanCount - a.humanCount);
 
     let chosen = candidates[0];
     if (!chosen) {
-      chosen = this.createRoom(requestedMap ?? this.maps.getDefaultMapName(), requestedMode ?? 'ctf');
+      chosen = this.createRoom(requestedMap ?? this.maps.getDefaultMapName(), validMode ?? 'ctf');
     }
 
     this.ensureWarmOverflowRoom(chosen.id);

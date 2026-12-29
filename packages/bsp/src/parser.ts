@@ -15,6 +15,7 @@ import {
   BspPlane,
   BspSpawnPoint,
   BspSubModel,
+  BspTargetSpeaker,
   BspTexInfo,
   CONTENTS_LADDER,
   CONTENTS_PLAYERCLIP,
@@ -998,10 +999,11 @@ export function parseBsp(
   }
 
   // Dynamic sliding `func_door`, shattering `func_breakable`/`func_explosive`, decorative `func_model`,
-  // and `info_player_intermission` camera point
+  // `info_player_intermission` camera point, and spatial `target_speaker` emitters
   const doors: BspDoorEntity[] = [];
   const breakables: BspBreakableEntity[] = [];
   const funcModels: BspFuncModelEntity[] = [];
+  const speakers: BspTargetSpeaker[] = [];
   let intermission: BspIntermissionPoint | undefined;
 
   let doorSeq = 0;
@@ -1107,6 +1109,27 @@ export function parseBsp(
         origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
         angles,
       };
+    } else if (cn === 'target_speaker') {
+      if (!ent.origin) continue;
+      const noise = (getProp(ent.properties, 'noise') ?? '')
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '')
+        .trim();
+      if (!noise) continue;
+      const rawSpawnflags = parseFiniteNum(getProp(ent.properties, 'spawnflags'));
+      const spawnflags = rawSpawnflags !== undefined ? Math.trunc(rawSpawnflags) : 0;
+      const rawAttenuation = parseFiniteNum(getProp(ent.properties, 'attenuation'));
+      const attenuation = rawAttenuation !== undefined ? rawAttenuation : 1;
+      const rawVolume = parseFiniteNum(getProp(ent.properties, 'volume'));
+      const volume = rawVolume !== undefined ? Math.max(0, Math.min(1, rawVolume)) : 1;
+      speakers.push({
+        origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
+        noise,
+        spawnflags,
+        attenuation,
+        volume,
+      });
     }
   }
 
@@ -1139,6 +1162,7 @@ export function parseBsp(
     breakables,
     funcModels,
     intermission,
+    speakers,
     sunDir,
     sunColor,
     ambientLight,

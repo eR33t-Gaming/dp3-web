@@ -84,6 +84,7 @@ import {
   HitZone,
   KillFeedEvent,
   MapVoteState,
+  ModeRuntimeState,
   PickupKind,
   PickupSnapshot,
   PlayerInputPacket,
@@ -144,6 +145,28 @@ export const CALLVOTE_DURATION_MS = 20_000;
 export const ROUND_COUNTDOWN_MS = 3000;
 export const MAX_DROPPED_ITEMS = 48;
 export const DROPPED_ITEM_TTL_MS = 25_000;
+
+export const KOTH_HILL_RADIUS = 144;
+export const KOTH_RESPAWN_MS = 3000;
+export const KOTH_CAPTURE_SEC = 2.5;
+export const KOTH_TICK_MS = 1500;
+export const TDM_RESPAWN_MS = 2500;
+export const SIEGE_OBJECTIVE_RADIUS = 128;
+export const SIEGE_ROUND_TIME_MS = 90_000;
+export const SIEGE_BREACH_SEC = 3.0;
+export const SIEGE_ATTACKER_RESPAWN_MS = 5500;
+export const SIEGE_DEFENDER_RESPAWN_MS = 9500;
+export const SIEGE_INTERMISSION_MS = 2200;
+export const PONG_RESPAWN_MS = 2500;
+export const PONG_ORB_RADIUS = 32;
+export const PONG_GOAL_RADIUS = 112;
+export const PONG_ORB_GRAVITY = 320;
+export const PONG_ORB_RESTITUTION = 0.78;
+export const PONG_ORB_MAX_SPEED = 1400;
+
+const PONG_ORB_MINS: Vec3 = [-PONG_ORB_RADIUS, -PONG_ORB_RADIUS, -PONG_ORB_RADIUS];
+const PONG_ORB_MAXS: Vec3 = [PONG_ORB_RADIUS, PONG_ORB_RADIUS, PONG_ORB_RADIUS];
+const AUTO_DIRECTOR_INTERVAL_TICKS = 256;
 
 const DROPPED_ITEM_SELF_GRACE_MS = 350;
 const DROPPED_ITEM_GRAVITY = 800;
@@ -335,6 +358,7 @@ export interface SimPlayer {
   grenades: number;
   smokeGrenades: number;
   nextFireMs: number;
+  lastFireMs: number;
   nextGrenadeMs: number;
   nextSmokeMs: number;
   kills: number;
@@ -571,6 +595,27 @@ function segmentVsAabb(
   return tmin;
 }
 
+/**
+ * Zero-allocation swept segment vs sphere intersection test returning entry fraction in [0, 1] or null.
+ */
+function segmentVsSphere(p0: Vec3, p1: Vec3, center: Vec3, radius: number): number | null {
+  const dx = p1[0] - p0[0];
+  const dy = p1[1] - p0[1];
+  const dz = p1[2] - p0[2];
+  const fx = p0[0] - center[0];
+  const fy = p0[1] - center[1];
+  const fz = p0[2] - center[2];
+  const c = fx * fx + fy * fy + fz * fz - radius * radius;
+  if (c <= 0) return 0;
+  const a = dx * dx + dy * dy + dz * dz;
+  if (a <= 1e-8) return null;
+  const b = 2 * (fx * dx + fy * dy + fz * dz);
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const t = (-b - Math.sqrt(disc)) / (2 * a);
+  return t >= 0 && t <= 1 ? t : null;
+}
+
 export class MatchWorld {
   readonly roomId: string;
   readonly roomName: string;
@@ -641,6 +686,31 @@ export class MatchWorld {
   private recentKills: KillFeedEvent[] = [];
   private recentAnnouncements: AnnouncementEvent[] = [];
 
+  // Classic DP2 Wave 6 Mode runtime state (KOTH / Siege / Pong)
+  private hillOrigin: Vec3 = [0, 0, 24];
+  private hillRadius = KOTH_HILL_RADIUS;
+  private hillOwnerTeam: TeamId | 0 = 0;
+  private hillCapturingTeam: TeamId | 0 = 0;
+  private hillCaptureProgress = 0;
+  private hillContested = false;
+  private kothTickAccumMs = 0;
+
+  private siegeAttackerTeam: TeamId = 1;
+  private siegeDefenderTeam: TeamId = 2;
+  private siegeTimeRemainingMs = SIEGE_ROUND_TIME_MS;
+  private siegeObjectiveOrigin: Vec3 = [400, 0, 64];
+  private siegeObjectiveRadius = SIEGE_OBJECTIVE_RADIUS;
+  private siegeBreachProgress = 0;
+
+  private pongHomeOrigin: Vec3 = [0, 0, 64];
+  private pongOrigin: Vec3 = [0, 0, 64];
+  private pongVelocity: Vec3 = [0, 0, 0];
+  private pongRadius = PONG_ORB_RADIUS;
+  private pongLastTouchTeam: TeamId | 0 = 0;
+  private pongGoalTeam1: Vec3 = [-400, 0, 64];
+  private pongGoalTeam2: Vec3 = [400, 0, 64];
+  private pongGoalRadius = PONG_GOAL_RADIUS;
+
   constructor(
     roomId: string,
     roomName: string,
@@ -686,6 +756,7 @@ export class MatchWorld {
         this.baseByTeam[b.team] = b;
       }
     }
+    this.initModeRuntimeState();
     this.resetFlags();
     this.initPickups();
   }
@@ -985,6 +1056,181 @@ export class MatchWorld {
     return this.mode === 'elim' || this.mode === 'duel';
   }
 
+  private isRespawnMode(): boolean {
+    return (
+      this.mode === 'ctf' ||
+      this.mode === 'instagib' ||
+      this.mode === 'koth' ||
+      this.mode === 'tdm' ||
+      this.mode === 'siege' ||
+      this.mode === 'pong'
+    );
+  }
+
+  private resolveTeamAnchor(team: TeamId): Vec3 {
+    const base = this.baseByTeam[team];
+    if (base) {
+      if (base.center) {
+        return [base.center[0], base.center[1], base.center[2]];
+      }
+      return [
+        (base.mins[0] + base.maxs[0]) * 0.5,
+        (base.mins[1] + base.maxs[1]) * 0.5,
+        (base.mins[2] + base.maxs[2]) * 0.5,
+      ];
+    }
+    for (let i = 0; i < this.map.flags.length; i++) {
+      const f = this.map.flags[i];
+      if (f.team === team) {
+        return [f.origin[0], f.origin[1], f.origin[2]];
+      }
+    }
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    let count = 0;
+    for (let i = 0; i < this.map.spawns.length; i++) {
+      const sp = this.map.spawns[i];
+      if (sp.team === team) {
+        sx += sp.origin[0];
+        sy += sp.origin[1];
+        sz += sp.origin[2];
+        count++;
+      }
+    }
+    if (count > 0) {
+      return [sx / count, sy / count, sz / count];
+    }
+    if (team === 1) return [-400, 0, 64];
+    if (team === 2) return [400, 0, 64];
+    if (team === 3) return [0, 400, 64];
+    return [0, -400, 64];
+  }
+
+  private snapPointToFloor(
+    x: number,
+    y: number,
+    zHint: number,
+    zAboveFloor: number,
+    checkOrbBox = false,
+  ): Vec3 {
+    const startOffsets = [160, 32, 0];
+    let outZ = zHint;
+    for (let i = 0; i < startOffsets.length; i++) {
+      SCRATCH_PROBE_A[0] = x;
+      SCRATCH_PROBE_A[1] = y;
+      SCRATCH_PROBE_A[2] = zHint + startOffsets[i];
+      SCRATCH_PROBE_B[0] = x;
+      SCRATCH_PROBE_B[1] = y;
+      SCRATCH_PROBE_B[2] = zHint - 512;
+      const tr = this.collider.traceRayInto(
+        SCRATCH_PROBE_A,
+        SCRATCH_PROBE_B,
+        MASK_SHOT,
+        SCRATCH_WORLD_TR,
+      );
+      if (tr.hit && !tr.startsolid) {
+        outZ = tr.endpos[2] + zAboveFloor;
+        break;
+      }
+    }
+    if (checkOrbBox) {
+      for (let lift = 0; lift <= 96; lift += 16) {
+        SCRATCH_PROBE_A[0] = x;
+        SCRATCH_PROBE_A[1] = y;
+        SCRATCH_PROBE_A[2] = outZ + lift;
+        const tr = this.collider.traceBoxInto(
+          PONG_ORB_MINS,
+          PONG_ORB_MAXS,
+          SCRATCH_PROBE_A,
+          SCRATCH_PROBE_A,
+          MASK_SHOT,
+          SCRATCH_WORLD_TR,
+        );
+        if (!tr.startsolid && !tr.allsolid) {
+          outZ += lift;
+          break;
+        }
+      }
+    }
+    return [x, y, outZ];
+  }
+
+  private resolveMidfieldAnchor(zAboveFloor: number, checkOrbBox = false): Vec3 {
+    // 1. Neutral center flag (team === 0) if present
+    for (let i = 0; i < this.map.flags.length; i++) {
+      const f = this.map.flags[i];
+      if (f.team === 0) {
+        return this.snapPointToFloor(f.origin[0], f.origin[1], f.origin[2], zAboveFloor, checkOrbBox);
+      }
+    }
+    // 2. Midpoint between Team 1 & Team 2 flags, bases, or spawns
+    let f1: Vec3 | null = null;
+    let f2: Vec3 | null = null;
+    for (let i = 0; i < this.map.flags.length; i++) {
+      const f = this.map.flags[i];
+      if (f.team === 1 && !f1) f1 = f.origin;
+      else if (f.team === 2 && !f2) f2 = f.origin;
+    }
+    const a1 = f1 ?? this.resolveTeamAnchor(1);
+    const a2 = f2 ?? this.resolveTeamAnchor(2);
+    const mx = (a1[0] + a2[0]) * 0.5;
+    const my = (a1[1] + a2[1]) * 0.5;
+    const mz = (a1[2] + a2[2]) * 0.5;
+    return this.snapPointToFloor(mx, my, mz, zAboveFloor, checkOrbBox);
+  }
+
+  private initModeRuntimeState(): void {
+    // KOTH
+    this.hillOrigin = this.resolveMidfieldAnchor(24, false);
+    this.hillRadius = KOTH_HILL_RADIUS;
+    this.hillOwnerTeam = 0;
+    this.hillCapturingTeam = 0;
+    this.hillCaptureProgress = 0;
+    this.hillContested = false;
+    this.kothTickAccumMs = 0;
+
+    // Siege
+    this.siegeAttackerTeam = 1;
+    this.siegeDefenderTeam = 2;
+    this.siegeTimeRemainingMs = SIEGE_ROUND_TIME_MS;
+    this.siegeObjectiveOrigin = this.resolveTeamAnchor(this.siegeDefenderTeam);
+    this.siegeObjectiveRadius = SIEGE_OBJECTIVE_RADIUS;
+    this.siegeBreachProgress = 0;
+
+    // Pong
+    this.pongGoalTeam1 = this.resolveTeamAnchor(1);
+    this.pongGoalTeam2 = this.resolveTeamAnchor(2);
+    this.pongHomeOrigin = this.resolveMidfieldAnchor(PONG_ORB_RADIUS + 8, true);
+    this.pongRadius = PONG_ORB_RADIUS;
+    this.pongGoalRadius = PONG_GOAL_RADIUS;
+    this.resetPongOrb();
+  }
+
+  private resetPongOrb(): void {
+    this.pongOrigin[0] = this.pongHomeOrigin[0];
+    this.pongOrigin[1] = this.pongHomeOrigin[1];
+    this.pongOrigin[2] = this.pongHomeOrigin[2];
+    this.pongVelocity[0] = 0;
+    this.pongVelocity[1] = 0;
+    this.pongVelocity[2] = 0;
+    this.pongLastTouchTeam = 0;
+  }
+
+  private clampPongVelocity(): void {
+    const vx = this.pongVelocity[0];
+    const vy = this.pongVelocity[1];
+    const vz = this.pongVelocity[2];
+    const spdSq = vx * vx + vy * vy + vz * vz;
+    const maxSq = PONG_ORB_MAX_SPEED * PONG_ORB_MAX_SPEED;
+    if (spdSq > maxSq) {
+      const scale = PONG_ORB_MAX_SPEED / Math.sqrt(spdSq);
+      this.pongVelocity[0] = vx * scale;
+      this.pongVelocity[1] = vy * scale;
+      this.pongVelocity[2] = vz * scale;
+    }
+  }
+
   private countHumans(): number {
     let humans = 0;
     for (let i = 0; i < this.playerList.length; i++) {
@@ -1020,7 +1266,16 @@ export class MatchWorld {
 
   private resetFlags(): void {
     this.flags.length = 0;
-    if (this.mode === 'duel' || this.mode === 'instagib') return;
+    if (
+      this.mode === 'duel' ||
+      this.mode === 'instagib' ||
+      this.mode === 'koth' ||
+      this.mode === 'tdm' ||
+      this.mode === 'siege' ||
+      this.mode === 'pong'
+    ) {
+      return;
+    }
     for (const f of this.map.flags) {
       if (f.team > this.activeTeamCount) continue;
       this.flags.push({
@@ -1276,6 +1531,7 @@ export class MatchWorld {
       grenades: MAX_GRENADES,
       smokeGrenades: getEffectiveSmokeGrenadesEnabled(this.settings) ? SMOKE_START_COUNT : 0,
       nextFireMs: 0,
+      lastFireMs: -10_000,
       nextGrenadeMs: 0,
       nextSmokeMs: 0,
       kills: 0,
@@ -1491,6 +1747,7 @@ export class MatchWorld {
 
   canSpawnPlayer(p: SimPlayer): boolean {
     if (this.matchOver) return false;
+    if (this.mode === 'siege' && this.roundState !== 'active') return false;
     if (this.isEliminationStyleMode() && !this.isScrimWarmup()) {
       if (this.roundState !== 'active') return false;
       if (p.eliminatedThisRound) return false;
@@ -1836,10 +2093,89 @@ export class MatchWorld {
     }
   }
 
+  private scoreAutoDirectorCandidate(cand: SimPlayer): number {
+    let score = 1;
+    if (cand.carryingFlagId) score += 100;
+    if (this.mode === 'koth') {
+      const dx = cand.pmove.origin[0] - this.hillOrigin[0];
+      const dy = cand.pmove.origin[1] - this.hillOrigin[1];
+      const dz = cand.pmove.origin[2] - this.hillOrigin[2];
+      if (dx * dx + dy * dy <= this.hillRadius * this.hillRadius && Math.abs(dz) <= 128) {
+        score += 80;
+      }
+    } else if (this.mode === 'siege') {
+      const dx = cand.pmove.origin[0] - this.siegeObjectiveOrigin[0];
+      const dy = cand.pmove.origin[1] - this.siegeObjectiveOrigin[1];
+      const dz = cand.pmove.origin[2] - this.siegeObjectiveOrigin[2];
+      if (
+        dx * dx + dy * dy <= this.siegeObjectiveRadius * this.siegeObjectiveRadius &&
+        Math.abs(dz) <= 128
+      ) {
+        score += 80;
+      }
+    } else if (this.mode === 'pong') {
+      if (distSq3(cand.pmove.origin, this.pongOrigin) <= 256 * 256) {
+        score += 70;
+      }
+    }
+    if (cand.streak > 0) {
+      score += 10 * cand.streak;
+    }
+    if (cand.lastFireMs >= 0 && this.serverTimeMs - cand.lastFireMs <= 2500) {
+      score += 25;
+    }
+    return score;
+  }
+
+  private pickAutoDirectorTarget(observer: SimPlayer, excludeId?: string): string | null {
+    let bestId: string | null = null;
+    let bestScore = -1;
+    for (let i = 0; i < this.playerList.length; i++) {
+      const cand = this.playerList[i];
+      if (!cand.alive || cand.isSpectator || cand.manualSpectate) continue;
+      if (cand.id === observer.id || cand.id === excludeId) continue;
+      let score = this.scoreAutoDirectorCandidate(cand);
+      if (cand.id === observer.spectateTargetId) {
+        score += 5;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = cand.id;
+      }
+    }
+    return bestId;
+  }
+
+  private stepAutoDirectors(): void {
+    const periodicCheck = (this.tick & (AUTO_DIRECTOR_INTERVAL_TICKS - 1)) === 0;
+    const players = this.playerList;
+    for (let i = 0; i < players.length; i++) {
+      const obs = players[i];
+      if (obs.spectateMode !== 'auto') continue;
+      let needPick = periodicCheck;
+      if (!needPick) {
+        if (!obs.spectateTargetId) {
+          needPick = true;
+        } else {
+          const cur = this.players.get(obs.spectateTargetId);
+          if (!cur || !cur.alive || cur.isSpectator || cur.manualSpectate || cur.id === obs.id) {
+            needPick = true;
+          }
+        }
+      }
+      if (needPick) {
+        obs.spectateTargetId = this.pickAutoDirectorTarget(obs);
+      }
+    }
+  }
+
   private retargetSpectatorsOf(departedId: string): void {
     for (let i = 0; i < this.playerList.length; i++) {
       const obs = this.playerList[i];
-      if (obs.spectateMode === 'chase' && obs.spectateTargetId === departedId) {
+      if (obs.spectateTargetId !== departedId) continue;
+      if (obs.spectateMode === 'auto') {
+        obs.spectateTargetId = this.pickAutoDirectorTarget(obs, departedId);
+      } else if (obs.spectateMode === 'chase') {
         this.assignAutoSpectate(obs, departedId);
       }
     }
@@ -1899,7 +2235,7 @@ export class MatchWorld {
     const targetMode: SpectateMode =
       mode !== undefined && isSpectateMode(mode)
         ? mode
-        : p.spectateMode === 'chase'
+        : p.spectateMode === 'chase' || p.spectateMode === 'auto'
           ? 'free'
           : 'chase';
 
@@ -1913,7 +2249,7 @@ export class MatchWorld {
         wasManual &&
         !p.alive &&
         this.canSpawnPlayer(p) &&
-        (this.isScrimWarmup() || this.mode === 'ctf' || this.mode === 'instagib')
+        (this.isScrimWarmup() || this.isRespawnMode())
       ) {
         this.spawnPlayer(p);
       }
@@ -1936,6 +2272,12 @@ export class MatchWorld {
     if (targetMode === 'free') {
       p.spectateMode = 'free';
       p.spectateTargetId = null;
+      return;
+    }
+
+    if (targetMode === 'auto') {
+      p.spectateMode = 'auto';
+      p.spectateTargetId = this.pickAutoDirectorTarget(p);
       return;
     }
 
@@ -2323,6 +2665,7 @@ export class MatchWorld {
     }
 
     p.nextFireMs = this.serverTimeMs + prof.fireIntervalMs;
+    p.lastFireMs = this.serverTimeMs;
     p.shotSeq++;
 
     const cp = Math.cos(p.pitch);
@@ -3539,6 +3882,7 @@ export class MatchWorld {
     let brkNormX = 0;
     let brkNormY = 0;
     let brkNormZ = 1;
+    let hitPongOrb = false;
 
     // Check intact func_breakable glass/crates BEFORE world wall hit so intact breakables stop paintballs
     if (this.dynamics.hasDynamicEntities) {
@@ -3552,6 +3896,16 @@ export class MatchWorld {
         brkNormX = brkHit.normal[0];
         brkNormY = brkHit.normal[1];
         brkNormZ = brkHit.normal[2];
+      }
+    }
+
+    // In Classic DP2 Paintball Pong, test ray segment against the midfield orb sphere (radius + 6 = 38u)
+    if (this.mode === 'pong') {
+      const orbT = segmentVsSphere(b.origin, SCRATCH_NEXT_ORIGIN, this.pongOrigin, this.pongRadius + 6);
+      if (orbT !== null && orbT < bestFrac) {
+        bestFrac = orbT;
+        hitPongOrb = true;
+        hitBreakableId = null;
       }
     }
 
@@ -3581,6 +3935,7 @@ export class MatchWorld {
           hitPlayerOriginZ = hist.origin[2];
           hitPlayerDucked = hist.ducked;
           hitBreakableId = null;
+          hitPongOrb = false;
         }
       }
     } else {
@@ -3597,8 +3952,48 @@ export class MatchWorld {
           hitPlayerOriginZ = target.pmove.origin[2];
           hitPlayerDucked = target.pmove.ducked;
           hitBreakableId = null;
+          hitPongOrb = false;
         }
       }
+    }
+
+    if (hitPongOrb) {
+      const hitPos: Vec3 = [
+        b.origin[0] + (SCRATCH_NEXT_ORIGIN[0] - b.origin[0]) * bestFrac,
+        b.origin[1] + (SCRATCH_NEXT_ORIGIN[1] - b.origin[1]) * bestFrac,
+        b.origin[2] + (SCRATCH_NEXT_ORIGIN[2] - b.origin[2]) * bestFrac,
+      ];
+      const vLen = Math.hypot(b.velocity[0], b.velocity[1], b.velocity[2]) || 1;
+      let nx = hitPos[0] - this.pongOrigin[0];
+      let ny = hitPos[1] - this.pongOrigin[1];
+      let nz = hitPos[2] - this.pongOrigin[2];
+      const nLen = Math.hypot(nx, ny, nz);
+      if (nLen > 1e-4) {
+        nx /= nLen;
+        ny /= nLen;
+        nz /= nLen;
+      } else {
+        nx = -b.velocity[0] / vLen;
+        ny = -b.velocity[1] / vLen;
+        nz = -b.velocity[2] / vLen;
+      }
+      const splat: SplatEvent = {
+        id: this.nextSplatId++,
+        origin: hitPos,
+        normal: [nx, ny, nz],
+        color: b.color,
+        radius: 14,
+        shooterId: b.ownerId,
+      };
+      tickSplats.push(splat);
+      this.recordSplat(splat);
+
+      this.pongVelocity[0] += (b.velocity[0] / vLen) * 240;
+      this.pongVelocity[1] += (b.velocity[1] / vLen) * 240;
+      this.pongVelocity[2] += (b.velocity[2] / vLen) * 240 + 65;
+      this.clampPongVelocity();
+      this.pongLastTouchTeam = b.team;
+      return false;
     }
 
     if (hitPlayer) {
@@ -3703,6 +4098,27 @@ export class MatchWorld {
     this.dynamics.reset();
     this.resetFlags();
     this.resetPickups();
+    if (this.mode === 'koth') {
+      this.hillOwnerTeam = 0;
+      this.hillCapturingTeam = 0;
+      this.hillCaptureProgress = 0;
+      this.hillContested = false;
+      this.kothTickAccumMs = 0;
+    } else if (this.mode === 'siege') {
+      if (clearStats) {
+        this.siegeAttackerTeam = 1;
+        this.siegeDefenderTeam = 2;
+      } else {
+        const prevAtk = this.siegeAttackerTeam;
+        this.siegeAttackerTeam = this.siegeDefenderTeam;
+        this.siegeDefenderTeam = prevAtk;
+      }
+      this.siegeObjectiveOrigin = this.resolveTeamAnchor(this.siegeDefenderTeam);
+      this.siegeTimeRemainingMs = SIEGE_ROUND_TIME_MS;
+      this.siegeBreachProgress = 0;
+    } else if (this.mode === 'pong') {
+      this.resetPongOrb();
+    }
     for (let i = 0; i < this.playerList.length; i++) {
       const p = this.playerList[i];
       if (clearStats) {
@@ -3723,8 +4139,12 @@ export class MatchWorld {
     }
     for (let i = 0; i < this.playerList.length; i++) {
       const p = this.playerList[i];
-      if ((p.manualSpectate || p.isSpectator) && p.spectateMode === 'chase') {
-        this.assignAutoSpectate(p);
+      if (p.manualSpectate || p.isSpectator) {
+        if (p.spectateMode === 'auto') {
+          p.spectateTargetId = this.pickAutoDirectorTarget(p);
+        } else if (p.spectateMode === 'chase') {
+          this.assignAutoSpectate(p);
+        }
       }
     }
   }
@@ -3849,7 +4269,7 @@ export class MatchWorld {
       const p = players[i];
       if (!p.alive) {
         if (
-          (this.isScrimWarmup() || this.mode === 'ctf' || this.mode === 'instagib') &&
+          (this.isScrimWarmup() || this.isRespawnMode()) &&
           !p.manualSpectate &&
           !p.isSpectator &&
           p.respawnAtMs > 0 &&
@@ -3868,7 +4288,7 @@ export class MatchWorld {
             this.cycleSpectate(p.id, 1);
           }
           if (effectiveJump && !p.prevJumpHeld) {
-            this.setSpectateMode(p.id, p.spectateMode === 'chase' ? 'free' : 'chase');
+            this.setSpectateMode(p.id, p.spectateMode === 'chase' || p.spectateMode === 'auto' ? 'free' : 'chase');
           }
         }
         p.prevFireHeld = effectiveFire;
@@ -4000,14 +4420,22 @@ export class MatchWorld {
       this.stepDroppedItems();
     }
 
-    // 5. CTF flag interactions & base captures / Elimination & Duel win checks
+    // 5. CTF flag interactions & base captures / Elimination & Duel / Classic DP2 Modes (KOTH/Siege/Pong)
     if (!this.isPlayInterrupted()) {
       if (this.mode === 'ctf') {
         this.updateFlags();
       } else if ((this.mode === 'elim' || this.mode === 'duel') && !this.isScrimWarmup()) {
         this.checkEliminationRound();
+      } else if (this.mode === 'koth' && !this.isScrimWarmup() && !inCountdown) {
+        this.stepKoth();
+      } else if (this.mode === 'siege' && !this.isScrimWarmup() && !inCountdown) {
+        this.stepSiege();
+      } else if (this.mode === 'pong' && !inCountdown) {
+        this.stepPongOrb(SIM_DT);
       }
     }
+
+    this.stepAutoDirectors();
 
     return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
   }
@@ -4071,13 +4499,27 @@ export class MatchWorld {
     victim.pendingCo2SwapSize = null;
     this.clearPlayerInputs(victim);
     const inWarmup = this.isScrimWarmup();
-    victim.respawnAtMs = inWarmup
-      ? this.serverTimeMs + 1000
-      : this.mode === 'ctf'
-        ? this.serverTimeMs + this.getRuleset().ctfRespawnMs
-        : this.mode === 'instagib'
-          ? this.serverTimeMs + INSTAGIB_RESPAWN_MS
-          : 0;
+    if (inWarmup) {
+      victim.respawnAtMs = this.serverTimeMs + 1000;
+    } else if (this.mode === 'ctf') {
+      victim.respawnAtMs = this.serverTimeMs + this.getRuleset().ctfRespawnMs;
+    } else if (this.mode === 'instagib') {
+      victim.respawnAtMs = this.serverTimeMs + INSTAGIB_RESPAWN_MS;
+    } else if (this.mode === 'koth') {
+      victim.respawnAtMs = this.serverTimeMs + KOTH_RESPAWN_MS;
+    } else if (this.mode === 'tdm') {
+      victim.respawnAtMs = this.serverTimeMs + TDM_RESPAWN_MS;
+    } else if (this.mode === 'pong') {
+      victim.respawnAtMs = this.serverTimeMs + PONG_RESPAWN_MS;
+    } else if (this.mode === 'siege') {
+      victim.respawnAtMs =
+        this.serverTimeMs +
+        (victim.team === this.siegeDefenderTeam
+          ? SIEGE_DEFENDER_RESPAWN_MS
+          : SIEGE_ATTACKER_RESPAWN_MS);
+    } else {
+      victim.respawnAtMs = 0;
+    }
     this.dropCarriedFlag(victim, true);
     this.dropGearOnElimination(victim);
     this.retargetSpectatorsOf(victim.id);
@@ -4119,7 +4561,11 @@ export class MatchWorld {
         }
       }
 
-      if (!inWarmup && this.mode === 'instagib' && killer.team !== victim.team) {
+      if (
+        !inWarmup &&
+        (this.mode === 'instagib' || this.mode === 'tdm') &&
+        killer.team !== victim.team
+      ) {
         this.scores[killer.team] = getTeamScore(this.scores, killer.team) + 1;
       }
       this.recentKills.push({
@@ -4133,7 +4579,12 @@ export class MatchWorld {
         timestampMs: this.serverTimeMs,
       });
       if (this.recentKills.length > 8) this.recentKills.shift();
-      if (!inWarmup && this.mode === 'instagib' && !this.matchOver && killer.team !== victim.team) {
+      if (
+        !inWarmup &&
+        (this.mode === 'instagib' || this.mode === 'tdm') &&
+        !this.matchOver &&
+        killer.team !== victim.team
+      ) {
         this.handleTeamScoreAdvance(killer.team);
       }
     }
@@ -4320,6 +4771,330 @@ export class MatchWorld {
     }
   }
 
+  private stepKoth(): void {
+    const players = this.playerList;
+    const hx = this.hillOrigin[0];
+    const hy = this.hillOrigin[1];
+    const hz = this.hillOrigin[2];
+    const radSq = this.hillRadius * this.hillRadius;
+
+    let teamMask = 0;
+    let teamsInside = 0;
+    let soleTeam: TeamId | 0 = 0;
+
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (!p.alive || p.isSpectator || p.manualSpectate) continue;
+      const dx = p.pmove.origin[0] - hx;
+      const dy = p.pmove.origin[1] - hy;
+      const dz = p.pmove.origin[2] - hz;
+      if (dx * dx + dy * dy <= radSq && Math.abs(dz) <= 128) {
+        const bit = 1 << p.team;
+        if ((teamMask & bit) === 0) {
+          teamMask |= bit;
+          teamsInside++;
+          soleTeam = p.team;
+        }
+      }
+    }
+
+    if (teamsInside >= 2) {
+      this.hillContested = true;
+      return;
+    }
+
+    this.hillContested = false;
+
+    if (teamsInside === 1 && soleTeam !== 0) {
+      if (this.hillOwnerTeam !== soleTeam) {
+        if (this.hillCapturingTeam !== soleTeam) {
+          this.hillCaptureProgress = 0;
+          this.hillCapturingTeam = soleTeam;
+        }
+        this.hillCaptureProgress = Math.min(1, this.hillCaptureProgress + SIM_DT / KOTH_CAPTURE_SEC);
+        if (this.hillCaptureProgress >= 1 - 1e-6) {
+          this.hillCaptureProgress = 1;
+          this.hillOwnerTeam = soleTeam;
+          this.hillCapturingTeam = 0;
+          this.kothTickAccumMs = 0;
+          const color = this.getTeamColorFor(soleTeam);
+          this.pushAnnouncement(`${color.toUpperCase()} captured the Hill!`, color, {
+            kind: 'mode',
+          });
+        }
+      } else {
+        this.hillCapturingTeam = 0;
+        this.hillCaptureProgress = 1;
+      }
+    } else {
+      // 0 teams inside: gently decay partial capture progress if not yet owned / challenged
+      if (this.hillCapturingTeam !== 0 && this.hillCaptureProgress > 0) {
+        this.hillCaptureProgress = Math.max(0, this.hillCaptureProgress - SIM_DT * 0.4);
+        if (this.hillCaptureProgress <= 0) {
+          this.hillCaptureProgress = 0;
+          this.hillCapturingTeam = 0;
+        }
+      } else if (this.hillOwnerTeam === 0 && this.hillCaptureProgress > 0) {
+        this.hillCaptureProgress = Math.max(0, this.hillCaptureProgress - SIM_DT * 0.4);
+      }
+    }
+
+    if (this.hillOwnerTeam !== 0 && !this.hillContested) {
+      this.kothTickAccumMs += SIM_DT * 1000;
+      while (this.kothTickAccumMs >= KOTH_TICK_MS) {
+        this.kothTickAccumMs -= KOTH_TICK_MS;
+        const owner = this.hillOwnerTeam;
+        this.scores[owner] = getTeamScore(this.scores, owner) + 1;
+        this.metaVersion++;
+        if (this.handleTeamScoreAdvance(owner)) return;
+      }
+    }
+  }
+
+  private awardSiegeRound(winnerTeam: TeamId, message: string): void {
+    this.scores[winnerTeam] = getTeamScore(this.scores, winnerTeam) + 1;
+    const winColor = this.getTeamColorFor(winnerTeam);
+    this.pushAnnouncement(
+      `${winColor.toUpperCase()}: ${message} (${this.formatScoreSummary()})`,
+      winColor,
+      { kind: 'mode' },
+    );
+    if (this.handleTeamScoreAdvance(winnerTeam)) return;
+    this.roundState = 'intermission';
+    this.roundEndMs = this.serverTimeMs + SIEGE_INTERMISSION_MS;
+  }
+
+  private stepSiege(): void {
+    this.siegeTimeRemainingMs = Math.max(0, this.siegeTimeRemainingMs - SIM_DT * 1000);
+
+    const players = this.playerList;
+    const ox = this.siegeObjectiveOrigin[0];
+    const oy = this.siegeObjectiveOrigin[1];
+    const oz = this.siegeObjectiveOrigin[2];
+    const radSq = this.siegeObjectiveRadius * this.siegeObjectiveRadius;
+    const atkTeam = this.siegeAttackerTeam;
+    const defTeam = this.siegeDefenderTeam;
+
+    let totalDefenders = 0;
+    let aliveDefenders = 0;
+    let attackersInObj = 0;
+    let defendersInObj = 0;
+
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (p.isSpectator || p.manualSpectate) continue;
+      if (p.team === defTeam) {
+        totalDefenders++;
+        if (p.alive) aliveDefenders++;
+      }
+      if (!p.alive) continue;
+      const dx = p.pmove.origin[0] - ox;
+      const dy = p.pmove.origin[1] - oy;
+      const dz = p.pmove.origin[2] - oz;
+      if (dx * dx + dy * dy <= radSq && Math.abs(dz) <= 128) {
+        if (p.team === atkTeam) attackersInObj++;
+        else if (p.team === defTeam) defendersInObj++;
+      }
+    }
+
+    if (totalDefenders > 0 && aliveDefenders === 0) {
+      this.awardSiegeRound(atkTeam, 'Defenders eliminated — Attackers win the round!');
+      return;
+    }
+
+    if (attackersInObj > 0 && defendersInObj === 0) {
+      this.siegeBreachProgress = Math.min(1, this.siegeBreachProgress + SIM_DT / SIEGE_BREACH_SEC);
+      if (this.siegeBreachProgress >= 1 - 1e-6) {
+        this.siegeBreachProgress = 1;
+        this.awardSiegeRound(atkTeam, 'Objective breached — Attackers win the round!');
+        return;
+      }
+    } else if (attackersInObj === 0 && this.siegeBreachProgress > 0) {
+      this.siegeBreachProgress = Math.max(0, this.siegeBreachProgress - SIM_DT * 0.5);
+    }
+
+    if (this.siegeTimeRemainingMs <= 0) {
+      this.awardSiegeRound(defTeam, 'Time expired — Defenders hold the objective!');
+    }
+  }
+
+  private stepPongOrb(dt: number): void {
+    const players = this.playerList;
+    const contactDist = this.pongRadius + 24;
+    const contactDistSq = contactDist * contactDist;
+
+    // 1. Player contact nudge
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (!p.alive || p.isSpectator || p.manualSpectate) continue;
+      const pCenterZ = p.pmove.origin[2] + (p.pmove.ducked ? -10 : 4);
+      const dx = this.pongOrigin[0] - p.pmove.origin[0];
+      const dy = this.pongOrigin[1] - p.pmove.origin[1];
+      const dz = this.pongOrigin[2] - pCenterZ;
+      if (dx * dx + dy * dy + dz * dz <= contactDistSq) {
+        const hLen = Math.hypot(dx, dy);
+        let ux: number;
+        let uy: number;
+        if (hLen > 1e-3) {
+          ux = dx / hLen;
+          uy = dy / hLen;
+        } else {
+          ux = Math.cos(p.yaw);
+          uy = Math.sin(p.yaw);
+        }
+        this.pongVelocity[0] += ux * 160;
+        this.pongVelocity[1] += uy * 160;
+        this.pongVelocity[2] += 45;
+        this.pongLastTouchTeam = p.team;
+      }
+    }
+
+    // 2. Gravity + horizontal damping
+    this.pongVelocity[2] -= PONG_ORB_GRAVITY * dt;
+    const damp = Math.pow(0.985, dt * 64);
+    this.pongVelocity[0] *= damp;
+    this.pongVelocity[1] *= damp;
+    this.clampPongVelocity();
+
+    // 3. Up to 3 slide/bounce trace iterations against BSP world
+    let remainingDt = dt;
+    for (let iter = 0; iter < 3 && remainingDt > 1e-5; iter++) {
+      SCRATCH_NEXT_ORIGIN[0] = this.pongOrigin[0] + this.pongVelocity[0] * remainingDt;
+      SCRATCH_NEXT_ORIGIN[1] = this.pongOrigin[1] + this.pongVelocity[1] * remainingDt;
+      SCRATCH_NEXT_ORIGIN[2] = this.pongOrigin[2] + this.pongVelocity[2] * remainingDt;
+
+      const tr = this.collider.traceBoxInto(
+        PONG_ORB_MINS,
+        PONG_ORB_MAXS,
+        this.pongOrigin,
+        SCRATCH_NEXT_ORIGIN,
+        MASK_SHOT,
+        SCRATCH_WORLD_TR,
+      );
+
+      if (!tr.hit) {
+        this.pongOrigin[0] = SCRATCH_NEXT_ORIGIN[0];
+        this.pongOrigin[1] = SCRATCH_NEXT_ORIGIN[1];
+        this.pongOrigin[2] = SCRATCH_NEXT_ORIGIN[2];
+        break;
+      }
+
+      const nx = tr.planeNormal[0];
+      const ny = tr.planeNormal[1];
+      const nz = tr.planeNormal[2];
+      this.pongOrigin[0] = tr.endpos[0] + nx * 0.25;
+      this.pongOrigin[1] = tr.endpos[1] + ny * 0.25;
+      this.pongOrigin[2] = tr.endpos[2] + nz * 0.25;
+
+      const vn =
+        this.pongVelocity[0] * nx +
+        this.pongVelocity[1] * ny +
+        this.pongVelocity[2] * nz;
+      if (vn < 0) {
+        const bounce = (1 + PONG_ORB_RESTITUTION) * vn;
+        this.pongVelocity[0] -= bounce * nx;
+        this.pongVelocity[1] -= bounce * ny;
+        this.pongVelocity[2] -= bounce * nz;
+        if (nz > 0.7 && Math.abs(this.pongVelocity[2]) < 24) {
+          this.pongVelocity[2] = 0;
+        }
+      }
+
+      remainingDt *= Math.max(0, 1 - tr.fraction);
+      if (tr.fraction <= 1e-4) break;
+    }
+    this.clampPongVelocity();
+
+    // Guard against void falls
+    if (this.pongOrigin[2] < this.map.bounds.mins[2] - 256) {
+      this.resetPongOrb();
+      return;
+    }
+
+    // 4. Goal check
+    const goalRadSq = this.pongGoalRadius * this.pongGoalRadius;
+    const dx2 = this.pongOrigin[0] - this.pongGoalTeam2[0];
+    const dy2 = this.pongOrigin[1] - this.pongGoalTeam2[1];
+    const dz2 = this.pongOrigin[2] - this.pongGoalTeam2[2];
+    let scoringTeam: TeamId | null = null;
+    if (dx2 * dx2 + dy2 * dy2 <= goalRadSq && Math.abs(dz2) <= 128) {
+      scoringTeam = 1;
+    } else {
+      const dx1 = this.pongOrigin[0] - this.pongGoalTeam1[0];
+      const dy1 = this.pongOrigin[1] - this.pongGoalTeam1[1];
+      const dz1 = this.pongOrigin[2] - this.pongGoalTeam1[2];
+      if (dx1 * dx1 + dy1 * dy1 <= goalRadSq && Math.abs(dz1) <= 128) {
+        scoringTeam = 2;
+      }
+    }
+
+    if (scoringTeam !== null) {
+      this.resetPongOrb();
+      if (!this.isScrimWarmup()) {
+        this.scores[scoringTeam] = getTeamScore(this.scores, scoringTeam) + 1;
+        const winColor = this.getTeamColorFor(scoringTeam);
+        this.pushAnnouncement(
+          `GOAL! ${winColor.toUpperCase()} scores! (${this.formatScoreSummary()})`,
+          winColor,
+          { kind: 'mode' },
+        );
+        this.handleTeamScoreAdvance(scoringTeam);
+      }
+    }
+  }
+
+  private buildModeRuntimeState(): ModeRuntimeState | undefined {
+    const scoreLimit = getEffectiveScoreLimit(this.mode, this.settings);
+    if (this.mode === 'koth') {
+      return {
+        kind: 'koth',
+        scoreLimit,
+        hillOrigin: [this.hillOrigin[0], this.hillOrigin[1], this.hillOrigin[2]],
+        hillRadius: this.hillRadius,
+        hillOwnerTeam: this.hillOwnerTeam,
+        hillCapturingTeam: this.hillCapturingTeam,
+        hillCaptureProgress: this.hillCaptureProgress,
+        hillContested: this.hillContested,
+      };
+    }
+    if (this.mode === 'tdm') {
+      return {
+        kind: 'tdm',
+        scoreLimit,
+      };
+    }
+    if (this.mode === 'siege') {
+      return {
+        kind: 'siege',
+        scoreLimit,
+        attackerTeam: this.siegeAttackerTeam,
+        defenderTeam: this.siegeDefenderTeam,
+        siegeTimeRemainingMs: Math.round(this.siegeTimeRemainingMs),
+        siegeObjectiveOrigin: [
+          this.siegeObjectiveOrigin[0],
+          this.siegeObjectiveOrigin[1],
+          this.siegeObjectiveOrigin[2],
+        ],
+        siegeObjectiveRadius: this.siegeObjectiveRadius,
+        siegeBreachProgress: this.siegeBreachProgress,
+      };
+    }
+    if (this.mode === 'pong') {
+      return {
+        kind: 'pong',
+        scoreLimit,
+        pongOrigin: [this.pongOrigin[0], this.pongOrigin[1], this.pongOrigin[2]],
+        pongVelocity: [this.pongVelocity[0], this.pongVelocity[1], this.pongVelocity[2]],
+        pongRadius: this.pongRadius,
+        pongLastTouchTeam: this.pongLastTouchTeam,
+        pongGoalTeam1: [this.pongGoalTeam1[0], this.pongGoalTeam1[1], this.pongGoalTeam1[2]],
+        pongGoalTeam2: [this.pongGoalTeam2[0], this.pongGoalTeam2[1], this.pongGoalTeam2[2]],
+        pongGoalRadius: this.pongGoalRadius,
+      };
+    }
+    return undefined;
+  }
+
   private getLeadingTeam(): { team: TeamId | null; maxScore: number } {
     let bestTeam: TeamId | null = null;
     let bestScore = -1;
@@ -4357,7 +5132,7 @@ export class MatchWorld {
     scrim.phase = 'halftime';
     scrim.halftimeSwapped = true;
     this.roundState = 'active';
-    if (this.isEliminationStyleMode()) {
+    if (this.isEliminationStyleMode() || this.mode === 'siege') {
       this.roundNumber++;
     }
     this.swapScrimSides();
@@ -4925,6 +5700,7 @@ export class MatchWorld {
     const doors = this.dynamics.hasDynamicEntities ? this.dynamics.getDoorSnapshots() : [];
     const breakables = this.dynamics.hasDynamicEntities ? this.dynamics.getBreakableSnapshots() : [];
     const mvpId = this.matchOver || this.roundState === 'intermission' ? (this.mvpId ?? this.computeMvpId()) : null;
+    const modeState = this.buildModeRuntimeState();
 
     return {
       tick: this.tick,
@@ -4963,6 +5739,7 @@ export class MatchWorld {
       pickupMask: this.pickupMask.slice(),
       settings: { ...this.settings },
       ...(this.scrim ? { scrim: this.cloneScrimState() } : {}),
+      ...(modeState ? { modeState } : {}),
     };
   }
 }

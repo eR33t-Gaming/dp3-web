@@ -326,6 +326,7 @@ export function buildBuiltinSpeedballMap(): BspMapData {
     breakables: [],
     funcModels: [],
     intermission: { origin: [0, -680, 260], angles: [20, 90, 0] },
+    speakers: [],
     sunDir: [-0.62, -0.42, 0.66],
     sunColor: [1.0, 0.88, 0.72],
     ambientLight: 28,

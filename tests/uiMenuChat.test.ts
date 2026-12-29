@@ -1265,6 +1265,29 @@ describe('Wave 2 Phase 1: Public Open-Source Hygiene, XSS & WebGPU Safety Guardr
     expect(mainSrc).toContain('playBallistics');
     expect(mainSrc).toContain('sp.surface');
 
+    // Verify Wave 6 Phase 2 DOM hooks, 8-mode selector, environment controls & wiring in main.ts
+    const wave6Tokens = [
+      'data-mode="koth"',
+      'data-mode="tdm"',
+      'data-mode="siege"',
+      'data-mode="pong"',
+      'id="atmosphere-select"',
+      'id="weather-select"',
+      'id="ambient-vol-slider"',
+      'id="killcam-toggle"',
+    ];
+    for (const token of wave6Tokens) {
+      expect(html, `index.html must contain Wave 6 hook ${token}`).toContain(token);
+    }
+    expect(mainSrc).toContain('SpectatorBroadcastHudController');
+    expect(mainSrc).toContain('GamemodeHudController');
+    expect(mainSrc).toContain('GamemodeVfxController');
+    expect(mainSrc).toContain('AtmosphereController');
+    expect(mainSrc).toContain('MapSoundscapeController');
+    expect(mainSrc).toContain('KillcamController');
+    expect(mainSrc).toContain('applyAtmospherePack');
+    expect(mainSrc).toContain('syncWeaponSlotHighlight');
+
     // Verify LobbyMenuController sub-tab toggling + Pause Controls 1-click jump
     withFakeDocument(({ body }) => {
       const overlay = new FakeElement('div');

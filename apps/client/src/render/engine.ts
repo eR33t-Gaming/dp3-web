@@ -73,6 +73,7 @@ import {
   type FlagBeaconStats,
 } from '../visuals/wave2/flagBeacons.js';
 import type { WorldEntitiesVfxSystem } from '../visuals/worldEntitiesVfx.js';
+import type { AtmosphereController, AtmospherePresetId } from '../visuals/atmospherePacks.js';
 
 export type QualityPreset = 'esports' | 'ultra' | 'raw';
 export type { FlagBaseState, FlagBeaconStats, UnderwaterState, UnderwaterSwayOffsets };
@@ -288,6 +289,7 @@ export class Dp3WebGpuEngine {
   private readonly underwaterFog = new THREE.FogExp2(0x145e72, 0.036);
   private lastFrameDrawCalls = 0;
   private rendererReady = false;
+  private compilingSceneDepth = 0;
 
   // Lane D1, Wave 2 & Round 6 Lane K/M subsystems
   private activeLookPack: MapLookPack = LOOK_PACKS.default;
@@ -1035,6 +1037,7 @@ export class Dp3WebGpuEngine {
     } | null;
 
     if (
+      this.compilingSceneDepth > 0 ||
       typeof renderer.compileAsync !== 'function' ||
       !passRuntime?.renderTarget ||
       this.isWebGL2Backend()
@@ -1588,6 +1591,45 @@ export class Dp3WebGpuEngine {
   }
 
   /**
+   * Additive Wave 6 helper applying an opt-in Time-of-Day Atmosphere Pack override
+   * (`default | noon | dusk | night`) across existing lights, fog, sky uniforms, and
+   * color-grade uniforms with ZERO shader or pipeline recompiles!
+   */
+  applyAtmospherePack(
+    controller: AtmosphereController,
+    preset: AtmospherePresetId,
+  ): void {
+    controller.setAtmosphere(preset);
+    const activeFog =
+      this.scene.fog instanceof THREE.FogExp2 || this.scene.fog instanceof THREE.Fog
+        ? this.scene.fog
+        : this.esportsFog;
+    controller.applyToScene(
+      this.scene,
+      {
+        sunLight: this.sunLight,
+        hemiLight: this.hemiLight,
+        fillLight: this.fillLight,
+        viewmodelLight: this.viewmodelLight,
+      },
+      activeFog,
+      {
+        sunTint: this.uHillaireSunTint,
+        skyGain: this.uHillaireSkyGain,
+      },
+      this.activeLookPack,
+      this.preset,
+      {
+        renderer: this.renderer,
+        arenaCenter: this.tmpCenter,
+        updateLightPositions: false,
+        colorGradeUniforms: GLOBAL_COLOR_GRADE_UNIFORMS,
+      },
+    );
+    this.syncViewmodelOverlayLights();
+  }
+
+  /**
    * Throttled ULTRA-only discovery of newly added opaque dynamic shadow casters (flags, players, grenades)
    * and tagged reflective BSP meshes. NEVER runs in 180Hz ESPORTS or 360Hz RAW!
    */
@@ -1674,11 +1716,27 @@ export class Dp3WebGpuEngine {
   }
 
   /**
+   * Returns true while `compileSceneShaders()` (`renderer.compileAsync`) has unresolved
+   * WebGPU `GPURenderPipeline` promises in flight. `render()` early-returns cleanly during
+   * this window so live `switch_map` never hits `setPipeline(undefined)`!
+   */
+  isCompilingScene(): boolean {
+    return this.compilingSceneDepth > 0;
+  }
+
+  /**
    * 100% synchronous frame render inside `requestAnimationFrame` (required by CaptureStudio & 180Hz pacing!).
    * - `ESPORTS` & `RAW`: zero scene traversal, zero dynamic shadow pass, zero reflection pass, zero post!
    * - `ULTRA` / `ULTRA+GTAO`: throttled actor scan + dynamic shadows + reflections + Bloom/GTAO/froxels.
    */
   render(): void {
+    // Hard P0 WebGPU guard: never call synchronous `renderer.render` / `postProcessing.render` /
+    // shadow or reflection passes while `compileSceneShaders()` (`compileAsync`) is still resolving
+    // `GPURenderPipeline` handles (prevents `setPipeline(undefined)` freeze on live `switch_map`!).
+    if (this.compilingSceneDepth > 0) {
+      return;
+    }
+
     // Fullscreen Gun Bench / Armory studio override bypasses world passes cleanly
     if (this.armoryRenderOverride) {
       this.armoryRenderOverride(this.renderer);
@@ -1818,6 +1876,8 @@ export class Dp3WebGpuEngine {
 
   /**
    * Compiles all active WebGPU/WebGL2 material & lighting pipelines ahead of first visible frame.
+   * Increments the re-entrant `compilingSceneDepth` guard for the entire async compile lifetime so
+   * concurrent `frameLoop` -> `render()` ticks early-return instead of racing unresolved pipelines.
    * Gracefully skips if the active backend lacks `compileAsync` or throws on an unsupported pass.
    */
   async compileSceneShaders(): Promise<boolean> {
@@ -1826,6 +1886,7 @@ export class Dp3WebGpuEngine {
       compileAsync?: (scene: THREE.Scene, camera: THREE.Camera) => Promise<void>;
     };
     if (typeof rendererWithCompile.compileAsync !== 'function') return false;
+    this.compilingSceneDepth++;
     try {
       await rendererWithCompile.compileAsync(this.scene, this.camera);
       if (this.viewmodelRoot) {
@@ -1836,6 +1897,8 @@ export class Dp3WebGpuEngine {
     } catch (err) {
       console.warn('[DP3 Warmup compileAsync skipped]', err);
       return false;
+    } finally {
+      this.compilingSceneDepth = Math.max(0, this.compilingSceneDepth - 1);
     }
   }
 
@@ -1844,7 +1907,7 @@ export class Dp3WebGpuEngine {
    * render pipelines finish binding before the player sees Frame #1.
    */
   renderWarmupFrame(): void {
-    if (!this.rendererReady) return;
+    if (!this.rendererReady || this.compilingSceneDepth > 0) return;
     this.render();
   }
 

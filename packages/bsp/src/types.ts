@@ -65,6 +65,14 @@ export interface BspIntermissionPoint {
   angles: Vec3;
 }
 
+export interface BspTargetSpeaker {
+  origin: Vec3;
+  noise: string;        // e.g. 'world/cricket.wav' (normalized forward slashes, trimmed)
+  spawnflags: number;   // Q2 bit 1 = looped_on, bit 2 = looped_off
+  attenuation: number;  // default 1
+  volume: number;       // 0..1, default 1
+}
+
 export const CONTENTS_SOLID = 0x1;
 export const CONTENTS_WINDOW = 0x2;
 export const CONTENTS_LAVA = 0x8;
@@ -249,6 +257,7 @@ export interface BspMapData {
   breakables?: BspBreakableEntity[];
   funcModels?: BspFuncModelEntity[];
   intermission?: BspIntermissionPoint;
+  speakers: BspTargetSpeaker[];
   sunDir?: Vec3;
   sunColor?: [number, number, number];
   ambientLight?: number;

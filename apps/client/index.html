@@ -345,7 +345,7 @@
                 </div>
                 <button type="button" id="new-room-btn" class="btn-secondary">+ New Room</button>
                 <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">Copy Link</button>
-                <button type="button" id="spectate-btn" class="btn-secondary hidden">Spectate</button>
+                <button type="button" id="spectate-btn" class="btn-secondary">Spectate</button>
               </div>
 
               <div id="status-line" class="status-line">Connecting to live arenas...</div>
@@ -384,12 +384,28 @@
                   DUEL <span class="mode-sub">(1v1 BO9)</span>
                 </button>
                 <button type="button" class="mode-btn" data-mode="instagib">INSTAGIB</button>
+                <button type="button" class="mode-btn" data-mode="koth">
+                  KOTH <span class="mode-sub">(Hill)</span>
+                </button>
+                <button type="button" class="mode-btn" data-mode="tdm">
+                  TDM <span class="mode-sub">(25)</span>
+                </button>
+                <button type="button" class="mode-btn" data-mode="siege">
+                  SIEGE <span class="mode-sub">(Breach)</span>
+                </button>
+                <button type="button" class="mode-btn" data-mode="pong">
+                  PONG <span class="mode-sub">(Orb)</span>
+                </button>
               </div>
               <select id="mode-select" class="hidden" aria-hidden="true" tabindex="-1">
                 <option value="ctf" selected>CTF · Flag</option>
                 <option value="elim">ELIM · 1-Hit</option>
                 <option value="duel">DUEL · 1v1 BO9</option>
                 <option value="instagib">INSTAGIB</option>
+                <option value="koth">KOTH · King of the Hill</option>
+                <option value="tdm">TDM · Team Deathmatch</option>
+                <option value="siege">SIEGE · Fortress Breach</option>
+                <option value="pong">PONG · Paintball Pong</option>
               </select>
             </div>
 
@@ -560,6 +576,50 @@
                     </div>
                     <input id="vol-slider" class="range-input" type="range" min="0" max="100" step="5" value="85" />
                   </div>
+                </div>
+              </div>
+
+              <div class="wave6-env-card">
+                <div class="wave6-env-grid">
+                  <div>
+                    <label class="field-label" for="atmosphere-select">ATMOSPHERE</label>
+                    <select id="atmosphere-select" class="select-input compact-select">
+                      <option value="default" selected>Map Default</option>
+                      <option value="noon">Crisp Noon</option>
+                      <option value="dusk">Golden Dusk</option>
+                      <option value="night">Night Floodlights</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="weather-select">WEATHER</label>
+                    <select id="weather-select" class="select-input compact-select">
+                      <option value="off" selected>Off</option>
+                      <option value="snow">Snow</option>
+                      <option value="rain">Rain</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="wave6-env-bottom">
+                  <div class="slider-field">
+                    <div class="slider-head">
+                      <label for="ambient-vol-slider">AMBIENT VOLUME</label>
+                      <span id="ambient-vol-val" class="slider-val">35%</span>
+                    </div>
+                    <input
+                      id="ambient-vol-slider"
+                      class="range-input"
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="5"
+                      value="35"
+                    />
+                  </div>
+                  <label class="toggle-row wave6-killcam-toggle" for="killcam-toggle">
+                    <input id="killcam-toggle" class="toggle-check" type="checkbox" checked />
+                    <span>Instant Killcam</span>
+                    <span class="hint-inline">(3s Replay)</span>
+                  </label>
                 </div>
               </div>
 
