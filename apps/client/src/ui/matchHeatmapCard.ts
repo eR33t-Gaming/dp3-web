@@ -29,6 +29,14 @@ export const HEATMAP_LAYER_LABELS: Readonly<Record<HeatmapLayerId, string>> = Ob
 });
 
 export const MHC_STYLE_ELEMENT_ID = 'dp3-mhc-styles';
+export const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
+
+const VALID_MODES = new Set<string>(['ctf', 'elim', 'duel', 'instagib', 'koth', 'pong', 'siege', 'tdm']);
+const VALID_HIGHLIGHT_KINDS = new Set<ClientMatchHighlightKind>([
+  'multi_kill',
+  'clutch_round',
+  'decisive_capture',
+]);
 
 export interface HeatmapRgba {
   r: number;
@@ -220,6 +228,8 @@ export interface MatchHeatmapCardOptions {
   initialLayer?: HeatmapLayerId;
   smooth?: boolean;
   endpoint?: string;
+  /** Fetch request timeout in milliseconds (default `8000`, clamped `>= 50`). */
+  fetchTimeoutMs?: number;
   injectStyles?: boolean;
   maxPlayersShown?: number;
   fetchImpl?: typeof fetch;
@@ -381,6 +391,287 @@ export function smoothHeatmapGrid(
   return out;
 }
 
+function safeNonNegNum(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function safeInt(value: unknown, fallback = 0): number {
+  return Math.floor(safeNonNegNum(value, fallback));
+}
+
+function safeTeamId(value: unknown, activeTeamCount: 2 | 4, fallback: TeamId = 1): TeamId {
+  if (value === 1 || value === 2) return value;
+  if (activeTeamCount === 4 && (value === 3 || value === 4)) return value;
+  return fallback;
+}
+
+function normalizeHeatmapLayer(raw: unknown, expectedLen: number): number[] {
+  const out = new Array<number>(expectedLen);
+  const src = Array.isArray(raw) || ArrayBuffer.isView(raw) ? (raw as ArrayLike<unknown>) : null;
+  for (let i = 0; i < expectedLen; i++) {
+    const v = src && i < src.length ? Number(src[i]) : 0;
+    out[i] = Number.isFinite(v) && v > 0 ? clamp(Math.round(v), 0, 255) : 0;
+  }
+  return out;
+}
+
+function normalizeHeatmapBounds(raw: unknown): ClientHeatmapBounds {
+  const b = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  let minX = b && typeof b.minX === 'number' && Number.isFinite(b.minX) ? b.minX : -2048;
+  let maxX = b && typeof b.maxX === 'number' && Number.isFinite(b.maxX) ? b.maxX : 2048;
+  let minY = b && typeof b.minY === 'number' && Number.isFinite(b.minY) ? b.minY : -2048;
+  let maxY = b && typeof b.maxY === 'number' && Number.isFinite(b.maxY) ? b.maxY : 2048;
+  if (maxX < minX) {
+    const t = minX;
+    minX = maxX;
+    maxX = t;
+  }
+  if (maxY < minY) {
+    const t = minY;
+    minY = maxY;
+    maxY = t;
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+function normalizeHeatmapData(raw: unknown): ClientMatchHeatmapData {
+  const hm = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  const width = clamp(safeInt(hm?.width, 32) || 32, 1, 64);
+  const height = clamp(safeInt(hm?.height, 32) || 32, 1, 64);
+  const cellCount = width * height;
+  const layersObj =
+    hm?.layers && typeof hm.layers === 'object' ? (hm.layers as Record<string, unknown>) : null;
+  const peaksObj =
+    hm?.peakValues && typeof hm.peakValues === 'object'
+      ? (hm.peakValues as Record<string, unknown>)
+      : null;
+
+  return {
+    width,
+    height,
+    bounds: normalizeHeatmapBounds(hm?.bounds),
+    layers: {
+      eliminations: normalizeHeatmapLayer(layersObj?.eliminations, cellCount),
+      flagPaths: normalizeHeatmapLayer(layersObj?.flagPaths, cellCount),
+      shotHotZones: normalizeHeatmapLayer(layersObj?.shotHotZones, cellCount),
+    },
+    peakValues: {
+      eliminations: safeInt(peaksObj?.eliminations, 0),
+      flagPaths: safeInt(peaksObj?.flagPaths, 0),
+      shotHotZones: safeInt(peaksObj?.shotHotZones, 0),
+    },
+  };
+}
+
+/**
+ * Defensively normalizes an untrusted/partial `/api/matches/recent` record into a valid
+ * `ClientRecentMatchRecord`. Returns `null` for non-object or completely empty payloads.
+ */
+export function normalizeRecentMatchRecord(raw: unknown): ClientRecentMatchRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+
+  const matchId =
+    typeof rec.matchId === 'string' && rec.matchId.trim() ? rec.matchId.trim() : 'unknown';
+  const roomId =
+    typeof rec.roomId === 'string' && rec.roomId.trim() ? rec.roomId.trim() : 'room-1';
+  const mapName =
+    typeof rec.mapName === 'string' && rec.mapName.trim() ? rec.mapName.trim() : 'unknown';
+  const mapTitle =
+    typeof rec.mapTitle === 'string' && rec.mapTitle.trim() ? rec.mapTitle.trim() : mapName;
+  const rawMode = typeof rec.mode === 'string' ? rec.mode.trim().toLowerCase() : 'ctf';
+  const mode = (VALID_MODES.has(rawMode) ? rawMode : 'ctf') as GameMode;
+  const activeTeamCount: 2 | 4 = rec.activeTeamCount === 4 ? 4 : 2;
+
+  const rawScores =
+    rec.scores && typeof rec.scores === 'object' ? (rec.scores as Record<string, unknown>) : {};
+  const scores: TeamScoresMap = {
+    1: safeInt(rawScores[1], 0),
+    2: safeInt(rawScores[2], 0),
+    ...(activeTeamCount === 4
+      ? {
+          3: safeInt(rawScores[3], 0),
+          4: safeInt(rawScores[4], 0),
+        }
+      : {}),
+  };
+
+  const rawColors =
+    rec.teamColors && typeof rec.teamColors === 'object'
+      ? (rec.teamColors as Record<string, unknown>)
+      : {};
+  const validColor = (c: unknown, fb: TeamColor): TeamColor =>
+    c === 'red' || c === 'blue' || c === 'yellow' || c === 'purple' ? c : fb;
+  const teamColors: TeamColorsMap = {
+    1: validColor(rawColors[1], DEFAULT_TEAM_COLORS[1]),
+    2: validColor(rawColors[2], DEFAULT_TEAM_COLORS[2]),
+    ...(activeTeamCount === 4
+      ? {
+          3: validColor(rawColors[3], DEFAULT_TEAM_COLORS[3] ?? 'yellow'),
+          4: validColor(rawColors[4], DEFAULT_TEAM_COLORS[4] ?? 'purple'),
+        }
+      : {}),
+  };
+
+  const winningTeam: TeamId | null =
+    rec.winningTeam === 1 || rec.winningTeam === 2
+      ? rec.winningTeam
+      : activeTeamCount === 4 && (rec.winningTeam === 3 || rec.winningTeam === 4)
+        ? rec.winningTeam
+        : null;
+
+  const startedAtMs = safeNonNegNum(rec.startedAtMs, 0);
+  const endedAtMs = Math.max(startedAtMs, safeNonNegNum(rec.endedAtMs, startedAtMs));
+  const durationMs = safeNonNegNum(rec.durationMs, Math.max(0, endedAtMs - startedAtMs));
+  const roundsPlayed = safeInt(rec.roundsPlayed, 0);
+
+  const rawTotals =
+    rec.totals && typeof rec.totals === 'object' ? (rec.totals as Record<string, unknown>) : {};
+  const totals: ClientMatchAnalyticsTotals = {
+    shotsFired: safeInt(rawTotals.shotsFired, 0),
+    directHits: safeInt(rawTotals.directHits, 0),
+    accuracyPct: clamp(safeNonNegNum(rawTotals.accuracyPct, 0), 0, 100),
+    kills: safeInt(rawTotals.kills, 0),
+    captures: safeInt(rawTotals.captures, 0),
+    returns: safeInt(rawTotals.returns, 0),
+    flagGrabs: safeInt(rawTotals.flagGrabs, 0),
+    positionSamples: safeInt(rawTotals.positionSamples, 0),
+  };
+
+  const players: ClientPlayerAnalyticsSummary[] = [];
+  if (Array.isArray(rec.players)) {
+    for (let i = 0; i < rec.players.length; i++) {
+      const rp = rec.players[i];
+      if (!rp || typeof rp !== 'object') continue;
+      const p = rp as Record<string, unknown>;
+      const hzRaw =
+        p.hitZones && typeof p.hitZones === 'object' ? (p.hitZones as Record<string, unknown>) : {};
+      const favRaw = typeof p.favoriteMarker === 'string' ? p.favoriteMarker : null;
+      const favoriteMarker: MarkerId | null =
+        favRaw && favRaw in MARKER_PROFILES ? (favRaw as MarkerId) : null;
+      players.push({
+        id: typeof p.id === 'string' && p.id ? p.id : `p_${i}`,
+        name: typeof p.name === 'string' && p.name ? p.name : 'Player',
+        team: safeTeamId(p.team, activeTeamCount, 1),
+        isBot: Boolean(p.isBot),
+        shotsFired: safeInt(p.shotsFired, 0),
+        directHits: safeInt(p.directHits, 0),
+        accuracyPct: clamp(safeNonNegNum(p.accuracyPct, 0), 0, 100),
+        hitZones: {
+          head: safeInt(hzRaw.head, 0),
+          torso: safeInt(hzRaw.torso, 0),
+          arm: safeInt(hzRaw.arm, 0),
+          leg: safeInt(hzRaw.leg, 0),
+        },
+        kills: safeInt(p.kills, 0),
+        deaths: safeInt(p.deaths, 0),
+        captures: safeInt(p.captures, 0),
+        returns: safeInt(p.returns, 0),
+        assists: safeInt(p.assists, 0),
+        bestStreak: safeInt(p.bestStreak, 0),
+        favoriteMarker,
+        mvpScore: safeInt(p.mvpScore, 0),
+      });
+    }
+  }
+
+  let mvp: ClientMatchMvpSummary | null = null;
+  if (rec.mvp && typeof rec.mvp === 'object' && !Array.isArray(rec.mvp)) {
+    const m = rec.mvp as Record<string, unknown>;
+    if (typeof m.name === 'string' && m.name.trim()) {
+      mvp = {
+        playerId: typeof m.playerId === 'string' ? m.playerId : '',
+        name: m.name,
+        team: safeTeamId(m.team, activeTeamCount, 1),
+        mvpScore: safeInt(m.mvpScore, 0),
+        kills: safeInt(m.kills, 0),
+        captures: safeInt(m.captures, 0),
+        accuracyPct: clamp(safeNonNegNum(m.accuracyPct, 0), 0, 100),
+        bestStreak: safeInt(m.bestStreak, 0),
+      };
+    }
+  }
+
+  const highlights: ClientMatchHighlight[] = [];
+  if (Array.isArray(rec.highlights)) {
+    for (let i = 0; i < rec.highlights.length; i++) {
+      const rh = rec.highlights[i];
+      if (!rh || typeof rh !== 'object') continue;
+      const h = rh as Record<string, unknown>;
+      const rawKind = typeof h.kind === 'string' ? h.kind : 'multi_kill';
+      const kind: ClientMatchHighlightKind = VALID_HIGHLIGHT_KINDS.has(
+        rawKind as ClientMatchHighlightKind,
+      )
+        ? (rawKind as ClientMatchHighlightKind)
+        : 'multi_kill';
+      const label = typeof h.label === 'string' && h.label ? h.label : kind;
+      const description = typeof h.description === 'string' && h.description ? h.description : label;
+      highlights.push({
+        id: safeInt(h.id, i + 1),
+        kind,
+        timestampMs: safeNonNegNum(h.timestampMs, startedAtMs),
+        playerId: typeof h.playerId === 'string' ? h.playerId : undefined,
+        playerName: typeof h.playerName === 'string' ? h.playerName : undefined,
+        team: safeTeamId(h.team, activeTeamCount, 1),
+        label,
+        description,
+        count: typeof h.count === 'number' && Number.isFinite(h.count) ? h.count : undefined,
+        roundNumber:
+          typeof h.roundNumber === 'number' && Number.isFinite(h.roundNumber)
+            ? h.roundNumber
+            : undefined,
+      });
+    }
+  }
+
+  let discordRecap: ClientDiscordMatchRecap | undefined;
+  if (rec.discordRecap && typeof rec.discordRecap === 'object' && !Array.isArray(rec.discordRecap)) {
+    const dr = rec.discordRecap as Record<string, unknown>;
+    if (typeof dr.markdown === 'string' && dr.markdown.trim()) {
+      discordRecap = {
+        title: typeof dr.title === 'string' ? dr.title : mapTitle,
+        subtitle: typeof dr.subtitle === 'string' ? dr.subtitle : '',
+        summaryLine: typeof dr.summaryLine === 'string' ? dr.summaryLine : '',
+        colorHex: typeof dr.colorHex === 'number' && Number.isFinite(dr.colorHex) ? dr.colorHex : 0x39d353,
+        fields: Array.isArray(dr.fields) ? (dr.fields as ClientDiscordMatchRecapField[]) : [],
+        highlights: Array.isArray(dr.highlights)
+          ? dr.highlights.filter((x): x is string => typeof x === 'string')
+          : [],
+        footer: typeof dr.footer === 'string' ? dr.footer : '',
+        markdown: dr.markdown,
+      };
+    }
+  }
+
+  const scrimSlug =
+    typeof rec.scrimSlug === 'string' && rec.scrimSlug.trim() ? rec.scrimSlug.trim() : undefined;
+
+  return {
+    matchId,
+    roomId,
+    ...(scrimSlug ? { scrimSlug } : {}),
+    mapName,
+    mapTitle,
+    mode,
+    startedAtMs,
+    endedAtMs,
+    durationMs,
+    activeTeamCount,
+    scores,
+    teamColors,
+    winningTeam,
+    roundsPlayed,
+    finalized: Boolean(rec.finalized),
+    mvp,
+    totals,
+    players,
+    heatmap: normalizeHeatmapData(rec.heatmap),
+    highlights,
+    ...(discordRecap ? { discordRecap } : {}),
+  };
+}
+
 /**
  * Renders a `32×32` overhead match heatmap onto any browser or mock `Canvas2D` surface.
  * Uses top-down Q2 world orientation: `minX..maxX` left-to-right, `maxY..minY` top-to-bottom.
@@ -391,13 +682,17 @@ export function renderHeatmapToCanvas(
   layer: HeatmapLayerId,
   options?: RenderHeatmapOptions,
 ): RenderHeatmapResult {
+  if (!canvas || typeof canvas.getContext !== 'function') {
+    return { renderedCells: 0, nonZeroCells: 0, peak: 0 };
+  }
   const ctx = canvas.getContext('2d') as CanvasContext2DLike | null;
   if (!ctx) {
     return { renderedCells: 0, nonZeroCells: 0, peak: 0 };
   }
 
-  const gridW = Math.max(1, Math.floor(heatmap.width || 32));
-  const gridH = Math.max(1, Math.floor(heatmap.height || 32));
+  const safeHeatmap = normalizeHeatmapData(heatmap);
+  const gridW = safeHeatmap.width;
+  const gridH = safeHeatmap.height;
   const cw = Math.max(1, canvas.width || 256);
   const ch = Math.max(1, canvas.height || 256);
 
@@ -405,8 +700,8 @@ export function renderHeatmapToCanvas(
   ctx.fillStyle = options?.backgroundColor ?? '#0a1019';
   ctx.fillRect(0, 0, cw, ch);
 
-  const rawValues = heatmap.layers?.[layer] ?? [];
-  const peak = Math.max(0, Number(heatmap.peakValues?.[layer] ?? 0) || 0);
+  const rawValues = safeHeatmap.layers[layer] ?? [];
+  const peak = safeHeatmap.peakValues[layer] ?? 0;
   const cellValues: readonly number[] | Float32Array = options?.smooth
     ? smoothHeatmapGrid(rawValues, gridW, gridH)
     : rawValues;
@@ -481,8 +776,11 @@ export function renderHeatmapToCanvas(
  * when `total > 0` via largest-remainder rounding, or all `0` when `total === 0`.
  */
 export function computeHitZonePercentages(
-  hitZones: ClientHitZoneBreakdown,
+  hitZones: ClientHitZoneBreakdown | null | undefined,
 ): HitZonePercentages {
+  if (!hitZones || typeof hitZones !== 'object') {
+    return { head: 0, torso: 0, arm: 0, leg: 0, total: 0 };
+  }
   const head = Number.isFinite(hitZones.head) && hitZones.head > 0 ? Math.floor(hitZones.head) : 0;
   const torso = Number.isFinite(hitZones.torso) && hitZones.torso > 0 ? Math.floor(hitZones.torso) : 0;
   const arm = Number.isFinite(hitZones.arm) && hitZones.arm > 0 ? Math.floor(hitZones.arm) : 0;
@@ -578,38 +876,40 @@ function formatShortScore(match: ClientRecentMatchRecord): string {
  * Prefers server-supplied `match.discordRecap.markdown` with a clean factual fallback.
  */
 export function buildClipboardRecapText(match: ClientRecentMatchRecord): string {
-  const serverMd = match.discordRecap?.markdown?.trim();
+  const safeMatch = normalizeRecentMatchRecord(match);
+  if (!safeMatch) return '';
+  const serverMd = safeMatch.discordRecap?.markdown?.trim();
   if (serverMd) return serverMd;
 
-  const title = `DP3 Match Recap — ${match.mapTitle || match.mapName}`;
-  const scoreline = formatScoreline(match);
+  const title = `DP3 Match Recap — ${safeMatch.mapTitle || safeMatch.mapName}`;
+  const scoreline = formatScoreline(safeMatch);
   const winnerLabel =
-    match.winningTeam !== null
-      ? `${resolveTeamColorSafe(match, match.winningTeam).toUpperCase()} WINS`
+    safeMatch.winningTeam !== null
+      ? `${resolveTeamColorSafe(safeMatch, safeMatch.winningTeam).toUpperCase()} WINS`
       : 'DRAW';
-  const duration = formatMatchDuration(match.durationMs);
+  const duration = formatMatchDuration(safeMatch.durationMs);
   const lines: string[] = [
     `**${title}**`,
-    `${match.mode.toUpperCase()} · ${duration} · ${match.activeTeamCount}-Team | ${winnerLabel} (${scoreline})`,
+    `${safeMatch.mode.toUpperCase()} · ${duration} · ${safeMatch.activeTeamCount}-Team | ${winnerLabel} (${scoreline})`,
   ];
 
-  if (match.mvp) {
-    const mvpTeam = resolveTeamColorSafe(match, match.mvp.team).toUpperCase();
+  if (safeMatch.mvp) {
+    const mvpTeam = resolveTeamColorSafe(safeMatch, safeMatch.mvp.team).toUpperCase();
     lines.push(
-      `\n**Match MVP**\n${match.mvp.name} (${mvpTeam}) — ${match.mvp.kills}K · ${match.mvp.captures}C · ${match.mvp.accuracyPct.toFixed(1)}% acc · ${match.mvp.bestStreak} streak`,
+      `\n**Match MVP**\n${safeMatch.mvp.name} (${mvpTeam}) — ${safeMatch.mvp.kills}K · ${safeMatch.mvp.captures}C · ${safeMatch.mvp.accuracyPct.toFixed(1)}% acc · ${safeMatch.mvp.bestStreak} streak`,
     );
   }
 
   lines.push(
-    `\n**Match Totals**\n${match.totals.kills} elims · ${match.totals.captures} caps · ${match.totals.returns} returns · ${match.totals.shotsFired} shots (${match.totals.accuracyPct.toFixed(1)}% acc)`,
+    `\n**Match Totals**\n${safeMatch.totals.kills} elims · ${safeMatch.totals.captures} caps · ${safeMatch.totals.returns} returns · ${safeMatch.totals.shotsFired} shots (${safeMatch.totals.accuracyPct.toFixed(1)}% acc)`,
   );
 
-  if (match.players.length > 0) {
+  if (safeMatch.players.length > 0) {
     const topLines: string[] = [];
-    const cap = Math.min(5, match.players.length);
+    const cap = Math.min(5, safeMatch.players.length);
     for (let i = 0; i < cap; i++) {
-      const p = match.players[i];
-      const teamLabel = resolveTeamColorSafe(match, p.team).toUpperCase();
+      const p = safeMatch.players[i];
+      const teamLabel = resolveTeamColorSafe(safeMatch, p.team).toUpperCase();
       const fav = p.favoriteMarker
         ? MARKER_PROFILES[p.favoriteMarker]?.name ?? p.favoriteMarker
         : '—';
@@ -620,26 +920,29 @@ export function buildClipboardRecapText(match: ClientRecentMatchRecord): string 
     lines.push(`\n**Top Performers**\n${topLines.join('\n')}`);
   }
 
-  if (match.highlights.length > 0) {
+  if (safeMatch.highlights.length > 0) {
     const hlLines: string[] = [];
-    const cap = Math.min(6, match.highlights.length);
+    const cap = Math.min(6, safeMatch.highlights.length);
     for (let i = 0; i < cap; i++) {
-      const h = match.highlights[i];
-      const tStr = formatMatchDuration(Math.max(0, h.timestampMs - match.startedAtMs));
+      const h = safeMatch.highlights[i];
+      const tStr = formatMatchDuration(Math.max(0, h.timestampMs - safeMatch.startedAtMs));
       hlLines.push(`[${tStr}] ${h.label}: ${h.description}`);
     }
     lines.push(`\n**Highlights**\n${hlLines.join('\n')}`);
   }
 
-  const scrimPart = match.scrimSlug ? ` · Scrim /${match.scrimSlug}` : '';
+  const scrimPart = safeMatch.scrimSlug ? ` · Scrim /${safeMatch.scrimSlug}` : '';
   lines.push(
-    `\n_Match ${match.matchId}${scrimPart} · ${match.mapName} · ${match.roundsPlayed} rounds · 32x32 heatmap_`,
+    `\n_Match ${safeMatch.matchId}${scrimPart} · ${safeMatch.mapName} · ${safeMatch.roundsPlayed} rounds · 32x32 heatmap_`,
   );
   return lines.join('\n');
 }
 
 const MHC_DEFAULT_CSS = `
 .mhc-root {
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -726,12 +1029,14 @@ const MHC_DEFAULT_CSS = `
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 .mhc-map-title {
   margin: 0;
   font-size: 16px;
   font-weight: 800;
   color: #f8fafc;
+  overflow-wrap: anywhere;
 }
 .mhc-badges {
   display: flex;
@@ -767,6 +1072,7 @@ const MHC_DEFAULT_CSS = `
 .mhc-score-strip {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 4px 8px;
   border-radius: 8px;
@@ -804,7 +1110,9 @@ const MHC_DEFAULT_CSS = `
 }
 .mhc-canvas-wrap {
   width: 256px;
+  max-width: 100%;
   height: 256px;
+  aspect-ratio: 1 / 1;
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid rgba(148, 163, 184, 0.25);
@@ -812,8 +1120,8 @@ const MHC_DEFAULT_CSS = `
 }
 .mhc-canvas {
   display: block;
-  width: 256px;
-  height: 256px;
+  width: 100%;
+  height: 100%;
 }
 .mhc-heatmap-controls {
   display: flex;
@@ -944,9 +1252,47 @@ const MHC_DEFAULT_CSS = `
   color: #cbd5e1;
   min-width: 0;
 }
-@media (max-width: 720px) {
+@media (max-width: 1280px) {
+  .mhc-root {
+    padding: 12px 13px;
+    gap: 10px;
+  }
+  .mhc-body {
+    grid-template-columns: 232px minmax(0, 1fr);
+    gap: 12px;
+  }
+  .mhc-canvas-wrap {
+    width: 224px;
+    height: 224px;
+  }
+  .mhc-player-row {
+    grid-template-columns: minmax(76px, 1.15fr) 46px 44px minmax(60px, 1fr) 64px;
+    gap: 5px;
+    font-size: 10.5px;
+    padding: 4px 6px;
+  }
+}
+@media (max-width: 768px) {
+  .mhc-browser-bar {
+    flex-wrap: wrap;
+  }
+  .mhc-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
   .mhc-body {
     grid-template-columns: 1fr;
+  }
+  .mhc-canvas-wrap {
+    width: min(256px, 100%);
+    height: auto;
+    margin: 0 auto;
+  }
+  .mhc-player-row {
+    grid-template-columns: minmax(72px, 1.2fr) 44px 40px minmax(52px, 1fr);
+  }
+  .mhc-player-row > :nth-child(5) {
+    display: none;
   }
 }
 `;
@@ -975,6 +1321,7 @@ export class MatchHeatmapCardController {
   private readonly options: MatchHeatmapCardOptions;
   private readonly mode: MatchHeatmapCardMode;
   private readonly endpoint: string;
+  private readonly fetchTimeoutMs: number;
   private readonly maxPlayersShown: number;
 
   private layer: HeatmapLayerId;
@@ -988,6 +1335,9 @@ export class MatchHeatmapCardController {
   private rootEl: HTMLElement | null = null;
   private copyBtnEl: HTMLButtonElement | null = null;
   private copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeFetchAbort: AbortController | null = null;
+  private activeFetchTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeFetchSeq = 0;
   private readonly cleanups: (() => void)[] = [];
 
   constructor(host: HTMLElement | null, options: MatchHeatmapCardOptions = {}) {
@@ -997,6 +1347,10 @@ export class MatchHeatmapCardController {
     this.layer = options.initialLayer ?? 'eliminations';
     this.smooth = Boolean(options.smooth);
     this.endpoint = options.endpoint ?? '/api/matches/recent';
+    this.fetchTimeoutMs =
+      typeof options.fetchTimeoutMs === 'number' && Number.isFinite(options.fetchTimeoutMs)
+        ? Math.max(50, Math.round(options.fetchTimeoutMs))
+        : DEFAULT_FETCH_TIMEOUT_MS;
     this.maxPlayersShown = Math.max(1, Math.min(16, Math.round(options.maxPlayersShown ?? 8)));
 
     if (options.injectStyles !== false) {
@@ -1065,20 +1419,28 @@ export class MatchHeatmapCardController {
     this.renderDom();
   }
 
-  setMatches(records: readonly ClientRecentMatchRecord[]): void {
+  setMatches(records: readonly ClientRecentMatchRecord[] | unknown): void {
     if (this.destroyed) return;
     this.loading = false;
     this.error = null;
-    this.matches = Array.isArray(records) ? records.slice() : [];
+    const normalized: ClientRecentMatchRecord[] = [];
+    if (Array.isArray(records)) {
+      for (let i = 0; i < records.length; i++) {
+        const clean = normalizeRecentMatchRecord(records[i]);
+        if (clean) normalized.push(clean);
+      }
+    }
+    this.matches = normalized;
     this.selectedIndex = 0;
     this.renderDom();
   }
 
-  renderMatch(record: ClientRecentMatchRecord | null): void {
+  renderMatch(record: ClientRecentMatchRecord | null | unknown): void {
     if (this.destroyed) return;
     this.loading = false;
     this.error = null;
-    this.matches = record ? [record] : [];
+    const clean = record ? normalizeRecentMatchRecord(record) : null;
+    this.matches = clean ? [clean] : [];
     this.selectedIndex = 0;
     this.renderDom();
   }
@@ -1106,6 +1468,21 @@ export class MatchHeatmapCardController {
     return true;
   }
 
+  private cancelPendingFetch(): void {
+    if (this.activeFetchTimer !== null) {
+      clearTimeout(this.activeFetchTimer);
+      this.activeFetchTimer = null;
+    }
+    if (this.activeFetchAbort) {
+      try {
+        this.activeFetchAbort.abort();
+      } catch {
+        // Ignore abort errors in minimal environments
+      }
+      this.activeFetchAbort = null;
+    }
+  }
+
   async fetchRecentMatches(
     endpoint = this.endpoint,
     fetchImpl?: typeof fetch,
@@ -1119,13 +1496,39 @@ export class MatchHeatmapCardController {
       return [];
     }
 
+    this.cancelPendingFetch();
+    const seq = ++this.activeFetchSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.activeFetchAbort = controller;
+
     this.loading = true;
     this.error = null;
     this.renderDom();
 
+    let timedOut = false;
     try {
-      const resp = await fn(endpoint, { headers: { Accept: 'application/json' } });
-      if (this.destroyed) return [];
+      const fetchPromise = Promise.resolve().then(() =>
+        fn(endpoint, {
+          headers: { Accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {}),
+        }),
+      );
+      // Prevent late unhandled rejections if AbortController rejects after timeout wins the race
+      fetchPromise.catch(() => undefined);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        this.activeFetchTimer = setTimeout(() => {
+          timedOut = true;
+          try {
+            controller?.abort();
+          } catch {
+            // Ignore abort error
+          }
+          reject(new Error('Request timed out while loading recent matches.'));
+        }, this.fetchTimeoutMs);
+      });
+
+      const resp = await Promise.race([fetchPromise, timeoutPromise]);
+      if (this.destroyed || seq !== this.activeFetchSeq) return [];
       if (!resp || !resp.ok) {
         const statusCode = resp ? resp.status : 0;
         this.loading = false;
@@ -1134,22 +1537,53 @@ export class MatchHeatmapCardController {
         this.renderDom();
         return [];
       }
-      const data = (await resp.json()) as Partial<RecentMatchesApiResponse>;
-      if (this.destroyed) return [];
-      const list = Array.isArray(data?.matches) ? data.matches : [];
+
+      let data: Partial<RecentMatchesApiResponse> | null = null;
+      try {
+        data = (await resp.json()) as Partial<RecentMatchesApiResponse>;
+      } catch {
+        this.loading = false;
+        this.error = 'Invalid JSON received from recent matches endpoint.';
+        this.matches = [];
+        this.renderDom();
+        return [];
+      }
+
+      if (this.destroyed || seq !== this.activeFetchSeq) return [];
+      const normalized: ClientRecentMatchRecord[] = [];
+      if (data && Array.isArray(data.matches)) {
+        for (let i = 0; i < data.matches.length; i++) {
+          const clean = normalizeRecentMatchRecord(data.matches[i]);
+          if (clean) normalized.push(clean);
+        }
+      }
       this.loading = false;
       this.error = null;
-      this.matches = list.slice();
+      this.matches = normalized;
       this.selectedIndex = 0;
       this.renderDom();
       return this.matches.slice();
     } catch (err) {
-      if (this.destroyed) return [];
+      if (this.destroyed || seq !== this.activeFetchSeq) return [];
       this.loading = false;
-      this.error = err instanceof Error ? err.message : 'Failed to load recent matches.';
+      this.error = timedOut
+        ? 'Request timed out while loading recent matches.'
+        : err instanceof Error && err.message
+          ? err.message
+          : 'Failed to load recent matches.';
       this.matches = [];
       this.renderDom();
       return [];
+    } finally {
+      if (seq === this.activeFetchSeq) {
+        if (this.activeFetchTimer !== null) {
+          clearTimeout(this.activeFetchTimer);
+          this.activeFetchTimer = null;
+        }
+        if (this.activeFetchAbort === controller) {
+          this.activeFetchAbort = null;
+        }
+      }
     }
   }
 
@@ -1546,6 +1980,8 @@ export class MatchHeatmapCardController {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.activeFetchSeq += 1;
+    this.cancelPendingFetch();
     this.clearListeners();
     if (this.copyResetTimer !== null) {
       clearTimeout(this.copyResetTimer);

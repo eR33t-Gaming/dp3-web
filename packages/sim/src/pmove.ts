@@ -42,6 +42,7 @@ export const PM_MIN_STEP_NORMAL = 0.7;
 const MASK_WATER = CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA;
 const STOP_EPSILON = 0.1;
 const PLAT_DIST_EPSILON = 0.03125; // Matches BspCollider CM_ClipBoxToBrush epsilon
+const STAND_GROW_Z = PLAYER_STAND_MAXS[2] - PLAYER_DUCK_MAXS[2]; // 28u vertical headroom needed to uncrouch
 const LADDER_PITCH_RAD = (15 * Math.PI) / 180;
 const WATERJUMP_MAX_TIME_SEC = 2.04; // Q2 pm_time = 255 * 8ms
 
@@ -91,9 +92,9 @@ const V_PRIMAL_V: Vec3 = [0, 0, 0];
 const V_SHRUNK_MINS: Vec3 = [0, 0, 0];
 const V_SHRUNK_MAXS: Vec3 = [0, 0, 0];
 const V_UNSTICK: Vec3 = [0, 0, 0];
-const PLANES_X = new Float32Array(5);
-const PLANES_Y = new Float32Array(5);
-const PLANES_Z = new Float32Array(5);
+const PLANES_X = new Float64Array(5);
+const PLANES_Y = new Float64Array(5);
+const PLANES_Z = new Float64Array(5);
 
 // Module-level scratch outputs for categorizePosition & plat traces (avoids tuple allocations)
 let catGroundSurfaceFlags = 0;
@@ -474,6 +475,13 @@ function clipVelocityInto(
   if (Math.abs(ox) < STOP_EPSILON) ox = 0;
   if (Math.abs(oy) < STOP_EPSILON) oy = 0;
   if (Math.abs(oz) < STOP_EPSILON) oz = 0;
+  // Ensure STOP_EPSILON snapping cannot leave velocity pointing slightly back into an angled plane
+  const postDot = ox * nx + oy * ny + oz * nz;
+  if (postDot < 0) {
+    ox -= nx * postDot;
+    oy -= ny * postDot;
+    oz -= nz * postDot;
+  }
   out[0] = ox;
   out[1] = oy;
   out[2] = oz;
@@ -537,15 +545,19 @@ function slideMove(
   plats: readonly PlatColliderBox[] | undefined,
 ): void {
   let numPlanes = 0;
+  let planeHits = 0;
   let timeLeft = dt;
   let hitSky = false;
   const initialZVel = velocity[2];
 
-  if (preservePrimalVel) {
-    V_PRIMAL_V[0] = velocity[0];
-    V_PRIMAL_V[1] = velocity[1];
-    V_PRIMAL_V[2] = velocity[2];
-  }
+  V_PRIMAL_V[0] = velocity[0];
+  V_PRIMAL_V[1] = velocity[1];
+  V_PRIMAL_V[2] = velocity[2];
+  const primalLenSq =
+    V_PRIMAL_V[0] * V_PRIMAL_V[0] +
+    V_PRIMAL_V[1] * V_PRIMAL_V[1] +
+    V_PRIMAL_V[2] * V_PRIMAL_V[2];
+  if (primalLenSq === 0) return;
 
   for (let bump = 0; bump < 4; bump++) {
     V_END[0] = origin[0] + velocity[0] * timeLeft;
@@ -581,13 +593,56 @@ function slideMove(
     }
 
     timeLeft -= timeLeft * tr.fraction;
+    planeHits++;
+
+    const nx = tr.planeNormal[0];
+    const ny = tr.planeNormal[1];
+    const nz = tr.planeNormal[2];
+
+    // Guard duplicate planes at fraction === 0 so float dust along a crease never fills PLANES and zeroes velocity
+    let dupPlane = false;
+    for (let k = 0; k < numPlanes; k++) {
+      if (nx * PLANES_X[k] + ny * PLANES_Y[k] + nz * PLANES_Z[k] > 0.999) {
+        dupPlane = true;
+        break;
+      }
+    }
+    if (dupPlane) {
+      if (numPlanes === 2) {
+        const p0x = PLANES_X[0],
+          p0y = PLANES_Y[0],
+          p0z = PLANES_Z[0];
+        const p1x = PLANES_X[1],
+          p1y = PLANES_Y[1],
+          p1z = PLANES_Z[1];
+        const denom = 1 + (p0x * p1x + p0y * p1y + p0z * p1z);
+        if (denom > 1e-4) {
+          const d0 = velocity[0] * p0x + velocity[1] * p0y + velocity[2] * p0z;
+          const d1 = velocity[0] * p1x + velocity[1] * p1y + velocity[2] * p1z;
+          const minD = d0 < d1 ? d0 : d1;
+          const need = (minD < 0 ? -minD : 0) + 0.01;
+          const s = need / denom;
+          velocity[0] += (p0x + p1x) * s;
+          velocity[1] += (p0y + p1y) * s;
+          velocity[2] += (p0z + p1z) * s;
+        }
+      } else {
+        const vn = velocity[0] * nx + velocity[1] * ny + velocity[2] * nz;
+        const push = (vn < 0 ? -vn : 0) + 0.01;
+        velocity[0] += nx * push;
+        velocity[1] += ny * push;
+        velocity[2] += nz * push;
+      }
+      continue;
+    }
+
     if (numPlanes >= 5) {
       velocity[0] = velocity[1] = velocity[2] = 0;
       break;
     }
-    PLANES_X[numPlanes] = tr.planeNormal[0];
-    PLANES_Y[numPlanes] = tr.planeNormal[1];
-    PLANES_Z[numPlanes] = tr.planeNormal[2];
+    PLANES_X[numPlanes] = nx;
+    PLANES_Y[numPlanes] = ny;
+    PLANES_Z[numPlanes] = nz;
     numPlanes++;
 
     let i = 0;
@@ -634,10 +689,61 @@ function slideMove(
       const dx = p0y * p1z - p0z * p1y;
       const dy = p0z * p1x - p0x * p1z;
       const dz = p0x * p1y - p0y * p1x;
-      const d = dx * velocity[0] + dy * velocity[1] + dz * velocity[2];
-      velocity[0] = dx * d;
-      velocity[1] = dy * d;
-      velocity[2] = dz * d;
+      const dirLenSq = dx * dx + dy * dy + dz * dz;
+      if (dirLenSq <= 1e-6) {
+        // Opposite pinch planes -> dead stop; nearly-parallel same-facing planes -> keep clipped velocity
+        if (p0x * p1x + p0y * p1y + p0z * p1z < 0) {
+          velocity[0] = velocity[1] = velocity[2] = 0;
+          break;
+        }
+      } else {
+        // Normalized crease projection preserves full smooth tangential speed on angled bunker lips/ramps
+        const d = (dx * velocity[0] + dy * velocity[1] + dz * velocity[2]) / dirLenSq;
+        velocity[0] = dx * d;
+        velocity[1] = dy * d;
+        velocity[2] = dz * d;
+
+        // Prevent crease reversal/oscillation against original velocity direction
+        if (
+          velocity[0] * V_PRIMAL_V[0] +
+            velocity[1] * V_PRIMAL_V[1] +
+            velocity[2] * V_PRIMAL_V[2] <=
+          0
+        ) {
+          velocity[0] = velocity[1] = velocity[2] = 0;
+          break;
+        }
+
+        // Clear tiny negative float dust against either crease plane so the next bump glides cleanly
+        const d0 = velocity[0] * p0x + velocity[1] * p0y + velocity[2] * p0z;
+        const d1 = velocity[0] * p1x + velocity[1] * p1y + velocity[2] * p1z;
+        if (d0 < 0 || d1 < 0) {
+          const denom = 1 + (p0x * p1x + p0y * p1y + p0z * p1z);
+          if (denom > 1e-4) {
+            const need = (d0 < d1 ? -d0 : -d1) + 1e-4;
+            const s = need / denom;
+            velocity[0] += (p0x + p1x) * s;
+            velocity[1] += (p0y + p1y) * s;
+            velocity[2] += (p0z + p1z) * s;
+          }
+        }
+      }
+    } else if (planeHits >= 2) {
+      // Multi-plane acute-corner rebound guard (prevents oscillation without halting single-plane slides)
+      const primalDot =
+        velocity[0] * V_PRIMAL_V[0] +
+        velocity[1] * V_PRIMAL_V[1] +
+        velocity[2] * V_PRIMAL_V[2];
+      if (primalDot < 0) {
+        const velLenSq =
+          velocity[0] * velocity[0] +
+          velocity[1] * velocity[1] +
+          velocity[2] * velocity[2];
+        if (primalDot * primalDot > 0.0001 * velLenSq * primalLenSq) {
+          velocity[0] = velocity[1] = velocity[2] = 0;
+          break;
+        }
+      }
     }
   }
 
@@ -693,6 +799,11 @@ function stepSlideMove(
   V_DOWN_V[1] = velocity[1];
   V_DOWN_V[2] = velocity[2];
 
+  if (!Number.isFinite(stepSize) || stepSize <= 0) {
+    state.stepDeltaZ = 0;
+    return;
+  }
+
   V_PROBE[0] = V_START_O[0];
   V_PROBE[1] = V_START_O[1];
   V_PROBE[2] = V_START_O[2] + stepSize;
@@ -706,7 +817,7 @@ function stepSlideMove(
     TR_A,
     plats,
   );
-  if (upTr.allsolid) {
+  if (upTr.allsolid || upTr.fraction <= 0) {
     state.stepDeltaZ = 0;
     return;
   }
@@ -798,7 +909,12 @@ function stepSlideMove(
   const downDistSq = (V_DOWN_O[0] - V_START_O[0]) ** 2 + (V_DOWN_O[1] - V_START_O[1]) ** 2;
   const upDistSq = (V_STEP_O[0] - V_START_O[0]) ** 2 + (V_STEP_O[1] - V_START_O[1]) ** 2;
 
-  if (downDistSq > upDistSq || !downTr.hit || downTr.planeNormal[2] < PM_MIN_STEP_NORMAL) {
+  if (
+    downTr.allsolid ||
+    downDistSq >= upDistSq ||
+    !downTr.hit ||
+    downTr.planeNormal[2] < PM_MIN_STEP_NORMAL
+  ) {
     origin[0] = V_DOWN_O[0];
     origin[1] = V_DOWN_O[1];
     origin[2] = V_DOWN_O[2];
@@ -810,58 +926,79 @@ function stepSlideMove(
   }
 
   const stepDiff = V_STEP_O[2] - V_DOWN_O[2];
-  state.stepDeltaZ = stepDiff > 0.01 ? stepDiff : 0;
+  if (stepDiff > 0.5 && stepDiff <= stepSize + PLAT_DIST_EPSILON) {
+    state.stepDeltaZ = stepDiff > stepSize ? stepSize : stepDiff;
+  } else {
+    state.stepDeltaZ = 0;
+  }
 
   origin[0] = V_STEP_O[0];
   origin[1] = V_STEP_O[1];
   origin[2] = V_STEP_O[2];
   velocity[0] = V_STEP_V[0];
   velocity[1] = V_STEP_V[1];
-  velocity[2] = V_DOWN_V[2];
+  // Preserve upward Z for stair double-jumps & ramp launches; clear stale downward velocity when landing onto a step
+  velocity[2] = !isWaterJump && downTr.fraction < 1 && V_DOWN_V[2] < 0 ? 0 : V_DOWN_V[2];
+}
+
+function canUncrouchAt(
+  collider: BspCollider,
+  origin: Vec3,
+  plats: readonly PlatColliderBox[] | undefined,
+): boolean {
+  // 1. Full standing hull occupancy check against BOTH BSP and dynamic plats/doors/breakables
+  const standCheck = traceWithPlatsInto(
+    collider,
+    PLAYER_MINS,
+    PLAYER_STAND_MAXS,
+    origin,
+    origin,
+    MASK_PLAYERSOLID,
+    TR_A,
+    plats,
+  );
+  if (standCheck.allsolid || standCheck.startsolid || standCheck.hit) {
+    return false;
+  }
+
+  // 2. Swept headroom clearance check (+28u from ducked top to standing top) catches flush-tangent
+  //    dynamic plat/door undersides and thin overhead beams/bunker lips within DIST_EPSILON.
+  V_PROBE[0] = origin[0];
+  V_PROBE[1] = origin[1];
+  V_PROBE[2] = origin[2] + STAND_GROW_Z;
+  const headCheck = traceWithPlatsInto(
+    collider,
+    PLAYER_MINS,
+    PLAYER_DUCK_MAXS,
+    origin,
+    V_PROBE,
+    MASK_PLAYERSOLID,
+    TR_B,
+    plats,
+  );
+  return !headCheck.allsolid && !headCheck.startsolid && headCheck.fraction === 1;
 }
 
 function checkDuck(
   collider: BspCollider,
   state: PmoveState,
-  input: PmoveInput,
+  inCrouch: boolean,
   cfg: Readonly<PmoveConfig>,
   plats: readonly PlatColliderBox[] | undefined,
 ): Vec3 {
   if (cfg.allowAirDuck) {
-    if (input.crouch) {
+    if (inCrouch) {
       state.ducked = true;
-    } else if (state.ducked) {
-      const standCheck = traceWithPlatsInto(
-        collider,
-        PLAYER_MINS,
-        PLAYER_STAND_MAXS,
-        state.origin,
-        state.origin,
-        MASK_PLAYERSOLID,
-        TR_A,
-        plats,
-      );
-      if (!standCheck.allsolid && !standCheck.startsolid) {
-        state.ducked = false;
-      }
+    } else if (state.ducked && canUncrouchAt(collider, state.origin, plats)) {
+      state.ducked = false;
     }
   } else {
     // Authentic Q2/DP2 PM_CheckDuck: ground-only ducking (blocked on rampslide),
     // keeping |vz| <= 150 tolerance so stairs/slopes do not flicker-stand.
-    if (input.crouch && state.onGround && !state.rampSliding) {
+    if (inCrouch && state.onGround && !state.rampSliding) {
       state.ducked = true;
-    } else if (state.ducked && (!input.crouch || Math.abs(state.velocity[2]) > 150)) {
-      const standCheck = traceWithPlatsInto(
-        collider,
-        PLAYER_MINS,
-        PLAYER_STAND_MAXS,
-        state.origin,
-        state.origin,
-        MASK_PLAYERSOLID,
-        TR_A,
-        plats,
-      );
-      if (!standCheck.allsolid && !standCheck.startsolid) {
+    } else if (state.ducked && (!inCrouch || Math.abs(state.velocity[2]) > 150)) {
+      if (canUncrouchAt(collider, state.origin, plats)) {
         state.ducked = false;
       }
     }
@@ -874,7 +1011,8 @@ function checkDuck(
 function categorizePosition(
   collider: BspCollider,
   state: PmoveState,
-  input: PmoveInput,
+  inForward: number,
+  inRight: number,
   maxs: Vec3,
   flatFwdX: number,
   flatFwdY: number,
@@ -913,8 +1051,8 @@ function categorizePosition(
       cfg.ledgeJumpProbe &&
       (!tr.hit || (tr.planeNormal[2] < PM_MIN_STEP_NORMAL && !tr.startsolid))
     ) {
-      const inX = flatFwdX * input.forward + rightX * input.right;
-      const inY = flatFwdY * input.forward + rightY * input.right;
+      const inX = flatFwdX * inForward + rightX * inRight;
+      const inY = flatFwdY * inForward + rightY * inRight;
       const inLen = Math.hypot(inX, inY);
       if (inLen > 0.001) {
         const dirX = inX / inLen;
@@ -1061,7 +1199,9 @@ function categorizePosition(
 
 function applyFriction(
   state: PmoveState,
-  input: PmoveInput,
+  inForward: number,
+  inRight: number,
+  inCrouch: boolean,
   cfg: Readonly<PmoveConfig>,
   flatFwdX: number,
   flatFwdY: number,
@@ -1090,13 +1230,21 @@ function applyFriction(
     onLadder
   ) {
     let friction = PM_FRICTION;
-    // DP2 jitmove crouch-slide: uses active input.crouch + cfg.crouchSlideFriction
-    if (state.onGround && input.crouch && cfg.crouchSlideFriction > 0) {
+    // DP2 jitmove crouch-slide: uses active crouch input + cfg.crouchSlideFriction (dry ground only)
+    if (
+      state.onGround &&
+      !state.rampSliding &&
+      !onLadder &&
+      waterLevel < 2 &&
+      (groundSurfaceFlags & SURF_SLICK) === 0 &&
+      inCrouch &&
+      cfg.crouchSlideFriction > 0
+    ) {
       const speed2d = Math.hypot(vx, vy);
       if (speed2d > PM_CROUCHSLIDE_STOPSPEED) {
-        const slideWishX = flatFwdX * input.forward + rightX * input.right;
-        const slideWishY = flatFwdY * input.forward + rightY * input.right;
-        if ((vx * slideWishX + vy * slideWishY) / speed > 0.001) {
+        const slideWishX = flatFwdX * inForward + rightX * inRight;
+        const slideWishY = flatFwdY * inForward + rightY * inRight;
+        if ((vx * slideWishX + vy * slideWishY) / speed2d > 0.001) {
           friction = cfg.crouchSlideFriction;
           state.crouchSliding = true;
         }
@@ -1131,26 +1279,53 @@ export function stepPmove(
   cfg: Readonly<PmoveConfig> = PHYSICS_PRESETS.q2_plus_arena,
   plats?: readonly PlatColliderBox[],
 ): void {
+  // Sanitize state against any non-finite inputs/corruption with zero heap allocations
+  if (!Number.isFinite(state.origin[0])) state.origin[0] = 0;
+  if (!Number.isFinite(state.origin[1])) state.origin[1] = 0;
+  if (!Number.isFinite(state.origin[2])) state.origin[2] = 0;
+  if (!Number.isFinite(state.velocity[0])) state.velocity[0] = 0;
+  if (!Number.isFinite(state.velocity[1])) state.velocity[1] = 0;
+  if (!Number.isFinite(state.velocity[2])) state.velocity[2] = 0;
+  if (!Number.isFinite(state.eyeHeight)) {
+    state.eyeHeight = state.ducked ? DUCK_EYE_Z : STAND_EYE_Z;
+  }
+
   state.stepDeltaZ = 0;
-  if (dt <= 0) {
-    state.waterLevel = state.waterLevel ?? 0;
-    state.waterJumpTime = state.waterJumpTime ?? 0;
+  if (!Number.isFinite(dt) || dt <= 0) {
+    state.waterLevel = Number.isFinite(state.waterLevel) ? state.waterLevel! : 0;
+    state.waterJumpTime =
+      Number.isFinite(state.waterJumpTime) && state.waterJumpTime! > 0 ? state.waterJumpTime! : 0;
     return;
   }
 
+  const safeOriginX = state.origin[0];
+  const safeOriginY = state.origin[1];
+  const safeOriginZ = state.origin[2];
+
+  // Sanitize all PmoveInput scalars (guards NaN / Infinity / out-of-range axes with zero allocs)
+  const rawFwd = input.forward;
+  const rawRight = input.right;
+  const inForward = Number.isFinite(rawFwd) ? (rawFwd < -1 ? -1 : rawFwd > 1 ? 1 : rawFwd) : 0;
+  const inRight = Number.isFinite(rawRight) ? (rawRight < -1 ? -1 : rawRight > 1 ? 1 : rawRight) : 0;
+  const inYaw = Number.isFinite(input.yaw) ? input.yaw : 0;
+  const inPitch = Number.isFinite(input.pitch) ? input.pitch : 0;
+  const inJump = Boolean(input.jump);
+  const inCrouch = Boolean(input.crouch);
+
   const activePlats = plats && plats.length > 0 ? plats : undefined;
 
-  const flatFwdX = Math.cos(input.yaw);
-  const flatFwdY = Math.sin(input.yaw);
+  const flatFwdX = Math.cos(inYaw);
+  const flatFwdY = Math.sin(inYaw);
   const rightX = flatFwdY;
   const rightY = -flatFwdX;
-  const cosP = Math.cos(input.pitch);
-  const sinP = Math.sin(input.pitch);
+  const cosP = Math.cos(inPitch);
+  const sinP = Math.sin(inPitch);
   const fwd3X = flatFwdX * cosP;
   const fwd3Y = flatFwdY * cosP;
   const fwd3Z = sinP;
 
-  catWaterJumpTime = state.waterJumpTime ?? 0;
+  catWaterJumpTime =
+    Number.isFinite(state.waterJumpTime) && state.waterJumpTime! > 0 ? state.waterJumpTime! : 0;
 
   // 0. Ensure moving dynamic boxes (doors/plats) never leave a player snagged startsolid
   if (activePlats) {
@@ -1163,11 +1338,12 @@ export function stepPmove(
   }
 
   // 1. Initial duck hull + first position categorization (ground, ramp, water)
-  let maxs = checkDuck(collider, state, input, cfg, activePlats);
+  let maxs = checkDuck(collider, state, inCrouch, cfg, activePlats);
   categorizePosition(
     collider,
     state,
-    input,
+    inForward,
+    inRight,
     maxs,
     flatFwdX,
     flatFwdY,
@@ -1178,7 +1354,8 @@ export function stepPmove(
   );
 
   // Re-evaluate duck against freshly categorized ground/rampslide state
-  maxs = checkDuck(collider, state, input, cfg, activePlats);
+  maxs = checkDuck(collider, state, inCrouch, cfg, activePlats);
+  const wasOnGroundBeforeMove = state.onGround;
 
   // 2. Special movement checks: 1u ladder probe + DP2 b15 jitwaterjump 2-probe ledge climb
   let onLadder = false;
@@ -1253,7 +1430,7 @@ export function stepPmove(
     }
   } else {
     // Check jump / water swim-up
-    if (!input.jump) {
+    if (!inJump) {
       state.jumpHeld = false;
     } else if (!state.jumpHeld) {
       if (catWaterLevel >= 2) {
@@ -1293,7 +1470,9 @@ export function stepPmove(
     const waterLevel = catWaterLevel;
     applyFriction(
       state,
-      input,
+      inForward,
+      inRight,
+      inCrouch,
       cfg,
       flatFwdX,
       flatFwdY,
@@ -1307,21 +1486,21 @@ export function stepPmove(
 
     if (waterLevel >= 2) {
       // PM_WaterMove: 3D swimming with gentle sink drift when idle
-      let wishX = (fwd3X * input.forward + rightX * input.right) * PM_MAXSPEED;
-      let wishY = (fwd3Y * input.forward + rightY * input.right) * PM_MAXSPEED;
-      let wishZ = fwd3Z * input.forward * PM_MAXSPEED;
-      const upMove = input.jump ? PM_MAXSPEED : input.crouch ? -PM_MAXSPEED : 0;
-      if (input.forward === 0 && input.right === 0 && upMove === 0) {
+      let wishX = (fwd3X * inForward + rightX * inRight) * PM_MAXSPEED;
+      let wishY = (fwd3Y * inForward + rightY * inRight) * PM_MAXSPEED;
+      let wishZ = fwd3Z * inForward * PM_MAXSPEED;
+      const upMove = inJump ? PM_MAXSPEED : inCrouch ? -PM_MAXSPEED : 0;
+      if (inForward === 0 && inRight === 0 && upMove === 0) {
         wishZ -= 60;
       } else {
         wishZ += upMove;
       }
 
       if (onLadder && Math.abs(state.velocity[2]) <= 200) {
-        if (input.pitch >= LADDER_PITCH_RAD && input.forward > 0) wishZ = 200;
-        else if (input.pitch <= -LADDER_PITCH_RAD && input.forward > 0) wishZ = -200;
-        else if (input.jump) wishZ = 200;
-        else if (input.crouch) wishZ = -200;
+        if (inPitch >= LADDER_PITCH_RAD && inForward > 0) wishZ = 200;
+        else if (inPitch <= -LADDER_PITCH_RAD && inForward > 0) wishZ = -200;
+        else if (inJump) wishZ = 200;
+        else if (inCrouch) wishZ = -200;
         else wishZ = 0;
 
         if (!state.onGround) {
@@ -1344,15 +1523,15 @@ export function stepPmove(
     } else if (onLadder) {
       // Ladder climb: ±25 horizontal clamp ONLY when airborne, Q2 gravity decay when idle
       const maxSpeed = state.ducked ? PM_DUCKSPEED : PM_MAXSPEED;
-      let wishX = (flatFwdX * input.forward + rightX * input.right) * maxSpeed;
-      let wishY = (flatFwdY * input.forward + rightY * input.right) * maxSpeed;
+      let wishX = (flatFwdX * inForward + rightX * inRight) * maxSpeed;
+      let wishY = (flatFwdY * inForward + rightY * inRight) * maxSpeed;
       let wishZ = 0;
 
       if (Math.abs(state.velocity[2]) <= 200) {
-        if (input.pitch >= LADDER_PITCH_RAD && input.forward > 0) wishZ = 200;
-        else if (input.pitch <= -LADDER_PITCH_RAD && input.forward > 0) wishZ = -200;
-        else if (input.jump) wishZ = 200;
-        else if (input.crouch) wishZ = -200;
+        if (inPitch >= LADDER_PITCH_RAD && inForward > 0) wishZ = 200;
+        else if (inPitch <= -LADDER_PITCH_RAD && inForward > 0) wishZ = -200;
+        else if (inJump) wishZ = 200;
+        else if (inCrouch) wishZ = -200;
         else wishZ = 0;
 
         if (!state.onGround) {
@@ -1382,12 +1561,16 @@ export function stepPmove(
       stepSlideMove(collider, state, maxs, dt, PM_STEPSIZE, cfg, false, activePlats);
     } else if (state.onGround) {
       const maxSpeed = state.ducked ? PM_DUCKSPEED : PM_MAXSPEED;
-      const wishX = (flatFwdX * input.forward + rightX * input.right) * maxSpeed;
-      const wishY = (flatFwdY * input.forward + rightY * input.right) * maxSpeed;
+      const wishX = (flatFwdX * inForward + rightX * inRight) * maxSpeed;
+      const wishY = (flatFwdY * inForward + rightY * inRight) * maxSpeed;
       const rawLen = Math.hypot(wishX, wishY);
       const wishSpeed = rawLen > maxSpeed ? maxSpeed : rawLen;
       const wx = rawLen > 0.0001 ? wishX / rawLen : 0;
       const wy = rawLen > 0.0001 ? wishY / rawLen : 0;
+      const slideStep =
+        Number.isFinite(cfg.crouchSlideStepSize) && cfg.crouchSlideStepSize >= 0
+          ? cfg.crouchSlideStepSize
+          : PM_STEPSIZE;
 
       if (cfg.oldSlopePhysics || state.jumpHeld) {
         // Authentic Q2 / oldmovephysics 1 (plus DP2 jumpHeld escape hatch):
@@ -1396,7 +1579,7 @@ export function stepPmove(
         accelerate(state.velocity, wx, wy, 0, wishSpeed, PM_ACCELERATE, dt);
         state.velocity[2] = 0;
         if (state.velocity[0] !== 0 || state.velocity[1] !== 0) {
-          const stepSize = state.crouchSliding ? cfg.crouchSlideStepSize : PM_STEPSIZE;
+          const stepSize = state.crouchSliding ? slideStep : PM_STEPSIZE;
           stepSlideMove(collider, state, maxs, dt, stepSize, cfg, false, activePlats);
         }
       } else {
@@ -1414,7 +1597,9 @@ export function stepPmove(
             state.rampSliding = false;
             applyFriction(
               state,
-              input,
+              inForward,
+              inRight,
+              inCrouch,
               cfg,
               flatFwdX,
               flatFwdY,
@@ -1430,15 +1615,15 @@ export function stepPmove(
         state.velocity[2] -= PM_GRAVITY * dt;
         accelerate(state.velocity, wx, wy, 0, wishSpeed, accel, dt);
         if (state.velocity[0] !== 0 || state.velocity[1] !== 0 || state.velocity[2] !== 0) {
-          const stepSize = state.crouchSliding ? cfg.crouchSlideStepSize : PM_STEPSIZE;
+          const stepSize = state.crouchSliding ? slideStep : PM_STEPSIZE;
           stepSlideMove(collider, state, maxs, dt, stepSize, cfg, false, activePlats);
         }
       }
     } else {
       // Airborne movement: authentic Q2 PM_Accelerate(cfg.airAccel) or QW airAccelerate
       const maxSpeed = state.ducked ? PM_DUCKSPEED : PM_MAXSPEED;
-      const wishX = (flatFwdX * input.forward + rightX * input.right) * maxSpeed;
-      const wishY = (flatFwdY * input.forward + rightY * input.right) * maxSpeed;
+      const wishX = (flatFwdX * inForward + rightX * inRight) * maxSpeed;
+      const wishY = (flatFwdY * inForward + rightY * inRight) * maxSpeed;
       const rawLen = Math.hypot(wishX, wishY);
       const wishSpeed = rawLen > maxSpeed ? maxSpeed : rawLen;
       const wx = rawLen > 0.0001 ? wishX / rawLen : 0;
@@ -1467,7 +1652,8 @@ export function stepPmove(
   categorizePosition(
     collider,
     state,
-    input,
+    inForward,
+    inRight,
     maxs,
     flatFwdX,
     flatFwdY,
@@ -1476,5 +1662,49 @@ export function stepPmove(
     cfg,
     activePlats,
   );
+
+  // Reconcile duck/uncrouch against final post-move origin & ground state (low-ceiling safe, 0-tick landing duck)
+  const prevDuckedPost = state.ducked;
+  checkDuck(collider, state, inCrouch, cfg, activePlats);
+  if (state.ducked !== prevDuckedPost && catWaterLevel >= 2) {
+    V_PROBE[0] = state.origin[0];
+    V_PROBE[1] = state.origin[1];
+    V_PROBE[2] = state.origin[2] + state.eyeHeight;
+    catWaterLevel = (collider.pointContents(V_PROBE) & MASK_WATER) !== 0 ? 3 : 2;
+    state.waterLevel = catWaterLevel;
+  }
+
+  // Keep crouchSliding cleanly synchronized on landing entry, ledge exit, wall stop, or threshold decay
+  if (
+    !state.onGround ||
+    state.rampSliding ||
+    !inCrouch ||
+    !state.ducked ||
+    onLadder ||
+    catWaterLevel >= 2 ||
+    cfg.crouchSlideFriction <= 0 ||
+    (catGroundSurfaceFlags & SURF_SLICK) !== 0
+  ) {
+    state.crouchSliding = false;
+  } else {
+    const postSpeed2d = Math.hypot(state.velocity[0], state.velocity[1]);
+    if (postSpeed2d <= PM_CROUCHSLIDE_STOPSPEED) {
+      state.crouchSliding = false;
+    } else if (!wasOnGroundBeforeMove) {
+      const slideWishX = flatFwdX * inForward + rightX * inRight;
+      const slideWishY = flatFwdY * inForward + rightY * inRight;
+      if ((state.velocity[0] * slideWishX + state.velocity[1] * slideWishY) / postSpeed2d > 0.001) {
+        state.crouchSliding = true;
+      }
+    }
+  }
+
+  // Post-step finite invariant: pmove can NEVER emit NaN/Infinity origin or velocity
+  if (!Number.isFinite(state.origin[0])) state.origin[0] = safeOriginX;
+  if (!Number.isFinite(state.origin[1])) state.origin[1] = safeOriginY;
+  if (!Number.isFinite(state.origin[2])) state.origin[2] = safeOriginZ;
+  if (!Number.isFinite(state.velocity[0])) state.velocity[0] = 0;
+  if (!Number.isFinite(state.velocity[1])) state.velocity[1] = 0;
+  if (!Number.isFinite(state.velocity[2])) state.velocity[2] = 0;
   state.waterJumpTime = catWaterJumpTime;
 }

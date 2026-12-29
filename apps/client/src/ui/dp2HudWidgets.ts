@@ -206,7 +206,14 @@ export function computeTeamAliveCounts(
 
   for (let i = 0; i < players.length; i++) {
     const p = players[i];
-    if (p.isSpectator || p.spectateMode === 'chase' || p.spectateMode === 'free') continue;
+    if (
+      p.isSpectator ||
+      p.spectateMode === 'chase' ||
+      p.spectateMode === 'free' ||
+      p.spectateMode === 'auto'
+    ) {
+      continue;
+    }
     const idx = p.team - 1;
     if (idx < 0 || idx >= teamCount) continue;
     out[idx].total++;
@@ -418,14 +425,83 @@ export class Dp2HudWidgets {
       return;
     }
 
-    const counts = computeTeamAliveCounts(players, teamColors, activeTeamCount, aliveCounts);
-    let digest = `${counts.length}|`;
-    for (let i = 0; i < counts.length; i++) {
-      const c = counts[i];
-      digest += `${c.team}:${c.color}:${c.alive}/${c.total},`;
+    // Zero-allocation fast-path digest before constructing summary objects on steady-state ticks
+    let detectedFour = activeTeamCount === 4;
+    if (!activeTeamCount) {
+      if (aliveCounts && (aliveCounts[3] !== undefined || aliveCounts[4] !== undefined)) {
+        detectedFour = true;
+      } else {
+        for (let i = 0; i < players.length; i++) {
+          if (players[i].team === 3 || players[i].team === 4) {
+            detectedFour = true;
+            break;
+          }
+        }
+      }
     }
+    const teamCount: 2 | 4 = detectedFour ? 4 : 2;
+    let a1 = 0;
+    let t1 = 0;
+    let a2 = 0;
+    let t2 = 0;
+    let a3 = 0;
+    let t3 = 0;
+    let a4 = 0;
+    let t4 = 0;
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (
+        p.isSpectator ||
+        p.spectateMode === 'chase' ||
+        p.spectateMode === 'free' ||
+        p.spectateMode === 'auto'
+      ) {
+        continue;
+      }
+      if (p.team === 1) {
+        t1++;
+        if (p.alive) a1++;
+      } else if (p.team === 2) {
+        t2++;
+        if (p.alive) a2++;
+      } else if (teamCount === 4 && p.team === 3) {
+        t3++;
+        if (p.alive) a3++;
+      } else if (teamCount === 4 && p.team === 4) {
+        t4++;
+        if (p.alive) a4++;
+      }
+    }
+    if (aliveCounts) {
+      if (typeof aliveCounts[1] === 'number' && Number.isFinite(aliveCounts[1])) {
+        a1 = Math.max(0, Math.round(aliveCounts[1]));
+        if (t1 < a1) t1 = a1;
+      }
+      if (typeof aliveCounts[2] === 'number' && Number.isFinite(aliveCounts[2])) {
+        a2 = Math.max(0, Math.round(aliveCounts[2]));
+        if (t2 < a2) t2 = a2;
+      }
+      if (teamCount === 4 && typeof aliveCounts[3] === 'number' && Number.isFinite(aliveCounts[3])) {
+        a3 = Math.max(0, Math.round(aliveCounts[3]));
+        if (t3 < a3) t3 = a3;
+      }
+      if (teamCount === 4 && typeof aliveCounts[4] === 'number' && Number.isFinite(aliveCounts[4])) {
+        a4 = Math.max(0, Math.round(aliveCounts[4]));
+        if (t4 < a4) t4 = a4;
+      }
+    }
+    const c1 = teamColors?.[1] ?? DEFAULT_TEAM_COLOR_BY_ID[1];
+    const c2 = teamColors?.[2] ?? DEFAULT_TEAM_COLOR_BY_ID[2];
+    const c3 = teamColors?.[3] ?? DEFAULT_TEAM_COLOR_BY_ID[3];
+    const c4 = teamColors?.[4] ?? DEFAULT_TEAM_COLOR_BY_ID[4];
+    const digest =
+      teamCount === 4
+        ? `4|1:${c1}:${a1}/${t1},2:${c2}:${a2}/${t2},3:${c3}:${a3}/${t3},4:${c4}:${a4}/${t4},`
+        : `2|1:${c1}:${a1}/${t1},2:${c2}:${a2}/${t2},`;
     if (digest === this.lastAliveDigest) return;
     this.lastAliveDigest = digest;
+
+    const counts = computeTeamAliveCounts(players, teamColors, activeTeamCount, aliveCounts);
 
     this.aliveCountersEl.classList.remove('hidden');
     this.aliveCountersEl.textContent = '';

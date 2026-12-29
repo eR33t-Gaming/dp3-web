@@ -228,6 +228,8 @@ const SAFE_MODELS_ASSET_RE =
   /^models\/[A-Za-z0-9._/-]+\.(md3|md2|iqm|skm|skp|png|jpg|jpeg|tga|pcx|webp)$/i;
 const SAFE_DEMO_ASSET_RE = /^demos\/[A-Za-z0-9][A-Za-z0-9._-]*\.(dm2|dp3demo)$/i;
 export const SAFE_WORLD_SOUND_ASSET_RE = /^sound\/world\/[A-Za-z0-9][A-Za-z0-9._-]*\.wav$/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ENCODED_ESCAPE_RE = /%[0-9a-f]{2}/i;
 const REEL_PREFIX_RE = /^reel(\d+)/i;
 
 const DEMO_TOKEN_DISPLAY: Record<string, string> = {
@@ -254,6 +256,7 @@ function formatDemoToken(token: string): string {
  * exact `id` and `filename` (e.g. `reel1_dop_vs_er33t_m1.dm2` -> `Reel 1: dOp vs eR33t (M1)`).
  */
 export function formatDemoDisplayName(filename: string): string {
+  if (typeof filename !== 'string' || !filename) return '';
   const ext = path.extname(filename);
   const stem = ext ? filename.slice(0, -ext.length) : filename;
 
@@ -386,6 +389,7 @@ export class MapRepository {
   readonly pballDir: string | null;
   private readonly cache = new Map<string, BspMapData>();
   private catalogCache: VaultMapCatalogEntry[] | null = null;
+  private worldSoundsCache: string[] | null = null;
 
   constructor(explicitDir?: string) {
     const candidates = explicitDir ? [explicitDir, ...DEFAULT_PBALL_CANDIDATES] : DEFAULT_PBALL_CANDIDATES;
@@ -400,30 +404,41 @@ export class MapRepository {
   }
 
   getMap(mapName: string): BspMapData {
-    const safeName = mapName.replace(/[^a-zA-Z0-9_\-]/g, '');
-    const cached = this.cache.get(safeName);
+    const safeName = typeof mapName === 'string' ? mapName.replace(/[^a-zA-Z0-9_\-]/g, '') : '';
+    const resolvedKey = !safeName || safeName === 'builtin_speedball' || !this.pballDir ? 'builtin_speedball' : safeName;
+    const cached = this.cache.get(resolvedKey);
     if (cached) return cached;
 
-    if (safeName === 'builtin_speedball' || !this.pballDir) {
+    if (resolvedKey === 'builtin_speedball' || !this.pballDir) {
       const built = buildBuiltinSpeedballMap();
       this.cache.set('builtin_speedball', built);
       return built;
     }
 
-    const bspPath = path.join(this.pballDir, 'maps', `${safeName}.bsp`);
+    const bspPath = path.join(this.pballDir, 'maps', `${resolvedKey}.bsp`);
     if (!fs.existsSync(bspPath)) {
+      const existingBuiltin = this.cache.get('builtin_speedball');
+      if (existingBuiltin) return existingBuiltin;
       const built = buildBuiltinSpeedballMap();
       this.cache.set('builtin_speedball', built);
       return built;
     }
 
-    const bytes = new Uint8Array(fs.readFileSync(bspPath));
-    const entPath = this.entityOverlay(safeName);
-    const entText = entPath ? fs.readFileSync(entPath, 'latin1') : undefined;
+    try {
+      const bytes = new Uint8Array(fs.readFileSync(bspPath));
+      const entPath = this.entityOverlay(resolvedKey);
+      const entText = entPath ? fs.readFileSync(entPath, 'latin1') : undefined;
 
-    const parsed = parseBsp(bytes, safeName, entText);
-    this.cache.set(safeName, parsed);
-    return parsed;
+      const parsed = parseBsp(bytes, resolvedKey, entText);
+      this.cache.set(resolvedKey, parsed);
+      return parsed;
+    } catch {
+      const existingBuiltin = this.cache.get('builtin_speedball');
+      if (existingBuiltin) return existingBuiltin;
+      const built = buildBuiltinSpeedballMap();
+      this.cache.set('builtin_speedball', built);
+      return built;
+    }
   }
 
   private entityOverlay(name: string): string | null {
@@ -542,11 +557,21 @@ export class MapRepository {
 
   /**
    * Strictly resolves a single-segment `.dm2` / `.dp3demo` filename under `pball/demos/`.
-   * Blocks path separators, traversal (`..`), dotfiles (`.democache`), and non-demo extensions.
+   * Blocks path separators, traversal (`..`), double-encoded escapes, control chars,
+   * drive prefixes/colons, trailing dots/spaces, dotfiles (`.democache`), and non-demo extensions.
    */
   resolveDemoPath(filename: string): string | null {
     if (!filename || typeof filename !== 'string') return null;
-    if (filename.includes('/') || filename.includes('\\') || filename.includes('..') || filename.includes('\0')) {
+    if (
+      filename !== filename.trim() ||
+      CONTROL_CHAR_RE.test(filename) ||
+      filename.includes('/') ||
+      filename.includes('\\') ||
+      filename.includes('..') ||
+      filename.includes(':') ||
+      filename.includes('%') ||
+      filename.endsWith('.')
+    ) {
       return null;
     }
     if (!SAFE_DEMO_FILENAME_RE.test(filename)) return null;
@@ -556,15 +581,24 @@ export class MapRepository {
   /**
    * Strictly resolves an ambient map sound `.wav` under `pball/sound/world/`.
    * Accepts `'cricket.wav'`, `'world/cricket.wav'`, or `'sound/world/cricket.wav'`;
-   * rejects traversal (`..`), backslashes, subdirs, dotfiles, non-world paths, and non-`.wav` extensions.
+   * rejects traversal (`..`), double-encoded escapes, control chars, drive prefixes/colons,
+   * backslashes, trailing dots/spaces, subdirs, dotfiles, non-world paths, and non-`.wav` extensions.
    */
   resolveWorldSoundPath(fileOrRel: string): string | null {
     if (!fileOrRel || typeof fileOrRel !== 'string') return null;
-    const trimmed = fileOrRel.trim();
-    if (!trimmed || trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    if (
+      fileOrRel !== fileOrRel.trim() ||
+      CONTROL_CHAR_RE.test(fileOrRel) ||
+      fileOrRel.includes('..') ||
+      fileOrRel.includes('\\') ||
+      fileOrRel.includes(':') ||
+      fileOrRel.includes('%') ||
+      fileOrRel.endsWith('.')
+    ) {
       return null;
     }
-    const stripped = trimmed.replace(/^\/+/, '');
+    const stripped = fileOrRel.replace(/^\/+/, '');
+    if (!stripped) return null;
     let rel: string;
     if (/^sound\/world\//i.test(stripped)) {
       rel = `sound/world/${stripped.slice('sound/world/'.length)}`;
@@ -581,12 +615,17 @@ export class MapRepository {
 
   /**
    * Lists mounted ambient `.wav` filenames under `pball/sound/world/` in natural sorted order.
-   * Returns `[]` cleanly when unmounted or when `sound/world/` is absent.
+   * Cached per `MapRepository` instance (returns a defensive shallow copy so callers cannot mutate cache)
+   * and returns `[]` cleanly when unmounted or when `sound/world/` is absent.
    */
   listAvailableWorldSounds(): string[] {
+    if (this.worldSoundsCache) return this.worldSoundsCache.slice();
     if (!this.pballDir) return [];
     const worldDir = path.join(this.pballDir, 'sound', 'world');
-    if (!fs.existsSync(worldDir)) return [];
+    if (!fs.existsSync(worldDir)) {
+      this.worldSoundsCache = [];
+      return [];
+    }
 
     let dirents: fs.Dirent[];
     try {
@@ -603,19 +642,44 @@ export class MapRepository {
     }
 
     files.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
-    return files;
+    this.worldSoundsCache = files;
+    return files.slice();
   }
 
   resolveSafeAssetPath(relUrlPath: string): string | null {
     if (!this.pballDir || typeof relUrlPath !== 'string') return null;
+    if (
+      !relUrlPath ||
+      CONTROL_CHAR_RE.test(relUrlPath) ||
+      relUrlPath.includes('\\') ||
+      relUrlPath.includes(':')
+    ) {
+      return null;
+    }
     let decoded: string;
     try {
       decoded = decodeURIComponent(relUrlPath).replace(/^\/+/, '');
     } catch {
       return null;
     }
-    if (!decoded || decoded.includes('..') || decoded.includes('\\') || decoded.includes('\0')) return null;
-    if (decoded.split('/').some((seg) => seg.length === 0 || seg.startsWith('.'))) return null;
+    if (
+      !decoded ||
+      CONTROL_CHAR_RE.test(decoded) ||
+      ENCODED_ESCAPE_RE.test(decoded) ||
+      decoded.includes('..') ||
+      decoded.includes('\\') ||
+      decoded.includes(':') ||
+      decoded.includes('%')
+    ) {
+      return null;
+    }
+    const segments = decoded.split('/');
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (seg.length === 0 || seg.startsWith('.') || seg.endsWith('.') || seg !== seg.trim()) {
+        return null;
+      }
+    }
 
     // Strict read-only allowlist:
     // - Ambient world sounds (`sound/world/*.wav` — strictly single-segment WAV via SAFE_WORLD_SOUND_ASSET_RE)
@@ -637,7 +701,8 @@ export class MapRepository {
 
     const full = path.resolve(this.pballDir, decoded);
     const root = path.resolve(this.pballDir);
-    if (!full.startsWith(root + path.sep)) return null;
+    const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
+    if (!full.startsWith(rootWithSep)) return null;
     if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return null;
     return full;
   }

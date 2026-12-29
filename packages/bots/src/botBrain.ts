@@ -32,16 +32,23 @@ import {
   BunkerSnapOutput,
   BunkerSnapState,
   EscortGoalOutput,
+  FriendlySeparationOutput,
+  HumanAimSpreadOutput,
   OPENING_ROLLOUT_DURATION_MS,
+  OpenBurstState,
   RolloutTargetKind,
   StrafeRolloutOutput,
   assignDynamicTeamRoles,
   computeEscortGoalInto,
+  computeFriendlySeparationInto,
+  computeHumanAimSpreadInto,
+  computeHumanReactionMs,
   computeStrafeJumpRolloutInto,
   evaluateSuppressionEconomy,
   findRolloutPowerPickupInto,
   isScrimOrMatchStandDown,
   updateBunkerPeekAndSnapInto,
+  updateOpenBurstCadenceInto,
 } from './tacticalBehaviors.js';
 import {
   ModeRuntimeState,
@@ -147,6 +154,22 @@ const SCRATCH_PONG_SHOT: PongShotPlanOutput = {
   pushAlignment: -1,
   distToOrb: Infinity,
 };
+
+const SCRATCH_AIM_SPREAD: HumanAimSpreadOutput = {
+  yawAmplitude: 0.048,
+  pitchAmplitude: 0.032,
+  leadJitterScale: 1,
+};
+
+const SCRATCH_SEP_OUT: FriendlySeparationOutput = {
+  sepForward: 0,
+  sepRight: 0,
+  active: false,
+  neighborCount: 0,
+};
+
+const STUCK_WINDOW_MS = 800;
+const STUCK_DISP_MIN_U = 24;
 
 const EDGE_JUMP = 1;
 const EDGE_CROUCH = 2;
@@ -2180,10 +2203,13 @@ interface BotMemory {
   suppressAimOffsetY: number;
   wasSuppressing: boolean;
   snapState: BunkerSnapState;
+  openBurstState: OpenBurstState;
   muzzleClear: boolean;
   nextGrenadeTryMs: number;
   aimErrorYaw: number;
   aimErrorPitch: number;
+  aimTargetYawErr: number;
+  aimTargetPitchErr: number;
   nextJitterMs: number;
   // Movement / jitmove state
   strafeSign: number;
@@ -2192,7 +2218,7 @@ interface BotMemory {
   wasOnGround: boolean;
   slideUntilMs: number;
   slideCooldownMs: number;
-  // Stuck detection over 520ms window + jump-pad / func_plat / func_door / func_breakable tracking
+  // Stuck detection over 800ms window + crisp sidestep/jump/reroute recovery
   checkX: number;
   checkY: number;
   checkZ: number;
@@ -2200,6 +2226,7 @@ interface BotMemory {
   padFlightUntilMs: number;
   nextStuckCheckMs: number;
   stuckCount: number;
+  unstuckUntilMs: number;
   // Wave 2: CO2 noAir, dropped gear detour, sliding door pause, and breakable shattering
   wasNoAir: boolean;
   detourActive: boolean;
@@ -2400,10 +2427,17 @@ export class BotDirector {
           slideUntilMs: 0,
           slideCooldownMs: 0,
         },
+        openBurstState: {
+          shotsRemaining: 4,
+          pauseUntilMs: 0,
+          burstsCompleted: 0,
+        },
         muzzleClear: true,
         nextGrenadeTryMs: now + 3500 + (ord % 4) * 1400,
         aimErrorYaw: 0,
         aimErrorPitch: 0,
+        aimTargetYawErr: 0,
+        aimTargetPitchErr: 0,
         nextJitterMs: 0,
         strafeSign: initStrafeSign,
         nextStrafeFlipMs: now + 600,
@@ -2416,8 +2450,9 @@ export class BotDirector {
         checkZ: bot.pmove.origin[2],
         prevZ: bot.pmove.origin[2],
         padFlightUntilMs: 0,
-        nextStuckCheckMs: now + 350,
+        nextStuckCheckMs: now + STUCK_WINDOW_MS,
         stuckCount: 0,
+        unstuckUntilMs: 0,
         wasNoAir: false,
         detourActive: false,
         doorWaitStartMs: 0,
@@ -3171,8 +3206,11 @@ export class BotDirector {
           mem.suppressUntilMs = 0;
           mem.wasSuppressing = false;
           mem.snapState.phase = 'open';
+          mem.openBurstState.shotsRemaining = 4;
+          mem.openBurstState.pauseUntilMs = 0;
           mem.rolloutKind = 'none';
           mem.stuckCount = 0;
+          mem.unstuckUntilMs = 0;
           mem.padFlightUntilMs = 0;
           mem.doorWaitStartMs = 0;
           mem.breakTargetActive = false;
@@ -3182,7 +3220,7 @@ export class BotDirector {
           mem.checkY = bot.pmove.origin[1];
           mem.checkZ = bot.pmove.origin[2];
           mem.prevZ = bot.pmove.origin[2];
-          mem.nextStuckCheckMs = now + 520;
+          mem.nextStuckCheckMs = now + STUCK_WINDOW_MS;
         }
       }
       return;
@@ -3298,6 +3336,9 @@ export class BotDirector {
         mem.wasSuppressing = false;
         mem.snapState.phase = 'open';
         mem.snapState.peeksCompleted = 0;
+        mem.openBurstState.shotsRemaining = 4;
+        mem.openBurstState.pauseUntilMs = 0;
+        mem.openBurstState.burstsCompleted = 0;
         mem.rolloutKind = 'none';
         mem.priorityThreatId = null;
         mem.checkX = bot.pmove.origin[0];
@@ -3310,7 +3351,8 @@ export class BotDirector {
         mem.breakWaitStartMs = 0;
         mem.detourActive = false;
         mem.wasNoAir = false;
-        mem.nextStuckCheckMs = now + 350;
+        mem.unstuckUntilMs = 0;
+        mem.nextStuckCheckMs = now + STUCK_WINDOW_MS;
       }
 
       // Exact real-shot counter via SimPlayer.shotSeq (powers 2-4 ball snap ropes & 2-3 ball suppression!)
@@ -3429,6 +3471,8 @@ export class BotDirector {
           if (mem.targetId !== target.id) {
             mem.targetId = target.id;
             mem.firstSeenMs = now;
+            mem.openBurstState.shotsRemaining = 0;
+            mem.openBurstState.pauseUntilMs = 0;
             // Opportunistic crouch-slide into cover when spotting an enemy at sprint speed!
             const s2d = Math.hypot(bot.pmove.velocity[0], bot.pmove.velocity[1]);
             if (bot.pmove.onGround && s2d > 250 && bestRawDistSq < 780 * 780 && now >= mem.slideCooldownMs) {
@@ -3758,7 +3802,7 @@ export class BotDirector {
       const breakingDoorway = mem.breakTargetActive && now - mem.breakWaitStartMs < 1400;
 
       // -----------------------------------------------------------------------
-      // 3. Net-progress stuck detection & escape (jump-pad, func_plat, func_door & breakable aware!)
+      // 3. Upgraded 0.8s stuck-geometry detection & crisp sidestep/jump/reroute escape!
       // -----------------------------------------------------------------------
       const speed2d = Math.hypot(bot.pmove.velocity[0], bot.pmove.velocity[1]);
       if (now >= mem.nextStuckCheckMs) {
@@ -3767,30 +3811,51 @@ export class BotDirector {
         mem.checkX = bx;
         mem.checkY = by;
         mem.checkZ = bz;
-        mem.nextStuckCheckMs = now + 520;
+        mem.nextStuckCheckMs = now + STUCK_WINDOW_MS;
 
-        // Only count as stuck if we're trying to navigate (not holding cover, flying off jump pad, riding func_plat, or waiting on a sliding door / breaking glass)
+        // Only count as stuck when trying to navigate (not tucking in cover, riding plat/pad, or clearing door/glass)
         const distToGoal = Math.hypot(mem.goalX - bx, mem.goalY - by);
         const verticalTransit = isJumpPadAirborne || isRidingPlat || dispZ >= 20;
-        if (verticalTransit || pauseForDoor || breakingDoorway) {
+        const holdingBunkerDuel = target !== null && (mem.snapState.phase !== 'open' || mem.targetDistSq <= 420 * 420);
+        if (verticalTransit || pauseForDoor || breakingDoorway || holdingBunkerDuel) {
           if (isJumpPadAirborne || dispZ >= 28 || pauseForDoor || breakingDoorway) {
             mem.stuckCount = 0;
+            mem.unstuckUntilMs = 0;
           }
-        } else if (disp < 52 && distToGoal > 90 && !target) {
+        } else if (disp < STUCK_DISP_MIN_U && distToGoal > 72) {
           mem.stuckCount++;
           mem.strafeSign = -mem.strafeSign;
+          mem.unstuckUntilMs = now + 480;
+          // Immediate Stage 1 escape: skip wedged intermediate waypoint when possible
+          if (mem.stuckCount === 1 && mem.pathIdx + 1 < mem.pathLen) {
+            mem.pathIdx++;
+          }
           if (mem.stuckCount >= 2) {
-            if (bot.carryingFlagId) {
-              // NEVER abandon home base capture! Recompute fresh shortest path home & skip wedged node.
+            if (bot.carryingFlagId || wave6Kind === 'pong') {
+              // NEVER abandon home base capture or Pong orb! Recompute fresh shortest path & skip wedged node.
               SCRATCH_P0[0] = mem.goalX;
               SCRATCH_P0[1] = mem.goalY;
               SCRATCH_P0[2] = mem.goalZ;
               mem.pathLen = this.nav.findPathInto(bot.pmove.origin, SCRATCH_P0, mem.pathIds, mem.pathFlags, 99);
               mem.pathIdx = mem.pathLen > 1 ? 1 : 0;
             } else {
-              // Jump out to an alternate reachable midfield/flank node so we never wedge!
+              // Reroute cleanly via a nearby unobstructed ring node or alternate midfield lane!
+              const myNodeStuck = this.nav.nearestNode(bot.pmove.origin);
+              const myCompStuck = myNodeStuck >= 0 ? this.nav.componentId[myNodeStuck] : this.nav.mainComponent;
+              const sideAngle = moveYaw + mem.strafeSign * 1.35;
+              const ringIdx = this.nav.findCoverNodeInRing(
+                bx,
+                by,
+                bz,
+                120,
+                320,
+                Math.cos(sideAngle),
+                Math.sin(sideAngle),
+                tick + bot.slot * 7,
+                myCompStuck,
+              );
               const altLane: -1 | 0 | 1 = mem.lane === 0 ? (mem.strafeSign > 0 ? 1 : -1) : 0;
-              const altIdx = this.pickMidfieldNode(altLane, tick + bot.slot * 5);
+              const altIdx = ringIdx >= 0 ? ringIdx : this.pickMidfieldNode(altLane, tick + bot.slot * 5);
               if (altIdx >= 0) {
                 mem.detourActive = false;
                 this.setGoal(mem, this.nav.nodeX[altIdx], this.nav.nodeY[altIdx], this.nav.nodeZ[altIdx]);
@@ -3804,7 +3869,7 @@ export class BotDirector {
             mem.nextRepathMs = now + 900;
             if (mem.stuckCount >= 4) mem.stuckCount = 0;
           }
-        } else if (disp > 75) {
+        } else if (disp > 64) {
           mem.stuckCount = 0;
         }
       }
@@ -3972,15 +4037,31 @@ export class BotDirector {
           target.pmove.velocity[2] * flightTime * 0.35 +
           dropComp;
 
+        const targetSpeed2d = Math.hypot(target.pmove.velocity[0], target.pmove.velocity[1]);
+        const reactionMs = computeHumanReactionMs(bot.slot, mode, isClutch, dist);
+        const msSinceSeen = Math.max(0, now - mem.firstSeenMs);
+
+        computeHumanAimSpreadInto(
+          dist,
+          targetSpeed2d,
+          msSinceSeen,
+          reactionMs,
+          bot.pmove.ducked,
+          mode,
+          isClutch,
+          SCRATCH_AIM_SPREAD,
+        );
+
         if (now >= mem.nextJitterMs) {
           const s1 = Math.sin(now * 0.017 + bot.slot * 7.3);
           const s2 = Math.cos(now * 0.023 + bot.slot * 4.7);
-          const duckTight = bot.pmove.ducked ? 0.72 : 1.0;
-          const modeTight = isInstagib ? 0.55 : isDuel || isClutch ? 0.72 : 1.0;
-          mem.aimErrorYaw = s1 * 0.046 * duckTight * modeTight;
-          mem.aimErrorPitch = s2 * 0.032 * duckTight * modeTight;
-          mem.nextJitterMs = now + (isInstagib ? 150 : 220);
+          mem.aimTargetYawErr = s1 * SCRATCH_AIM_SPREAD.yawAmplitude;
+          mem.aimTargetPitchErr = s2 * SCRATCH_AIM_SPREAD.pitchAmplitude;
+          mem.nextJitterMs = now + (isInstagib ? 160 : 210);
         }
+        // Smooth human tracking blend instead of choppy discrete aim jumps
+        mem.aimErrorYaw += (mem.aimTargetYawErr - mem.aimErrorYaw) * 0.24;
+        mem.aimErrorPitch += (mem.aimTargetPitchErr - mem.aimErrorPitch) * 0.24;
 
         const dx = predX - bx;
         const dy = predY - by;
@@ -3989,9 +4070,8 @@ export class BotDirector {
         desiredYaw = Math.atan2(dy, dx) + mem.aimErrorYaw;
         desiredPitch = Math.max(-1.15, Math.min(1.15, Math.atan2(dz, horiz) + mem.aimErrorPitch));
 
-        // Mode-tuned reaction delay on brand-new target acquisition (skip firing when out of CO2)
-        const reactionMs = isInstagib ? 35 : isDuel ? 40 : isClutch ? 55 : 75;
-        if (!bot.noAir && dist < maxFireDist && now - mem.firstSeenMs >= reactionMs) {
+        // Authentic human target-acquisition reaction ramp (150-240ms: never 0ms frame-1 insta-laser!)
+        if (!bot.noAir && dist < maxFireDist && msSinceSeen >= reactionMs) {
           wantFire = true;
         }
       } else if (breakingDoorway) {
@@ -4123,6 +4203,22 @@ export class BotDirector {
         mem.strafeSign = mem.snapState.strafeSign;
         if (!SCRATCH_SNAP_OUT.allowFire) {
           fire = false;
+        } else if (mem.snapState.phase === 'open' && fire) {
+          // Human-paced 3-6 ball open-lane burst cadence with brief 140-235ms breath/re-aim windows!
+          const tSpd2d = Math.hypot(target.pmove.velocity[0], target.pmove.velocity[1]);
+          const burstAllowed = updateOpenBurstCadenceInto(
+            now,
+            bot.slot,
+            mode,
+            bot.marker,
+            mem.targetDistSq,
+            tSpd2d,
+            shotsFiredSinceLastTick,
+            mem.openBurstState,
+          );
+          if (!burstAllowed) {
+            fire = false;
+          }
         }
         if (SCRATCH_SNAP_OUT.triggerSlide) {
           mem.slideUntilMs = mem.snapState.slideUntilMs;
@@ -4235,12 +4331,36 @@ export class BotDirector {
 
       if (needClimb) wantJump = true;
 
-      if (mem.stuckCount > 0 && !isRidingPlat && !isJumpPadAirborne) {
-        if (bot.pmove.onGround && !bot.pmove.jumpHeld && ((tick + bot.slot) % 10 === 0)) {
+      // Lightweight friendly anti-clumping separation (`minSep = 68u`) so teammates fan out cleanly
+      // across lanes, doorways & bunkers instead of stacking (flag carriers keep lane priority!).
+      if (
+        !isRidingPlat &&
+        !isJumpPadAirborne &&
+        !pauseForDoor &&
+        (wpFlags & EDGE_LADDER) === 0
+      ) {
+        computeFriendlySeparationInto(bot, players, lookYaw, SCRATCH_SEP_OUT);
+        if (SCRATCH_SEP_OUT.active) {
+          const sepWeight = bot.carryingFlagId ? 0.35 : 0.80;
+          forward += SCRATCH_SEP_OUT.sepForward * sepWeight;
+          right += SCRATCH_SEP_OUT.sepRight * sepWeight;
+        }
+      }
+
+      // Crisp stuck-geometry escape: lateral sidestep + hop (+ brief crouch-dip on stubborn lip)
+      const inUnstuckBurst = now < mem.unstuckUntilMs;
+      if ((mem.stuckCount > 0 || inUnstuckBurst) && !isRidingPlat && !isJumpPadAirborne) {
+        if (
+          bot.pmove.onGround &&
+          !bot.pmove.jumpHeld &&
+          (inUnstuckBurst ? (tick + bot.slot) % 6 === 0 : (tick + bot.slot) % 10 === 0)
+        ) {
           wantJump = true;
         }
-        right = Math.max(-1, Math.min(1, right * 0.4 + mem.strafeSign * 0.85));
-        if (mem.stuckCount >= 2 && (tick & 31) < 12) {
+        const sideBoost = inUnstuckBurst ? 0.95 : 0.85;
+        forward = forward * 0.45 + 0.35;
+        right = Math.max(-1, Math.min(1, right * 0.25 + mem.strafeSign * sideBoost));
+        if (mem.stuckCount >= 2 && (tick & 31) < 10) {
           wantCrouch = true;
           wantJump = false;
         }

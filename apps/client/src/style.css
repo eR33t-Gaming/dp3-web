@@ -2862,6 +2862,45 @@ body.dp3-armory-open #hud {
   color: #fef3c7;
 }
 
+@media (max-width: 1366px), (max-height: 760px) {
+  .lobby-overlay {
+    padding: 12px;
+  }
+  .lobby-card {
+    width: min(800px, 96vw);
+    max-height: 94vh;
+    padding: 16px 20px;
+    border-radius: 14px;
+  }
+  .lobby-header {
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .lobby-brand h1 {
+    font-size: 26px;
+  }
+  .hud-top-left,
+  .hud-top-right {
+    top: 10px;
+  }
+  .hud-top-left {
+    left: 12px;
+    gap: 5px;
+  }
+  .hud-top-right {
+    right: 12px;
+    gap: 6px;
+  }
+  .hud-bottom-left,
+  .hud-bottom-right {
+    bottom: 12px;
+  }
+  .controls-hint {
+    font-size: 10.5px;
+    padding: 4px 9px;
+  }
+}
+
 @media (max-width: 1120px) {
   .armory-bench-root {
     padding: 12px 14px 14px;

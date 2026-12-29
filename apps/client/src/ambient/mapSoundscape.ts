@@ -140,7 +140,15 @@ export interface AudioContextLike {
   createBiquadFilter?(): BiquadFilterNodeLike;
   decodeAudioData(audioData: ArrayBuffer): Promise<AudioBufferLike>;
   resume?(): Promise<void>;
+  suspend?(): Promise<void>;
   close?(): Promise<void>;
+}
+
+export interface VisibilityDocumentLike {
+  readonly hidden?: boolean;
+  readonly visibilityState?: string;
+  addEventListener(type: 'visibilitychange', listener: () => void): void;
+  removeEventListener(type: 'visibilitychange', listener: () => void): void;
 }
 
 export interface FetchResponseLike {
@@ -179,6 +187,14 @@ export interface MapSoundscapeOptions {
   /** Optional timer hooks for deterministic tests (defaults to `globalThis.setTimeout`). */
   setTimeoutImpl?: (cb: () => void, ms: number) => unknown;
   clearTimeoutImpl?: (handle: unknown) => void;
+  /**
+   * When `true` (default when a `Document`-like visibility target is available),
+   * attaches a `visibilitychange` listener cleanly removed in `dispose()`.
+   * Set to `false` to control visibility manually via `setTabHidden()`.
+   */
+  autoBindVisibility?: boolean;
+  /** Optional `Document`-like visibility event target for testing or browser binding. */
+  visibilityDocument?: VisibilityDocumentLike | null;
 }
 
 export interface MapSoundscapeState {
@@ -186,10 +202,13 @@ export interface MapSoundscapeState {
   mapTags: readonly string[];
   weather: AmbientWeatherMode;
   weatherSource: AmbientWeatherSource;
+  activeWeatherCount: number;
   volume: number;
   muted: boolean;
+  tabHidden: boolean;
   resumed: boolean;
   disposed: boolean;
+  loadGeneration: number;
   speakerCount: number;
   activeLoopCount: number;
   scheduledOneShotCount: number;
@@ -501,6 +520,19 @@ function setAudioParamImmediate(
   }
 }
 
+function resolveDefaultVisibilityDocument(): VisibilityDocumentLike | null {
+  const g = globalThis as unknown as { document?: VisibilityDocumentLike };
+  const doc = g.document;
+  if (
+    doc &&
+    typeof doc.addEventListener === 'function' &&
+    typeof doc.removeEventListener === 'function'
+  ) {
+    return doc;
+  }
+  return null;
+}
+
 function safeDisconnect(node: AudioNodeLike | null | undefined): void {
   if (!node) return;
   try {
@@ -575,7 +607,7 @@ export class MapSoundscapeController {
 
   private mapName: string | null = null;
   private mapTags: string[] = [];
-  private mapGeneration = 0;
+  private loadGeneration = 0;
   private speakers: ManagedSpeaker[] = [];
 
   private weatherMode: AmbientWeatherMode = 'off';
@@ -585,6 +617,10 @@ export class MapSoundscapeController {
   private readonly fadingWeather = new Set<WeatherBedHandle>();
 
   private volume: number;
+  private tabHidden = false;
+  private suspendedByVisibility = false;
+  private visibilityDoc: VisibilityDocumentLike | null = null;
+  private visibilityListener: (() => void) | null = null;
   private resumed = false;
   private disposed = false;
   private fetchCount = 0;
@@ -638,6 +674,16 @@ export class MapSoundscapeController {
     if (options.audioContext) {
       this.attachAudioContext(options.audioContext);
     }
+
+    if (options.autoBindVisibility !== false) {
+      const targetDoc =
+        options.visibilityDocument !== undefined
+          ? options.visibilityDocument
+          : resolveDefaultVisibilityDocument();
+      if (targetDoc) {
+        this.bindVisibilityDocument(targetDoc);
+      }
+    }
   }
 
   /**
@@ -667,6 +713,10 @@ export class MapSoundscapeController {
     return this.volume;
   }
 
+  public isTabHidden(): boolean {
+    return this.tabHidden;
+  }
+
   public setVolume(nextVolume: number): void {
     if (this.disposed) return;
     const clamped = Number.isFinite(nextVolume) ? clamp(nextVolume, 0, 1) : 0;
@@ -675,12 +725,74 @@ export class MapSoundscapeController {
     this.volume = clamped;
 
     if (this.masterGain && this.ctx) {
-      setAudioParamImmediate(this.masterGain.gain, clamped, this.ctx.currentTime);
+      setAudioParamImmediate(
+        this.masterGain.gain,
+        this.getEffectiveMasterGain(),
+        this.ctx.currentTime,
+      );
     }
 
     if (isMuted) {
       this.pauseAllOneShots(true);
-    } else if (wasMuted) {
+    } else if (!this.tabHidden) {
+      if (this.suspendedByVisibility && this.ctx && typeof this.ctx.resume === 'function') {
+        this.suspendedByVisibility = false;
+        void Promise.resolve(this.ctx.resume()).catch(() => {
+          // Ignore resume errors outside user gesture
+        });
+      }
+      if (wasMuted) {
+        this.resumeAllOneShots();
+      }
+    }
+  }
+
+  /**
+   * Suspends/mutes ambient playback and pauses one-shot scheduling when the
+   * browser tab is hidden, and restores cleanly when visible (strictly
+   * preserving `volume === 0` mute!).
+   */
+  public setTabHidden(hidden: boolean): void {
+    if (this.disposed) return;
+    const nextHidden = Boolean(hidden);
+    if (nextHidden === this.tabHidden) return;
+    this.tabHidden = nextHidden;
+
+    if (nextHidden) {
+      if (this.masterGain && this.ctx) {
+        setAudioParamImmediate(this.masterGain.gain, 0, this.ctx.currentTime);
+      }
+      this.pauseAllOneShots(true);
+
+      if (
+        this.ctx &&
+        this.ctx.state === 'running' &&
+        typeof this.ctx.suspend === 'function'
+      ) {
+        this.suspendedByVisibility = true;
+        void Promise.resolve(this.ctx.suspend()).catch(() => {
+          // Ignore platform suspend failures
+        });
+      }
+      return;
+    }
+
+    // Returning to visible: strictly respect volume === 0 mute
+    if (this.masterGain && this.ctx) {
+      setAudioParamImmediate(
+        this.masterGain.gain,
+        this.getEffectiveMasterGain(),
+        this.ctx.currentTime,
+      );
+    }
+
+    if (this.volume > 0) {
+      if (this.suspendedByVisibility && this.ctx && typeof this.ctx.resume === 'function') {
+        this.suspendedByVisibility = false;
+        void Promise.resolve(this.ctx.resume()).catch(() => {
+          // Ignore resume failures cleanly
+        });
+      }
       this.resumeAllOneShots();
     }
   }
@@ -692,6 +804,7 @@ export class MapSoundscapeController {
 
     if (ctx.state === 'running') {
       this.resumed = true;
+      this.suspendedByVisibility = false;
       return true;
     }
 
@@ -705,12 +818,16 @@ export class MapSoundscapeController {
 
     if (this.disposed) return false;
     this.resumed = ctx.state === 'running' || ctx.state !== 'suspended';
+    if (this.resumed) {
+      this.suspendedByVisibility = false;
+    }
     return this.resumed;
   }
 
   /**
    * Replaces active map speakers with those from `mapName`, deduplicating all
-   * WAV fetches & decodes across duplicate speakers.
+   * WAV fetches & decodes across duplicate speakers. Rapid consecutive calls
+   * invalidate stale in-flight loads via a monotonic `loadGeneration`.
    */
   public async loadMap(
     mapName: string,
@@ -719,18 +836,19 @@ export class MapSoundscapeController {
   ): Promise<void> {
     if (this.disposed) return;
 
-    const gen = ++this.mapGeneration;
+    const gen = ++this.loadGeneration;
     this.stopMapSpeakers();
 
     this.mapName = mapName;
-    this.mapTags = mapTags ? [...mapTags] : [];
+    this.mapTags = Array.isArray(mapTags) ? [...mapTags] : [];
 
+    const sourceList = Array.isArray(speakers) ? speakers : [];
     const managed: ManagedSpeaker[] = [];
     const uniqueWavs = new Set<string>();
     const posScratch: [number, number, number] = [0, 0, 0];
 
-    for (let i = 0; i < speakers.length; i++) {
-      const sp = speakers[i];
+    for (let i = 0; i < sourceList.length; i++) {
+      const sp = sourceList[i];
       if (!sp || typeof sp.noise !== 'string') continue;
       const wavName = normalizeWorldSoundNoise(sp.noise);
       if (!wavName) continue;
@@ -774,17 +892,18 @@ export class MapSoundscapeController {
     }
     await Promise.all(loads);
 
-    if (this.disposed || gen !== this.mapGeneration) return;
+    if (this.disposed || gen !== this.loadGeneration) return;
 
-    for (let i = 0; i < this.speakers.length; i++) {
-      const sp = this.speakers[i];
+    for (let i = 0; i < managed.length; i++) {
+      if (this.disposed || gen !== this.loadGeneration) return;
+      const sp = managed[i];
       const buffer = this.bufferCache.get(sp.wavName);
       if (!buffer) continue;
 
       this.mountSpeakerChain(sp, ctx);
       if (sp.looped) {
         this.startLoopedSpeaker(sp, buffer, ctx);
-      } else if (this.volume > 0) {
+      } else if (this.canScheduleOneShots()) {
         this.scheduleOneShot(sp, gen);
       }
     }
@@ -797,7 +916,8 @@ export class MapSoundscapeController {
   /**
    * Crossfades environmental weather audio bed (`'rain'` -> `rain.wav` or
    * filtered pink-noise fallback; `'snow'` -> `wind1.wav`/`breeze.wav` or
-   * low-passed procedural wind fallback; `'off'` -> clean fade & stop).
+   * low-passed procedural wind fallback; `'off'` -> clean smooth ramp-down & stop).
+   * Rapid toggles cancel stale transitions with zero overlapping weather beds.
    */
   public async setWeather(mode: AmbientWeatherMode): Promise<void> {
     if (this.disposed) return;
@@ -806,7 +926,8 @@ export class MapSoundscapeController {
       mode !== 'off' &&
       this.weatherMode === mode &&
       this.activeWeather !== null &&
-      this.activeWeather.mode === mode
+      this.activeWeather.mode === mode &&
+      this.fadingWeather.size === 0
     ) {
       return;
     }
@@ -814,15 +935,18 @@ export class MapSoundscapeController {
     const gen = ++this.weatherGeneration;
     this.weatherMode = mode;
 
+    // Clear any previously fading stale bed so rapid toggles never stack beds
+    this.flushFadingWeatherImmediately();
+
     if (mode === 'off') {
-      this.fadeOutActiveWeather();
+      this.fadeOutActiveWeather(this.weatherFadeSec);
       this.weatherSource = 'none';
       return;
     }
 
     const ctx = this.ensureAudioContext();
     if (!ctx || !this.masterGain) {
-      this.fadeOutActiveWeather();
+      this.fadeOutActiveWeather(this.weatherFadeSec);
       this.weatherSource = 'none';
       return;
     }
@@ -846,12 +970,19 @@ export class MapSoundscapeController {
     }
 
     if (!buffer) {
-      this.fadeOutActiveWeather();
+      this.flushFadingWeatherImmediately();
+      this.fadeOutActiveWeather(this.weatherFadeSec);
       this.weatherSource = 'none';
       return;
     }
 
-    this.fadeOutActiveWeather();
+    // Flush any fading handle before smoothly ramping down current bed -> zero overlap!
+    this.flushFadingWeatherImmediately();
+    const hadActiveWeather = this.activeWeather !== null;
+    const switchRampOutSec = hadActiveWeather ? Math.min(this.weatherFadeSec, 0.06) : 0;
+    if (hadActiveWeather) {
+      this.fadeOutActiveWeather(switchRampOutSec);
+    }
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
@@ -882,6 +1013,7 @@ export class MapSoundscapeController {
     gain.connect(this.masterGain);
 
     const now = ctx.currentTime;
+    const startRampAt = now + switchRampOutSec;
     if (
       this.weatherFadeSec > 0 &&
       typeof gain.gain.setValueAtTime === 'function' &&
@@ -889,8 +1021,12 @@ export class MapSoundscapeController {
     ) {
       gain.gain.value = targetGain;
       try {
+        gain.gain.cancelScheduledValues?.(now);
         gain.gain.setValueAtTime(0, now);
-        gain.gain.linearRampToValueAtTime(targetGain, now + this.weatherFadeSec);
+        if (switchRampOutSec > 0) {
+          gain.gain.setValueAtTime(0, startRampAt);
+        }
+        gain.gain.linearRampToValueAtTime(targetGain, startRampAt + this.weatherFadeSec);
       } catch {
         gain.gain.value = targetGain;
       }
@@ -898,7 +1034,15 @@ export class MapSoundscapeController {
       setAudioParamImmediate(gain.gain, targetGain, now);
     }
 
-    source.start(0);
+    try {
+      source.start(0);
+    } catch {
+      safeDisconnect(source);
+      safeDisconnect(filter);
+      safeDisconnect(gain);
+      this.weatherSource = 'none';
+      return;
+    }
 
     this.activeWeather = {
       mode,
@@ -915,7 +1059,7 @@ export class MapSoundscapeController {
   /**
    * Updates 3D listener position & orientation from Q2 Z-up coordinates and
    * view angles. Throttled at ~20 Hz (50 ms default) with zero heap allocations.
-   * Returns `true` when applied, `false` when throttled or disposed.
+   * Returns `true` when applied, `false` when throttled, non-finite, or disposed.
    */
   public updateListener(
     originQ2: AmbientVec3,
@@ -924,8 +1068,19 @@ export class MapSoundscapeController {
     nowMs?: number,
   ): boolean {
     if (this.disposed) return false;
+    if (
+      !originQ2 ||
+      !Number.isFinite(originQ2[0]) ||
+      !Number.isFinite(originQ2[1]) ||
+      !Number.isFinite(originQ2[2]) ||
+      !Number.isFinite(yawRad) ||
+      !Number.isFinite(pitchRad)
+    ) {
+      return false;
+    }
 
     const ts = nowMs !== undefined ? nowMs : this.getNowMs();
+    if (!Number.isFinite(ts)) return false;
     if (this.hasListenerPose && ts - this.lastListenerUpdateMs < this.listenerThrottleMs) {
       return false;
     }
@@ -1016,10 +1171,13 @@ export class MapSoundscapeController {
       mapTags: this.mapTags,
       weather: this.weatherMode,
       weatherSource: this.weatherSource,
+      activeWeatherCount: this.activeWeather ? 1 : 0,
       volume: this.volume,
       muted: this.volume <= 0,
+      tabHidden: this.tabHidden,
       resumed: this.resumed,
       disposed: this.disposed,
+      loadGeneration: this.loadGeneration,
       speakerCount: this.speakers.length,
       activeLoopCount,
       scheduledOneShotCount,
@@ -1035,9 +1193,11 @@ export class MapSoundscapeController {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.mapGeneration += 1;
+    this.loadGeneration += 1;
     this.weatherGeneration += 1;
+    this.suspendedByVisibility = false;
 
+    this.unbindVisibilityDocument();
     this.stopMapSpeakers();
     this.stopAllWeatherImmediately();
 
@@ -1057,6 +1217,53 @@ export class MapSoundscapeController {
   // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
+
+  private getEffectiveMasterGain(): number {
+    return this.tabHidden || this.volume <= 0 ? 0 : this.volume;
+  }
+
+  private canScheduleOneShots(): boolean {
+    return !this.disposed && !this.tabHidden && this.volume > 0;
+  }
+
+  private bindVisibilityDocument(doc: VisibilityDocumentLike): void {
+    this.unbindVisibilityDocument();
+    if (
+      typeof doc.addEventListener !== 'function' ||
+      typeof doc.removeEventListener !== 'function'
+    ) {
+      return;
+    }
+    const listener = () => {
+      const hidden =
+        doc.hidden === true || doc.visibilityState === 'hidden';
+      this.setTabHidden(hidden);
+    };
+    this.visibilityDoc = doc;
+    this.visibilityListener = listener;
+    try {
+      doc.addEventListener('visibilitychange', listener);
+    } catch {
+      this.visibilityDoc = null;
+      this.visibilityListener = null;
+      return;
+    }
+    if (doc.hidden === true || doc.visibilityState === 'hidden') {
+      this.setTabHidden(true);
+    }
+  }
+
+  private unbindVisibilityDocument(): void {
+    if (this.visibilityDoc && this.visibilityListener) {
+      try {
+        this.visibilityDoc.removeEventListener('visibilitychange', this.visibilityListener);
+      } catch {
+        // Ignore teardown failures
+      }
+    }
+    this.visibilityDoc = null;
+    this.visibilityListener = null;
+  }
 
   private getSpatialMode(): AmbientSpatialMode {
     const ctx = this.ctx;
@@ -1092,8 +1299,18 @@ export class MapSoundscapeController {
     this.ctx = ctx;
     this.resumed = ctx.state === 'running';
     this.masterGain = ctx.createGain();
-    setAudioParamImmediate(this.masterGain.gain, this.volume, ctx.currentTime);
+    setAudioParamImmediate(
+      this.masterGain.gain,
+      this.getEffectiveMasterGain(),
+      ctx.currentTime,
+    );
     this.masterGain.connect(ctx.destination);
+    if (this.tabHidden && ctx.state === 'running' && typeof ctx.suspend === 'function') {
+      this.suspendedByVisibility = true;
+      void Promise.resolve(ctx.suspend()).catch(() => {
+        // Ignore platform suspend failures
+      });
+    }
   }
 
   private ensureAudioContext(): AudioContextLike | null {
@@ -1262,16 +1479,20 @@ export class MapSoundscapeController {
       Number.isFinite(buffer.duration) && buffer.duration > 0.1
         ? clamp(this.rng(), 0, 0.999) * buffer.duration
         : 0;
-    if (offset > 0) {
-      source.start(0, offset);
-    } else {
-      source.start(0);
+    try {
+      if (offset > 0) {
+        source.start(0, offset);
+      } else {
+        source.start(0);
+      }
+      sp.loopSource = source;
+    } catch {
+      safeDisconnect(source);
     }
-    sp.loopSource = source;
   }
 
   private scheduleOneShot(sp: ManagedSpeaker, expectedGen: number): void {
-    if (this.disposed || expectedGen !== this.mapGeneration || this.volume <= 0) return;
+    if (expectedGen !== this.loadGeneration || !this.canScheduleOneShots()) return;
     if (sp.oneShotTimer !== null) {
       this.cancelTimer(sp.oneShotTimer);
       sp.oneShotTimer = null;
@@ -1282,7 +1503,7 @@ export class MapSoundscapeController {
 
     sp.oneShotTimer = this.scheduleTimer(() => {
       sp.oneShotTimer = null;
-      if (this.disposed || expectedGen !== this.mapGeneration || this.volume <= 0) return;
+      if (expectedGen !== this.loadGeneration || !this.canScheduleOneShots()) return;
 
       const ctx = this.ctx;
       const buffer = this.bufferCache.get(sp.wavName);
@@ -1327,8 +1548,8 @@ export class MapSoundscapeController {
   }
 
   private resumeAllOneShots(): void {
-    if (this.disposed || this.volume <= 0 || !this.ctx) return;
-    const gen = this.mapGeneration;
+    if (!this.canScheduleOneShots() || !this.ctx) return;
+    const gen = this.loadGeneration;
     for (let i = 0; i < this.speakers.length; i++) {
       const sp = this.speakers[i];
       if (sp.looped || sp.oneShotTimer !== null || !sp.gainNode) continue;
@@ -1455,15 +1676,24 @@ export class MapSoundscapeController {
     return buffer;
   }
 
-  private fadeOutActiveWeather(): void {
+  private flushFadingWeatherImmediately(): void {
+    if (this.fadingWeather.size === 0) return;
+    for (const h of this.fadingWeather) {
+      this.destroyWeatherHandle(h, true);
+    }
+    this.fadingWeather.clear();
+  }
+
+  private fadeOutActiveWeather(fadeDurationSec: number = this.weatherFadeSec): void {
     const handle = this.activeWeather;
     if (!handle) return;
     this.activeWeather = null;
 
     const ctx = this.ctx;
+    const fadeSec = Math.max(0, fadeDurationSec);
     if (
       !ctx ||
-      this.weatherFadeSec <= 0 ||
+      fadeSec <= 0 ||
       typeof handle.gain.gain.linearRampToValueAtTime !== 'function'
     ) {
       this.destroyWeatherHandle(handle, true);
@@ -1475,8 +1705,8 @@ export class MapSoundscapeController {
     try {
       handle.gain.gain.cancelScheduledValues?.(now);
       handle.gain.gain.setValueAtTime?.(currentGain, now);
-      handle.gain.gain.linearRampToValueAtTime(0, now + this.weatherFadeSec);
-      handle.source.stop(now + this.weatherFadeSec);
+      handle.gain.gain.linearRampToValueAtTime(0, now + fadeSec);
+      handle.source.stop(now + fadeSec);
       handle.stopScheduled = true;
     } catch {
       this.destroyWeatherHandle(handle, true);
@@ -1495,7 +1725,7 @@ export class MapSoundscapeController {
     } catch {
       // Ignore read-only mock property
     }
-    const timer = this.scheduleTimer(cleanup, Math.ceil(this.weatherFadeSec * 1000) + 25);
+    const timer = this.scheduleTimer(cleanup, Math.ceil(fadeSec * 1000) + 25);
     if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
       (timer as { unref: () => void }).unref();
     }

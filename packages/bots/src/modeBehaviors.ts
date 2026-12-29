@@ -176,8 +176,10 @@ const LIVE_TDM_STATE: ModeRuntimeState = { kind: 'tdm', scoreLimit: 25 };
 const LIVE_SIEGE_STATE: ModeRuntimeState = { kind: 'siege', scoreLimit: 5 };
 const LIVE_PONG_STATE: ModeRuntimeState = { kind: 'pong', scoreLimit: 5 };
 
-const PONG_STRIKER_MIN_ALIGNMENT = 0.35;
-const PONG_SWEEPER_EMERGENCY_ALIGNMENT = 0.22;
+const PONG_STRIKER_MIN_ALIGNMENT = 0.40;
+const PONG_SWEEPER_EMERGENCY_ALIGNMENT = 0.25;
+const PONG_STRIKER_MAX_OWN_GOAL_ALIGN = 0.10;
+const PONG_SWEEPER_MAX_OWN_GOAL_ALIGN = -0.15;
 
 // ---------------------------------------------------------------------------
 // Mode Detection & Zero-GC Live MatchWorld State Extraction
@@ -501,9 +503,10 @@ function chooseKothGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
   }
 
   if (role === 'perimeter_anchor') {
-    // Hold covered bunker positions 180-340u around hill watching enemy approach lanes!
-    const cycle = Math.floor(now / 8500) + bot.slot;
-    const biasSign = (bot.slot & 1) === 0 ? 0.45 : -0.45;
+    // Hold steady covered bunker sightlines 180-340u around hill watching enemy approach lanes!
+    // Slower 15s hold cycle keeps anchors calm & lethal instead of pacing restlessly near spawn.
+    const cycle = Math.floor(now / 15000) + bot.slot;
+    const biasSign = (bot.slot & 1) === 0 ? 0.50 : -0.50;
     const coverIdx = nav.findCoverNodeInRing(
       hillX,
       hillY,
@@ -770,10 +773,13 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
   out.modeRole = 'siege_defender';
   out.repathIntervalMs = breachProgress > 0 ? 520 : 860;
 
-  // Priority target: any alive attacker standing inside or pushing the breach zone!
+  // Priority target: any alive attacker inside breach ring OR closest attacker approaching fortress (< 780u)!
   const breachAlertRadSq = (objRadius + 130) * (objRadius + 130);
+  const approachAlertRadSq = 780 * 780;
   let breacher: SimPlayer | null = null;
   let bestBreachDistSq = Infinity;
+  let approachingAttacker: SimPlayer | null = null;
+  let bestApproachDistSq = approachAlertRadSq;
   for (let i = 0; i < players.length; i++) {
     const p = players[i];
     if (!p.alive || p.isSpectator || p.team === team) continue;
@@ -781,11 +787,16 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
     if (dObjSq <= breachAlertRadSq && dObjSq < bestBreachDistSq) {
       bestBreachDistSq = dObjSq;
       breacher = p;
+    } else if (dObjSq < bestApproachDistSq) {
+      bestApproachDistSq = dObjSq;
+      approachingAttacker = p;
     }
   }
 
   if (breacher) {
     out.priorityEnemyId = breacher.id;
+  } else if (approachingAttacker) {
+    out.priorityEnemyId = approachingAttacker.id;
   }
 
   // If fortress is actively being breached (`breachProgress > 0` or attacker in ring), collapse to contest!
@@ -797,7 +808,19 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
     return;
   }
 
-  // Unbreached: hold defensive cover bunkers 140-380u around siegeObjectiveOrigin watching attacker lanes!
+  // Unbreached: hold steady forward cover sightlines 140-380u around siegeObjectiveOrigin
+  // oriented toward the active attacker lane (or attacker base approach) — never pacing in spawn!
+  let watchX = towardAtkX;
+  let watchY = towardAtkY;
+  if (approachingAttacker) {
+    const aDx = approachingAttacker.pmove.origin[0] - objX;
+    const aDy = approachingAttacker.pmove.origin[1] - objY;
+    const aLen = Math.hypot(aDx, aDy) || 1;
+    watchX = aDx / aLen;
+    watchY = aDy / aLen;
+  }
+  const watchPerpX = -watchY;
+  const watchPerpY = watchX;
   const angleOffset = ((teamOrd % 3) - 1) * 0.65;
   const defIdx = nav.findCoverNodeInRing(
     objX,
@@ -805,9 +828,9 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
     objZ,
     140,
     380,
-    towardAtkX + perpX * angleOffset,
-    towardAtkY + perpY * angleOffset,
-    Math.floor(now / 9000) + bot.slot,
+    watchX + watchPerpX * angleOffset,
+    watchY + watchPerpY * angleOffset,
+    Math.floor(now / 16000) + bot.slot,
     myComp,
   );
   if (defIdx >= 0) {
@@ -815,8 +838,8 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
     out.goalY = nav.nodeY[defIdx];
     out.goalZ = nav.nodeZ[defIdx];
   } else {
-    out.goalX = objX + towardAtkX * 200 + perpX * (angleOffset * 160);
-    out.goalY = objY + towardAtkY * 200 + perpY * (angleOffset * 160);
+    out.goalX = objX + watchX * 220 + watchPerpX * (angleOffset * 160);
+    out.goalY = objY + watchY * 220 + watchPerpY * (angleOffset * 160);
     out.goalZ = objZ;
   }
   out.preferredLane = 99;
@@ -873,6 +896,21 @@ function choosePongGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
   const perpX = -driveY;
   const perpY = driveX;
 
+  // Own-goal body-bump prevention: if striker is currently on the ENEMY-GOAL side of the orb,
+  // curve wide laterally around the orb instead of running straight through it toward our own net!
+  const relBotX = bot.pmove.origin[0] - predX;
+  const relBotY = bot.pmove.origin[1] - predY;
+  const aheadOfOrb = relBotX * driveX + relBotY * driveY;
+  const lateralFromOrb = relBotX * perpX + relBotY * perpY;
+  if (aheadOfOrb > -20 && Math.abs(lateralFromOrb) < 120) {
+    const wrapSign =
+      Math.abs(lateralFromOrb) > 12 ? (lateralFromOrb >= 0 ? 1 : -1) : (bot.slot & 1) === 0 ? 1 : -1;
+    out.goalX = predX - driveX * 65 + perpX * (wrapSign * 145);
+    out.goalY = predY - driveY * 65 + perpY * (wrapSign * 145);
+    out.goalZ = orbZ;
+    return;
+  }
+
   // Spread multiple strikers slightly across the behind-orb fan so they don't collide!
   const fanSlot = (teamOrd % 3) - 1;
   const lateralOffset = fanSlot * 54;
@@ -884,12 +922,9 @@ function choosePongGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
 /**
  * Evaluates whether a bot in `pong` mode should aim & fire live paintballs directly at the Pong Orb.
  *
- * Returns `shootOrb = true` whenever:
- * - Bot is not out of air (`!bot.noAir`),
- * - Shot vector pushes the orb toward `enemyGoal` (`dot(shotDir, orbToEnemyGoal) > 0.35`,
- *   or `> 0.22` for a sweeper clearing an orb threatening our own goal),
- * - Orb is within effective firing range (`45..1300u`), AND
- * - No enemy shooter is threatening us point-blank (`< 340u`)!
+ * Strictly prevents own-goals by verifying BOTH:
+ * - Shot vector aligns strongly toward `enemyGoal` (`> 0.40` striker / `> 0.25` emergency sweeper), AND
+ * - Shot vector has ZERO own-goal push component (`alignToOwn <= 0.10` striker / `<= -0.15` sweeper)!
  */
 export function evaluatePongOrbShotInto(
   world: MatchWorld,
@@ -947,19 +982,28 @@ export function evaluatePongOrbShotInto(
   const shotDirX = shotDx / shotLen;
   const shotDirY = shotDy / shotLen;
 
-  const oToGoalX = enemyGoal[0] - orbX;
-  const oToGoalY = enemyGoal[1] - orbY;
-  const oToGoalLen = Math.hypot(oToGoalX, oToGoalY) || 1;
-  const alignment = (shotDirX * oToGoalX + shotDirY * oToGoalY) / oToGoalLen;
+  const oToEnemyX = enemyGoal[0] - orbX;
+  const oToEnemyY = enemyGoal[1] - orbY;
+  const oToEnemyLen = Math.hypot(oToEnemyX, oToEnemyY) || 1;
+  const alignment = (shotDirX * oToEnemyX + shotDirY * oToEnemyY) / oToEnemyLen;
   out.pushAlignment = alignment;
 
-  const distOrbToOwnGoal = Math.hypot(orbX - ownGoal[0], orbY - ownGoal[1]);
-  const minAlign =
-    isSweeper && distOrbToOwnGoal < 460
-      ? PONG_SWEEPER_EMERGENCY_ALIGNMENT
-      : PONG_STRIKER_MIN_ALIGNMENT;
+  // Hard own-goal guard: compute alignment toward OUR OWN goal and reject any shot angling toward it!
+  const oToOwnX = ownGoal[0] - orbX;
+  const oToOwnY = ownGoal[1] - orbY;
+  const oToOwnLen = Math.hypot(oToOwnX, oToOwnY) || 1;
+  const alignToOwn = (shotDirX * oToOwnX + shotDirY * oToOwnY) / oToOwnLen;
 
-  if (alignment <= minAlign) return;
+  const distOrbToOwnGoal = Math.hypot(orbX - ownGoal[0], orbY - ownGoal[1]);
+  const emergencyClear = isSweeper && distOrbToOwnGoal < 460;
+  const minAlign = emergencyClear
+    ? PONG_SWEEPER_EMERGENCY_ALIGNMENT
+    : PONG_STRIKER_MIN_ALIGNMENT;
+  const maxOwnAlign = emergencyClear
+    ? PONG_SWEEPER_MAX_OWN_GOAL_ALIGN
+    : PONG_STRIKER_MAX_OWN_GOAL_ALIGN;
+
+  if (alignment <= minAlign || alignToOwn > maxOwnAlign) return;
 
   out.shootOrb = true;
   out.aimX = leadX;

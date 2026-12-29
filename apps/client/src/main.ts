@@ -80,9 +80,9 @@ import {
 } from './render/models.js';
 import {
   ANODIZED_FINISH_LIST,
-  ArmoryBenchController,
   type AnodizedFinishId,
-} from './render/armory/index.js';
+} from './render/armory/gunsmithMaterials.js';
+import type { ArmoryBenchController } from './render/armory/armoryBench.js';
 import { PaintVfxSystem, TEAM_CSS, TEAM_HEX } from './render/paintVfx.js';
 import { PballAssetLoader } from './render/textures.js';
 import {
@@ -95,17 +95,10 @@ import {
   type Dp2ConsoleHandle,
 } from './console/index.js';
 import { formatKeyLabel } from './console/keybindStore.js';
-import { PracticeHudController } from './practice/practiceHud.js';
-import { PracticeSessionController } from './practice/practiceMode.js';
-import {
-  buildDemoShareUrl,
-  createDemoStudio,
-  fetchServerDemos,
-  parseDemoDeepLink,
-  type DemoDeepLink,
-  type DemoStudioHandle,
-  type ReplayPovMode,
-} from './replay/index.js';
+import type { PracticeHudController } from './practice/practiceHud.js';
+import type { PracticeSessionController } from './practice/practiceMode.js';
+import { DemoRecorder } from './replay/demoRecorder.js';
+import type { DemoStudioHandle, ReplayPovMode } from './replay/index.js';
 import { KillcamController, type KillcamFrameState } from './replay/killcamController.js';
 import {
   ChatHudController,
@@ -114,22 +107,26 @@ import {
   GamemodeHudController,
   LobbyMenuController,
   MapBrowserController,
-  MatchHeatmapCardController,
   ScoreboardHudController,
   ScrimPanelController,
   SpectatorBroadcastHudController,
+  buildReplayShareUrl,
   buildScrimInviteUrl,
   isWeaponVisualStyle,
+  parseReplayDeepLink,
   parseScrimDeepLink,
   parseSpectateDeepLink,
   toJoinTeamTarget,
   type BroadcastCameraMode,
-  type ClientRecentMatchRecord,
   type DemoCatalogEntry,
   type ScoreboardInput,
   type ScrimDeepLink,
   type TeamSwitchChoice,
 } from './ui/index.js';
+import type {
+  ClientRecentMatchRecord,
+  MatchHeatmapCardController,
+} from './ui/matchHeatmapCard.js';
 import {
   LoadingBarrierController,
   LoadingCurtainOverlay,
@@ -164,7 +161,18 @@ import {
   ObjectiveHudMode,
   normalizeObjectiveHudMode,
 } from './visuals/objectiveHud.js';
-import { PracticeOverlayVfx } from './visuals/practiceVfx.js';
+import type { PracticeOverlayVfx } from './visuals/practiceVfx.js';
+import {
+  AdaptiveInterpClock,
+  DEFAULT_REMOTE_INTERP_RING_CAP,
+  createRemoteInterpBuffer,
+  createRemoteInterpPose,
+  pushRemoteInterpSample,
+  resetRemoteInterpBuffer,
+  sampleRemoteInterpInto,
+  type RemoteInterpBuffer,
+  type RemoteInterpPose,
+} from './visuals/remoteInterp.js';
 import {
   AtmosphereController,
   isAtmospherePresetId,
@@ -195,30 +203,12 @@ type Round7ConsoleBridge = Dp2ConsoleBridge & {
   stopDemoPlayback?: () => string | void;
 };
 
-interface InterpSample {
-  timeMs: number;
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  pitch: number;
-}
-
-interface RemotePoseScratch {
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  pitch: number;
-}
-
 interface PlatInterpTrack {
   prevZ: number;
   nextZ: number;
   snap: PlatSnapshot;
 }
 
-const REMOTE_RING_CAP = 10;
 const LOCAL_PRED_CAP = 24;
 const RENDER_BALLS_CAP = 256;
 const GRENADE_GRAVITY_Q2 = 800;
@@ -267,9 +257,7 @@ function inferSurfaceForMap(mapName: string): FootstepSurface {
 
 interface RemoteInterp {
   rig: ThirdPersonPlayerRig;
-  samples: InterpSample[];
-  sampleHead: number;
-  sampleCount: number;
+  interp: RemoteInterpBuffer;
   ducked: boolean;
   onGround: boolean;
   crouchSliding: boolean;
@@ -429,7 +417,7 @@ const TMP_SPEC_TARGET_Q2: Vec3 = [0, 0, 0];
 const TMP_SPEC_DESIRED_Q2: Vec3 = [0, 0, 0];
 const TMP_SPEC_CAM_Q2: Vec3 = [0, 0, 0];
 const TMP_SPEC_LOOK_Q2: Vec3 = [0, 0, 0];
-const TMP_REMOTE_POSE: RemotePoseScratch = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+const TMP_REMOTE_POSE: RemoteInterpPose = createRemoteInterpPose();
 const TMP_TRACE = createTraceResult();
 const SHADOW_POS_BUF = new Float32Array(24 * 3);
 
@@ -449,7 +437,8 @@ class Dp3WebApp {
   private readonly worldEntities = new WorldEntitiesVfxSystem();
   private readonly sound = new SoundEngine();
   private readonly fpRig: FirstPersonMarkerRig;
-  private readonly armoryBench: ArmoryBenchController;
+  private armoryBench: ArmoryBenchController | null = null;
+  private armoryBenchPromise: Promise<ArmoryBenchController> | null = null;
   private readonly net: Dp3NetClient;
   private readonly lobbyMenu: LobbyMenuController;
   private readonly mapBrowser: MapBrowserController;
@@ -457,8 +446,10 @@ class Dp3WebApp {
   private readonly chatHud: ChatHudController;
   private readonly scoreboardHud: ScoreboardHudController;
   private readonly dp2Hud = new Dp2HudWidgets();
-  private pendingDemoDeepLink: DemoDeepLink | null = null;
+  private pendingDemoDeepLinkSearch: string | null = null;
+  private pendingDemoDeepLinkFilename: string | null = null;
   private pendingScrimDeepLink: ScrimDeepLink | null = null;
+  private readonly remoteInterpClock = new AdaptiveInterpClock();
   private activeScrimState: ScrimState | null = null;
   private lastSession: {
     name: string;
@@ -503,11 +494,13 @@ class Dp3WebApp {
   private readonly captureStudio = new CaptureStudio();
   private readonly dp2Console: Dp2ConsoleHandle;
   private readonly controlsPanel: ControlsPanelController;
-  private readonly matchHeatmapBrowser: MatchHeatmapCardController;
-  private readonly intermissionHeatmap: MatchHeatmapCardController;
-  private readonly practiceSession = new PracticeSessionController();
-  private readonly practiceHud: PracticeHudController;
-  private readonly practiceVfx: PracticeOverlayVfx;
+  private matchHeatmapBrowser: MatchHeatmapCardController | null = null;
+  private intermissionHeatmap: MatchHeatmapCardController | null = null;
+  private matchHeatmapModPromise: Promise<typeof import('./ui/matchHeatmapCard.js')> | null = null;
+  private practiceSession: PracticeSessionController | null = null;
+  private practiceHud: PracticeHudController | null = null;
+  private practiceVfx: PracticeOverlayVfx | null = null;
+  private practiceLoadPromise: Promise<void> | null = null;
   private readonly gamemodeHud = new GamemodeHudController();
   private readonly gamemodeVfx: GamemodeVfxController;
   private readonly atmosphere: AtmosphereController;
@@ -534,7 +527,9 @@ class Dp3WebApp {
   private matchHeatmapBrowserLoaded = false;
   private intermissionHeatmapFetchedKey = '';
   private localShotSeq = 0;
-  private readonly demoStudio: DemoStudioHandle;
+  private readonly demoRecorder = new DemoRecorder();
+  private demoStudio: DemoStudioHandle | null = null;
+  private demoStudioPromise: Promise<DemoStudioHandle> | null = null;
   private lastDemoBytes: Uint8Array | null = null;
   private studioToastEl: HTMLElement | null = null;
   private studioToastTimer: number | null = null;
@@ -897,7 +892,6 @@ class Dp3WebApp {
     this.engine.scene.add(this.pickups.group);
     this.engine.scene.add(this.droppedGear.group);
     this.engine.attachWorldEntities(this.worldEntities);
-    this.practiceVfx = new PracticeOverlayVfx(this.engine.scene);
     this.gamemodeVfx = new GamemodeVfxController(this.engine.scene);
     this.atmosphere = new AtmosphereController(this.engine.scene);
     this.atmosphere.setAtmosphere(this.settings.atmosphere);
@@ -960,7 +954,7 @@ class Dp3WebApp {
         }
         if (tab === 'replays' && this.lobbyMenu.getReplaysSubTab() === 'matches' && !this.matchHeatmapBrowserLoaded) {
           this.matchHeatmapBrowserLoaded = true;
-          void this.matchHeatmapBrowser.fetchRecentMatches('/api/matches/recent');
+          void this.loadMatchHeatmapBrowser();
         }
       },
       onSettingsSubTabChange: (sub) => {
@@ -974,7 +968,7 @@ class Dp3WebApp {
       onReplaysSubTabChange: (sub) => {
         if (sub === 'matches') {
           this.matchHeatmapBrowserLoaded = true;
-          void this.matchHeatmapBrowser.fetchRecentMatches('/api/matches/recent');
+          void this.loadMatchHeatmapBrowser();
         }
       },
       onResumeMatch: () => {
@@ -990,7 +984,7 @@ class Dp3WebApp {
         }
       },
       onOpenArmory: () => {
-        this.openArmoryBench();
+        void this.openArmoryBench();
       },
       onArmoryFinishChange: (finishId) => {
         this.applyArmoryFinish(finishId);
@@ -1010,7 +1004,7 @@ class Dp3WebApp {
         },
         onCopyDemoLink: (demo, shareUrl) => {
           const finalUrl =
-            buildDemoShareUrl(`${window.location.origin}${window.location.pathname}`, demo.filename) ?? shareUrl;
+            buildReplayShareUrl(demo.filename, `${window.location.origin}${window.location.pathname}`) || shareUrl;
           if (finalUrl && navigator.clipboard?.writeText) {
             void navigator.clipboard.writeText(finalUrl).catch(() => {});
           }
@@ -1093,69 +1087,6 @@ class Dp3WebApp {
     }
     this.scrimPanel.mountBanner(this.hudEl);
 
-    this.armoryBench = new ArmoryBenchController({
-      initialMarker: this.activeMarker,
-      initialBarrel: this.activeBarrel,
-      initialFinish: this.settings.armoryFinish,
-      initialTeamColor: this.fpTeamColor ?? 'blue',
-      initialVisualStyle: this.settings.weaponStyle,
-      getMountRoot: () => this.lobbyMenu.getArmoryBenchMountRoot(),
-      onLoadoutChange: (st) => {
-        let changedSettings = false;
-        if (st.finish !== this.settings.armoryFinish) {
-          this.settings.armoryFinish = st.finish;
-          this.fpRig.setFinish?.(st.finish);
-          changedSettings = true;
-        }
-        if (st.visualStyle !== this.settings.weaponStyle) {
-          this.settings.weaponStyle = st.visualStyle;
-          this.fpRig.setVisualStyle?.(st.visualStyle);
-          changedSettings = true;
-        }
-        if (changedSettings) {
-          this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
-          saveSettings(this.settings);
-        }
-        if (!this.joinedRoomId) {
-          this.activeMarker = st.marker;
-          this.activeBarrel = st.barrel;
-          this.fpRig.setMarker(st.marker, st.barrel);
-        } else if (st.marker !== this.activeMarker) {
-          this.selectMarker(st.marker);
-        }
-      },
-      onBenchAction: (action) => {
-        this.sound.unlock();
-        const curMarker = this.armoryBench.getState().marker;
-        if (action === 'fire') {
-          this.sound.playMarkerShot(curMarker);
-        } else if (action === 'pump') {
-          this.sound.playMarkerEquip('pgp');
-        } else if (action === 'co2_swap') {
-          this.sound.playPickup('co2');
-        } else if (action === 'paint_splash') {
-          this.sound.playSplat(true, 1.5);
-        } else if (action === 'inspect') {
-          this.sound.playMarkerEquip(curMarker);
-        }
-      },
-      onDeploy: () => {
-        this.armoryDeploying = true;
-        this.armoryBench.close();
-        this.armoryDeploying = false;
-        this.playBtn.click();
-      },
-      onClose: () => {
-        this.engine.setArmoryRenderOverride(null);
-        this.clearArmoryQueryFromUrl();
-        if (!this.armoryDeploying) {
-          this.lobbyEl.classList.remove('hidden');
-          this.renderRoomsListIfDirty();
-          this.syncPauseTeamSwitchBar();
-        }
-      },
-    });
-
     this.chatHud = new ChatHudController({
       onSend: (scope, text) => {
         if (this.joinedRoomId) {
@@ -1176,7 +1107,7 @@ class Dp3WebApp {
             this.lobbyEl.classList.contains('hidden') &&
             !this.isIntermissionVoteActive() &&
             !this.dp2Console.isOpen() &&
-            !this.demoStudio.isReplaying()
+            !this.isDemoReplaying()
           ) {
             this.requestRawPointerLock();
           }
@@ -1191,68 +1122,6 @@ class Dp3WebApp {
       },
     });
     this.loadingCurtain = new LoadingCurtainOverlay(this.loadingBarrier);
-
-    // Lane L: DP2 Demo Recorder (always-on <1MB rolling 20s highlight ring) & Scrubbable Replay Studio
-    this.demoStudio = createDemoStudio({
-      onReplayStart: (header) => {
-        this.sendNeutralSuspendInput();
-        this.killcam.reset();
-        this.spectatorBroadcastHud.renderKillcam(null);
-        this.spectatorBroadcastHud.update(null);
-        this.gamemodeHud.update(null);
-        this.gamemodeVfx.clear();
-        this.replayFreeCamInitialized = false;
-        this.replayDragLooking = false;
-        this.chatHud.closeInput();
-        this.engine.clearIntermissionCamera();
-        this.dp2Hud.setReplayBarActive(true);
-        const rawTitle = (header.sourceFilename || header.mapName || 'DEMO')
-          .replace(/\.(?:dm2|dp3demo)$/i, '')
-          .replace(/_/g, ' ')
-          .trim();
-        this.activeReplayTitle = rawTitle || 'DEMO';
-        this.roomChip.textContent = `REPLAY • ${this.activeReplayTitle}`;
-        this.lobbyEl.classList.add('hidden');
-        this.hudEl.classList.remove('hidden');
-        this.elimOverlay.classList.add('hidden');
-        this.intermissionVoteOverlayEl.classList.add('hidden');
-        if (this.pointerLocked) {
-          this.suppressLobbyOnPointerUnlock = true;
-          document.exitPointerLock?.();
-        }
-        if (header.mapName && header.mapName !== this.loadedMapName) {
-          const cat = this.catalog.find((m) => m.name === header.mapName);
-          const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
-          void this.ensureMapLoaded(header.mapName, source, {
-            curtainMode: 'full',
-            isDemo: true,
-            demoName: this.activeReplayTitle || header.mapName,
-          });
-        }
-      },
-      onReplayStop: () => {
-        this.replayFreeCamInitialized = false;
-        this.replayDragLooking = false;
-        this.activeReplayTitle = '';
-        this.lastHudDigest = '';
-        this.dp2Hud.setReplayBarActive(false);
-        this.clearRemoteRigs();
-        this.droppedGear.syncDrops(null, 0);
-        this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
-        this.dp2Console.crosshair.setVisible(true);
-        if (!this.joinedRoomId) {
-          this.clearDemoQueryFromUrl();
-          this.lobbyMenu.setInMatch(false);
-          this.lobbyEl.classList.remove('hidden');
-          this.hudEl.classList.add('hidden');
-          this.renderRoomsListIfDirty();
-        }
-        this.showStudioToast('EXITED REPLAY STUDIO', 1400);
-      },
-      onToast: (msg) => {
-        this.showStudioToast(msg, 2200);
-      },
-    });
 
     // Lane J: Quake 2 / DP2 ~ Drop-Down Console, Live Cvars, Keybinds & Canvas2D Crosshair Customizer
     const consoleBridge: Round7ConsoleBridge = {
@@ -1297,7 +1166,7 @@ class Dp3WebApp {
       },
       openChatInput: (scope) => {
         this.dp2Console.close();
-        if (this.joinedRoomId && this.lobbyEl.classList.contains('hidden') && !this.demoStudio.isReplaying()) {
+        if (this.joinedRoomId && this.lobbyEl.classList.contains('hidden') && !this.isDemoReplaying()) {
           this.chatHud.openInput(scope);
         }
       },
@@ -1305,13 +1174,13 @@ class Dp3WebApp {
         return this.handleConsoleDropGear(kind);
       },
       disconnect: () => {
-        if (this.demoStudio.isReplaying()) this.demoStudio.exitReplay();
+        if (this.demoStudio?.isReplaying()) this.demoStudio.exitReplay();
         if (this.practiceActive) {
           this.exitSoloPractice(true);
           return;
         }
         this.sendNeutralSuspendInput();
-        this.killcam.reset();
+        this.killcam.notifyMapSwitch();
         this.spectatorBroadcastHud.renderKillcam(null);
         this.spectatorBroadcastHud.update(null);
         this.gamemodeHud.update(null);
@@ -1416,7 +1285,7 @@ class Dp3WebApp {
       },
       startDemoRecord: (name) => {
         const mapName = this.latestSnap?.mapName ?? (this.loadedMapName || 'pbcup');
-        this.demoStudio.startRecording({
+        this.demoRecorder.startRecording({
           roomId: this.joinedRoomId ?? 'room-1',
           mapName,
           mapTitle: this.currentMap?.title ?? mapName,
@@ -1427,11 +1296,11 @@ class Dp3WebApp {
         return `Recording demo${name ? ` "${name}"` : ''} on ${mapName}...`;
       },
       stopDemoRecord: () => {
-        if (this.demoStudio.isRecording()) {
-          const bytes = this.demoStudio.stopRecording();
-          if (bytes) {
+        if (this.demoRecorder.isRecording()) {
+          const bytes = this.demoRecorder.stopRecording();
+          if (bytes && bytes.byteLength > 0) {
             this.lastDemoBytes = bytes;
-            this.demoStudio.downloadDemo(bytes);
+            this.downloadDemoBytes(bytes);
             return `Saved demo (${(bytes.byteLength / 1024).toFixed(1)} KB). Type "playdemo" to watch.`;
           }
           return 'Demo recording stopped (0 frames captured).';
@@ -1439,7 +1308,7 @@ class Dp3WebApp {
         return 'Not currently recording a demo.';
       },
       stopDemoPlayback: () => {
-        if (this.demoStudio.isReplaying()) {
+        if (this.demoStudio?.isReplaying()) {
           this.demoStudio.exitReplay();
           return 'Stopped replay playback.';
         }
@@ -1447,25 +1316,32 @@ class Dp3WebApp {
       },
       captureHighlight: (seconds = 15) => {
         const sec = clampNum(Math.round(seconds), 1, 20);
-        const bytes = this.demoStudio.captureHighlight(sec);
+        const bytes = this.demoRecorder.captureHighlight(sec);
         if (!bytes) return 'Highlight buffer is empty — play a few seconds first.';
         this.lastDemoBytes = bytes;
-        this.demoStudio.downloadDemo(bytes);
+        this.downloadDemoBytes(bytes);
         this.showStudioToast(`${sec}s HIGHLIGHT SAVED (.dp3demo)!`, 2400);
         return `Saved ${sec}s highlight (${(bytes.byteLength / 1024).toFixed(1)} KB). Type "playdemo" to watch.`;
       },
       playDemo: () => {
-        let target = this.lastDemoBytes ?? this.demoStudio.getLoadedDemoBytes();
-        if (!target && this.demoStudio.recorder.getStats().highlightFrames > 0) {
-          target = this.demoStudio.captureHighlight(15);
+        let target = this.lastDemoBytes ?? this.demoStudio?.getLoadedDemoBytes() ?? null;
+        if (!target && this.demoRecorder.getStats().highlightFrames > 0) {
+          target = this.demoRecorder.captureHighlight(15);
           if (target) this.lastDemoBytes = target;
         }
         if (!target) {
           return 'No demo captured yet. Use "record" / "stop" or press [F7] for a 15s highlight.';
         }
         this.dp2Console.close();
-        const header = this.demoStudio.loadDemo(target, { autoPlay: true, showUi: true });
-        return `Playing demo: ${header.mapName} (${(header.durationMs / 1000).toFixed(1)}s)`;
+        if (this.demoStudio) {
+          const header = this.demoStudio.loadDemo(target, { autoPlay: true, showUi: true });
+          return `Playing demo: ${header.mapName} (${(header.durationMs / 1000).toFixed(1)}s)`;
+        }
+        const demoBytes = target;
+        void this.ensureDemoStudio().then((studio) => {
+          studio.loadDemo(demoBytes, { autoPlay: true, showUi: true });
+        });
+        return 'Loading Replay Studio...';
       },
     };
 
@@ -1482,8 +1358,7 @@ class Dp3WebApp {
       cvars: this.dp2Console.cvars,
       onCaptureStateChange: (capturing) => {
         if (capturing) {
-          this.pressedQ2Keys.clear();
-          this.keys.clear();
+          this.sendNeutralSuspendInput();
         }
       },
     });
@@ -1492,70 +1367,9 @@ class Dp3WebApp {
       this.controlsPanel.mount(controlsMount);
     }
 
-    // Wave 5 Hero #3: Solo Practice Mode HUD (hidden with 0 draw calls during normal multiplayer!)
-    this.practiceHud = new PracticeHudController({
-      onSelectCourse: (courseId) => {
-        this.practiceSession.selectCourse(courseId);
-        this.syncPracticeVfxFromSession();
-        this.practiceHud.update(this.practiceSession.getSnapshot());
-      },
-      onResetRun: () => {
-        this.practiceInstantRespawn();
-      },
-      onSaveCheckpoint: (slot) => {
-        this.practiceSaveCheckpoint(slot);
-      },
-      onRestoreCheckpoint: (slot) => {
-        this.practiceRestoreCheckpoint(slot);
-      },
-      onCycleCheckpoint: (delta) => {
-        const cp = this.practiceSession.cycleCheckpoint(delta);
-        this.syncPracticeVfxFromSession();
-        this.practiceHud.update(this.practiceSession.getSnapshot());
-        if (cp) this.showStudioToast(`ACTIVE CHECKPOINT: ${cp.label}`, 1000);
-      },
-      onClearCheckpoints: () => {
-        this.practiceSession.clearCheckpoints();
-        this.syncPracticeVfxFromSession();
-        this.practiceHud.update(this.practiceSession.getSnapshot());
-        this.showStudioToast('CLEARED MAP CHECKPOINTS', 1100);
-      },
-      onToggleArcPreview: () => {
-        const enabled = this.practiceSession.toggleArcPreview();
-        if (!enabled) this.practiceVfx.setGrenadeArc(null, performance.now() * 0.001);
-        this.practiceHud.update(this.practiceSession.getSnapshot());
-      },
-      onInstantRespawn: () => {
-        this.practiceInstantRespawn();
-      },
-      onExitPractice: () => {
-        this.exitSoloPractice(true);
-      },
-    });
-    this.practiceHud.mount(document.body);
-    this.practiceHud.setVisible(false);
-    this.syncPracticeHudKeyLabels();
+    // Keep Practice HUD keybind pills synced whenever keybinds change (lazy Practice HUD loads on demand!)
     this.dp2Console.keybinds.onChange(() => {
       this.syncPracticeHudKeyLabels();
-    });
-
-    // Wave 5 Hero #4: In-Browser 32x32 Overhead Match Heatmap & Accuracy Card (Replays Browser + Intermission Compact)
-    this.matchHeatmapBrowser = new MatchHeatmapCardController(
-      document.getElementById('match-heatmap-browser-mount'),
-      {
-        mode: 'browser',
-        endpoint: '/api/matches/recent',
-        onCopyRecap: () => {
-          this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
-        },
-      },
-    );
-    this.intermissionHeatmap = new MatchHeatmapCardController(this.postmatchHeatmapMountEl, {
-      mode: 'compact',
-      endpoint: '/api/matches/recent',
-      onCopyRecap: () => {
-        this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
-      },
     });
 
     window.addEventListener(
@@ -1597,6 +1411,10 @@ class Dp3WebApp {
       },
       onClose: () => {
         const hadRoom = Boolean(this.joinedRoomId);
+        this.sendNeutralSuspendInput();
+        this.clearRemoteRigs();
+        this.killcam.notifyMapSwitch();
+        this.spectatorBroadcastHud.renderKillcam(null);
         this.pendingAutoRejoin = hadRoom && !this.userDisconnected && Boolean(this.lastSession);
         this.joinedRoomId = null;
         this.playerId = null;
@@ -1612,6 +1430,8 @@ class Dp3WebApp {
       },
       onMessage: (msg) => {
         if (msg.type === 'welcome') {
+          const prevMapName = this.loadedMapName;
+          const prevRoomMode = this.activeRoomMode;
           this.playerId = msg.playerId;
           this.joinedRoomId = msg.roomId;
           this.activeScrimState = msg.scrim ?? null;
@@ -1632,13 +1452,14 @@ class Dp3WebApp {
           this.engine.clearIntermissionCamera();
           this.scrimPanel.update(this.activeScrimState, { localPlayerId: msg.playerId });
           this.scrimPanel.updateBanner(this.activeScrimState, { localPlayerId: msg.playerId });
-          this.demoStudio.recorder.setLocalPlayerId(msg.playerId);
-          this.demoStudio.recorder.setMeta({
+          this.demoRecorder.setLocalPlayerId(msg.playerId);
+          this.demoRecorder.setMeta({
             roomId: msg.roomId,
             mapName: msg.mapName,
             settings: msg.settings,
             localPlayerId: msg.playerId,
           });
+          this.clearRemoteRigs();
           this.latestSnap = null;
           this.lastMyKills = -1;
           this.lastAliveState = false;
@@ -1648,7 +1469,11 @@ class Dp3WebApp {
           this.lastSlotHighlightMarker = null;
           this.lastAttackerInfo = null;
           this.broadcastJumpTargetId = null;
-          this.killcam.reset();
+          if (prevMapName && msg.mapName !== prevMapName) {
+            this.killcam.notifyMapSwitch();
+          } else {
+            this.killcam.notifyModeSwitch();
+          }
           this.spectatorBroadcastHud.renderKillcam(null);
           this.spectatorBroadcastHud.update(null);
           this.gamemodeHud.update(null);
@@ -1693,6 +1518,9 @@ class Dp3WebApp {
           const joinedRoomSummary = msg.rooms.find((r) => r.id === msg.roomId);
           if (joinedRoomSummary && isGameMode(joinedRoomSummary.mode)) {
             this.activeRoomMode = joinedRoomSummary.mode;
+            if (joinedRoomSummary.mode !== prevRoomMode) {
+              this.killcam.notifyModeSwitch();
+            }
             this.setSelectedMode(joinedRoomSummary.mode);
           }
           this.applyAuthoritativeRoomSettings(msg.settings);
@@ -1718,6 +1546,10 @@ class Dp3WebApp {
           if (isGameMode(msg.mode)) {
             const modeChangedOnServer = msg.mode !== this.activeRoomMode;
             this.activeRoomMode = msg.mode;
+            if (modeChangedOnServer) {
+              this.killcam.notifyModeSwitch();
+              this.spectatorBroadcastHud.renderKillcam(null);
+            }
             // Preserve pending mode choices in Maps & Match when an unrelated meta tick arrives!
             if (modeChangedOnServer || this.lobbyEl.classList.contains('hidden')) {
               this.setSelectedMode(msg.mode);
@@ -1770,7 +1602,9 @@ class Dp3WebApp {
       this.inviteRoomId = room && /^[A-Za-z0-9_-]{1,32}$/.test(room) ? room : null;
       this.inviteMapName = map && /^[A-Za-z0-9_-]{1,32}$/.test(map) ? map : null;
       this.inviteMode = modeRaw && isGameMode(modeRaw) ? modeRaw : null;
-      this.pendingDemoDeepLink = parseDemoDeepLink(window.location.search);
+      const parsedDemoLink = parseReplayDeepLink(window.location.search);
+      this.pendingDemoDeepLinkSearch = parsedDemoLink ? window.location.search : null;
+      this.pendingDemoDeepLinkFilename = parsedDemoLink ? parsedDemoLink.filename : null;
       this.pendingScrimDeepLink = parseScrimDeepLink(window.location.search, window.location.pathname);
       this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
       this.pendingPracticeDeepLink = practiceRaw === '1' || practiceRaw === 'true';
@@ -1779,7 +1613,8 @@ class Dp3WebApp {
       this.inviteRoomId = null;
       this.inviteMapName = null;
       this.inviteMode = null;
-      this.pendingDemoDeepLink = null;
+      this.pendingDemoDeepLinkSearch = null;
+      this.pendingDemoDeepLinkFilename = null;
       this.pendingScrimDeepLink = null;
       this.pendingArmoryDeepLink = false;
       this.pendingPracticeDeepLink = false;
@@ -1827,12 +1662,295 @@ class Dp3WebApp {
     this.gamemodeVfx.dispose();
     this.atmosphere.dispose();
     this.mapSoundscape.dispose();
-    this.killcam.reset();
+    this.killcam.notifyMapSwitch();
     this.spectatorBroadcastHud.destroy();
     this.gamemodeHud.destroy();
     this.controlsPanel.dispose();
-    this.practiceVfx.dispose();
-    this.practiceHud.destroy();
+    this.practiceVfx?.dispose();
+    this.practiceHud?.destroy();
+    this.armoryBench?.dispose?.();
+    this.demoStudio?.dispose();
+  }
+
+  private isDemoReplaying(): boolean {
+    return Boolean(this.demoStudio?.isReplaying());
+  }
+
+  private downloadDemoBytes(bytes: Uint8Array, filename?: string): void {
+    if (this.demoStudio) {
+      this.demoStudio.downloadDemo(bytes, filename);
+      return;
+    }
+    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+    const mapSlug = (this.loadedMapName || 'dp3').replace(/[^a-z0-9_-]/gi, '');
+    const outName = filename || `dp3_${mapSlug}_${Date.now()}.dp3demo`;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = outName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  private async ensureArmoryBench(): Promise<ArmoryBenchController> {
+    if (this.armoryBench) return this.armoryBench;
+    if (!this.armoryBenchPromise) {
+      this.armoryBenchPromise = import('./render/armory/armoryBench.js').then(({ ArmoryBenchController }) => {
+        const bench = new ArmoryBenchController({
+          initialMarker: this.activeMarker,
+          initialBarrel: this.activeBarrel,
+          initialFinish: this.settings.armoryFinish,
+          initialTeamColor: this.fpTeamColor ?? 'blue',
+          initialVisualStyle: this.settings.weaponStyle,
+          getMountRoot: () => this.lobbyMenu.getArmoryBenchMountRoot(),
+          onLoadoutChange: (st) => {
+            let changedSettings = false;
+            if (st.finish !== this.settings.armoryFinish) {
+              this.settings.armoryFinish = st.finish;
+              this.fpRig.setFinish?.(st.finish);
+              changedSettings = true;
+            }
+            if (st.visualStyle !== this.settings.weaponStyle) {
+              this.settings.weaponStyle = st.visualStyle;
+              this.fpRig.setVisualStyle?.(st.visualStyle);
+              changedSettings = true;
+            }
+            if (changedSettings) {
+              this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
+              saveSettings(this.settings);
+            }
+            if (!this.joinedRoomId) {
+              this.activeMarker = st.marker;
+              this.activeBarrel = st.barrel;
+              this.fpRig.setMarker(st.marker, st.barrel);
+            } else if (st.marker !== this.activeMarker) {
+              this.selectMarker(st.marker);
+            }
+          },
+          onBenchAction: (action) => {
+            this.sound.unlock();
+            const curMarker = this.armoryBench?.getState().marker ?? this.activeMarker;
+            if (action === 'fire') {
+              this.sound.playMarkerShot(curMarker);
+            } else if (action === 'pump') {
+              this.sound.playMarkerEquip('pgp');
+            } else if (action === 'co2_swap') {
+              this.sound.playPickup('co2');
+            } else if (action === 'paint_splash') {
+              this.sound.playSplat(true, 1.5);
+            } else if (action === 'inspect') {
+              this.sound.playMarkerEquip(curMarker);
+            }
+          },
+          onDeploy: () => {
+            this.armoryDeploying = true;
+            this.armoryBench?.close();
+            this.armoryDeploying = false;
+            this.playBtn.click();
+          },
+          onClose: () => {
+            this.engine.setArmoryRenderOverride(null);
+            this.clearArmoryQueryFromUrl();
+            if (!this.armoryDeploying) {
+              this.lobbyEl.classList.remove('hidden');
+              this.renderRoomsListIfDirty();
+              this.syncPauseTeamSwitchBar();
+            }
+          },
+        });
+        this.armoryBench = bench;
+        return bench;
+      }).catch((err) => {
+        this.armoryBenchPromise = null;
+        throw err;
+      });
+    }
+    return this.armoryBenchPromise;
+  }
+
+  private async ensureDemoStudio(): Promise<DemoStudioHandle> {
+    if (this.demoStudio) return this.demoStudio;
+    if (!this.demoStudioPromise) {
+      this.demoStudioPromise = import('./replay/index.js').then(({ createDemoStudio }) => {
+        const studio = createDemoStudio(
+          {
+            onReplayStart: (header) => {
+              this.sendNeutralSuspendInput();
+              this.clearRemoteRigs();
+              this.killcam.notifyMapSwitch();
+              this.spectatorBroadcastHud.renderKillcam(null);
+              this.spectatorBroadcastHud.update(null);
+              this.gamemodeHud.update(null);
+              this.gamemodeVfx.clear();
+              this.replayFreeCamInitialized = false;
+              this.replayDragLooking = false;
+              this.chatHud.closeInput();
+              this.engine.clearIntermissionCamera();
+              this.dp2Hud.setReplayBarActive(true);
+              const rawTitle = (header.sourceFilename || header.mapName || 'DEMO')
+                .replace(/\.(?:dm2|dp3demo)$/i, '')
+                .replace(/_/g, ' ')
+                .trim();
+              this.activeReplayTitle = rawTitle || 'DEMO';
+              this.roomChip.textContent = `REPLAY • ${this.activeReplayTitle}`;
+              this.lobbyEl.classList.add('hidden');
+              this.hudEl.classList.remove('hidden');
+              this.elimOverlay.classList.add('hidden');
+              this.intermissionVoteOverlayEl.classList.add('hidden');
+              if (this.pointerLocked) {
+                this.suppressLobbyOnPointerUnlock = true;
+                document.exitPointerLock?.();
+              }
+              if (header.mapName && header.mapName !== this.loadedMapName) {
+                const cat = this.catalog.find((m) => m.name === header.mapName);
+                const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
+                void this.ensureMapLoaded(header.mapName, source, {
+                  curtainMode: 'full',
+                  isDemo: true,
+                  demoName: this.activeReplayTitle || header.mapName,
+                });
+              }
+            },
+            onReplayStop: () => {
+              this.replayFreeCamInitialized = false;
+              this.replayDragLooking = false;
+              this.activeReplayTitle = '';
+              this.lastHudDigest = '';
+              this.dp2Hud.setReplayBarActive(false);
+              this.clearRemoteRigs();
+              this.droppedGear.syncDrops(null, 0);
+              this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
+              this.dp2Console.crosshair.setVisible(true);
+              if (!this.joinedRoomId) {
+                this.clearDemoQueryFromUrl();
+                this.lobbyMenu.setInMatch(false);
+                this.lobbyEl.classList.remove('hidden');
+                this.hudEl.classList.add('hidden');
+                this.renderRoomsListIfDirty();
+              }
+              this.showStudioToast('EXITED REPLAY STUDIO', 1400);
+            },
+            onToast: (msg) => {
+              this.showStudioToast(msg, 2200);
+            },
+          },
+          { recorder: this.demoRecorder },
+        );
+        this.demoStudio = studio;
+        return studio;
+      }).catch((err) => {
+        this.demoStudioPromise = null;
+        throw err;
+      });
+    }
+    return this.demoStudioPromise;
+  }
+
+  private async loadMatchHeatmapModule(): Promise<typeof import('./ui/matchHeatmapCard.js')> {
+    if (!this.matchHeatmapModPromise) {
+      this.matchHeatmapModPromise = import('./ui/matchHeatmapCard.js').catch((err) => {
+        this.matchHeatmapModPromise = null;
+        throw err;
+      });
+    }
+    return this.matchHeatmapModPromise;
+  }
+
+  private async loadMatchHeatmapBrowser(): Promise<void> {
+    try {
+      if (!this.matchHeatmapBrowser) {
+        const { MatchHeatmapCardController } = await this.loadMatchHeatmapModule();
+        this.matchHeatmapBrowser = new MatchHeatmapCardController(
+          document.getElementById('match-heatmap-browser-mount'),
+          {
+            mode: 'browser',
+            endpoint: '/api/matches/recent',
+            onCopyRecap: () => {
+              this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
+            },
+          },
+        );
+      }
+      await this.matchHeatmapBrowser.fetchRecentMatches('/api/matches/recent');
+    } catch {
+      this.matchHeatmapBrowserLoaded = false;
+    }
+  }
+
+  private async ensurePracticeSubsystems(): Promise<void> {
+    if (this.practiceSession && this.practiceHud && this.practiceVfx) return;
+    if (!this.practiceLoadPromise) {
+      this.practiceLoadPromise = Promise.all([
+        import('./practice/practiceMode.js'),
+        import('./practice/practiceHud.js'),
+        import('./visuals/practiceVfx.js'),
+      ])
+        .then(([modeMod, hudMod, vfxMod]) => {
+          const { PracticeSessionController } = modeMod;
+          const { PracticeHudController } = hudMod;
+          const { PracticeOverlayVfx } = vfxMod;
+
+          const session = new PracticeSessionController();
+          const vfx = new PracticeOverlayVfx(this.engine.scene);
+          const hud = new PracticeHudController({
+            onSelectCourse: (courseId) => {
+              session.selectCourse(courseId);
+              this.syncPracticeVfxFromSession();
+              hud.update(session.getSnapshot());
+            },
+            onResetRun: () => {
+              this.practiceInstantRespawn();
+            },
+            onSaveCheckpoint: (slot) => {
+              this.practiceSaveCheckpoint(slot);
+            },
+            onRestoreCheckpoint: (slot) => {
+              this.practiceRestoreCheckpoint(slot);
+            },
+            onCycleCheckpoint: (delta) => {
+              const cp = session.cycleCheckpoint(delta);
+              this.syncPracticeVfxFromSession();
+              hud.update(session.getSnapshot());
+              if (cp) this.showStudioToast(`ACTIVE CHECKPOINT: ${cp.label}`, 1000);
+            },
+            onClearCheckpoints: () => {
+              session.clearCheckpoints();
+              this.syncPracticeVfxFromSession();
+              hud.update(session.getSnapshot());
+              this.showStudioToast('CLEARED MAP CHECKPOINTS', 1100);
+            },
+            onToggleArcPreview: () => {
+              const enabled = session.toggleArcPreview();
+              if (!enabled) vfx.setGrenadeArc(null, performance.now() * 0.001);
+              hud.update(session.getSnapshot());
+            },
+            onInstantRespawn: () => {
+              this.practiceInstantRespawn();
+            },
+            onExitPractice: () => {
+              this.exitSoloPractice(true);
+            },
+          });
+          hud.mount(document.body);
+          hud.setVisible(false);
+
+          this.practiceSession = session;
+          this.practiceVfx = vfx;
+          this.practiceHud = hud;
+          this.syncPracticeHudKeyLabels();
+        })
+        .catch((err) => {
+          this.practiceLoadPromise = null;
+          throw err;
+        });
+    }
+    await this.practiceLoadPromise;
   }
 
   private isInPlayableSession(): boolean {
@@ -1840,6 +1958,7 @@ class Dp3WebApp {
   }
 
   private syncPracticeHudKeyLabels(): void {
+    if (!this.practiceHud) return;
     const kb = this.dp2Console.keybinds;
     const saveKey = kb.getKeysForExactCommand('practice_save')[0];
     const loadKey = kb.getKeysForExactCommand('practice_load')[0];
@@ -1852,7 +1971,7 @@ class Dp3WebApp {
   }
 
   private syncPracticeVfxFromSession(): void {
-    if (!this.practiceActive) return;
+    if (!this.practiceActive || !this.practiceSession || !this.practiceVfx) return;
     const activeCourse = this.practiceSession.getActiveCourse();
     this.practiceVfx.setCourse(activeCourse);
     const pb = activeCourse ? this.practiceSession.getPersonalBest(activeCourse.id) : null;
@@ -1876,8 +1995,8 @@ class Dp3WebApp {
 
   private async enterSoloPractice(mapName?: string): Promise<void> {
     this.sound.unlock();
-    if (this.demoStudio.isReplaying()) this.demoStudio.exitReplay();
-    if (this.armoryBench.isOpen()) this.armoryBench.close();
+    if (this.demoStudio?.isReplaying()) this.demoStudio.exitReplay();
+    if (this.armoryBench?.isOpen()) this.armoryBench.close();
     this.controlsPanel.cancelCapture(true);
     this.sendNeutralSuspendInput();
 
@@ -1905,12 +2024,15 @@ class Dp3WebApp {
 
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
-    await this.ensureMapLoaded(chosenMap, source, {
-      curtainMode: 'full',
-      modeLabel: 'SOLO PRACTICE',
-    });
+    await Promise.all([
+      this.ensurePracticeSubsystems(),
+      this.ensureMapLoaded(chosenMap, source, {
+        curtainMode: 'full',
+        modeLabel: 'SOLO PRACTICE',
+      }),
+    ]);
 
-    if (!this.currentMap || !this.currentCollider) {
+    if (!this.currentMap || !this.currentCollider || !this.practiceSession || !this.practiceHud || !this.practiceVfx) {
       this.showStudioToast('UNABLE TO LOAD MAP FOR SOLO PRACTICE', 2400);
       this.lobbyEl.classList.remove('hidden');
       this.hudEl.classList.add('hidden');
@@ -1918,7 +2040,7 @@ class Dp3WebApp {
     }
 
     this.clearRemoteRigs();
-    this.killcam.reset();
+    this.killcam.notifyMapSwitch();
     this.spectatorBroadcastHud.renderKillcam(null);
     this.spectatorBroadcastHud.update(null);
     this.gamemodeHud.update(null);
@@ -2034,10 +2156,10 @@ class Dp3WebApp {
     this.playerId = null;
     this.latestSnap = null;
     this.lastAliveState = false;
-    this.practiceSession.exit();
-    this.practiceHud.setVisible(false);
-    this.practiceVfx.clear();
-    this.practiceVfx.setEnabled(false);
+    this.practiceSession?.exit();
+    this.practiceHud?.setVisible(false);
+    this.practiceVfx?.clear();
+    this.practiceVfx?.setEnabled(false);
     this.clearLocalPredictedBalls();
     this.vfx.clearSplats();
     this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
@@ -2058,7 +2180,7 @@ class Dp3WebApp {
   }
 
   private practiceSaveCheckpoint(slot?: number): void {
-    if (!this.practiceActive) return;
+    if (!this.practiceActive || !this.practiceSession || !this.practiceHud) return;
     const cp = this.practiceSession.saveCheckpoint(
       {
         origin: [this.localPmove.origin[0], this.localPmove.origin[1], this.localPmove.origin[2]],
@@ -2074,7 +2196,7 @@ class Dp3WebApp {
   }
 
   private practiceRestoreCheckpoint(slot?: number): void {
-    if (!this.practiceActive || !this.practiceWorld) return;
+    if (!this.practiceActive || !this.practiceWorld || !this.practiceSession || !this.practiceHud) return;
     const restored = this.practiceSession.restoreCheckpoint(slot);
     if (!restored) {
       this.showStudioToast('NO CHECKPOINT SAVED YET', 1300);
@@ -2119,7 +2241,7 @@ class Dp3WebApp {
   }
 
   private practiceInstantRespawn(): void {
-    if (!this.practiceActive || !this.practiceWorld) return;
+    if (!this.practiceActive || !this.practiceWorld || !this.practiceSession || !this.practiceHud) return;
     const simPlayer = this.practiceWorld.players.get(this.practicePlayerId);
     if (!simPlayer) return;
     const activeCourse = this.practiceSession.getActiveCourse();
@@ -2176,6 +2298,19 @@ class Dp3WebApp {
         return;
       }
       if (matched) {
+        if (!this.intermissionHeatmap) {
+          const { MatchHeatmapCardController } = await this.loadMatchHeatmapModule();
+          this.intermissionHeatmap = new MatchHeatmapCardController(this.postmatchHeatmapMountEl, {
+            mode: 'compact',
+            endpoint: '/api/matches/recent',
+            onCopyRecap: () => {
+              this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
+            },
+          });
+        }
+        if (this.intermissionHeatmapFetchedKey !== key || !this.isIntermissionVoteActive()) {
+          return;
+        }
         this.intermissionHeatmap.renderMatch(matched);
         this.postmatchHeatmapMountEl.classList.remove('hidden');
       } else {
@@ -2201,8 +2336,9 @@ class Dp3WebApp {
     this.lastSentJump = false;
     this.jumpReleasedSinceTick = false;
     this.cancelGrenadeCook();
+    this.scoreboardHud.setVisible(false);
 
-    if (this.joinedRoomId && this.net.isConnected() && !this.demoStudio.isReplaying()) {
+    if (this.joinedRoomId && this.net.isConnected() && !this.isDemoReplaying()) {
       const slotIdx = (this.inputRingHead + this.inputRingCount) & (INPUT_POOL_CAP - 1);
       if (this.inputRingCount < INPUT_POOL_CAP) {
         this.inputRingCount++;
@@ -2362,7 +2498,7 @@ class Dp3WebApp {
     if (!isAnodizedFinishId(finishId)) return;
     this.settings.armoryFinish = finishId;
     this.fpRig.setFinish?.(finishId);
-    this.armoryBench.setFinish(finishId);
+    this.armoryBench?.setFinish(finishId);
     this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
     saveSettings(this.settings);
   }
@@ -2371,13 +2507,13 @@ class Dp3WebApp {
     if (!isWeaponVisualStyle(style)) return;
     this.settings.weaponStyle = style;
     this.fpRig.setVisualStyle?.(style);
-    this.armoryBench.setVisualStyle(style);
+    this.armoryBench?.setVisualStyle(style);
     this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
     saveSettings(this.settings);
   }
 
-  private openArmoryBench(): void {
-    if (this.armoryBench.isOpen()) return;
+  private async openArmoryBench(): Promise<void> {
+    if (this.armoryBench?.isOpen()) return;
     this.sound.unlock();
     this.sendNeutralSuspendInput();
     this.dp2Console.close();
@@ -2386,17 +2522,23 @@ class Dp3WebApp {
       this.suppressLobbyOnPointerUnlock = true;
       document.exitPointerLock?.();
     }
-    this.lobbyEl.classList.add('hidden');
-    this.armoryBench.open({
-      marker: this.activeMarker,
-      barrel: this.activeBarrel,
-      finish: this.settings.armoryFinish,
-      teamColor: this.fpTeamColor ?? 'blue',
-      visualStyle: this.settings.weaponStyle,
-    });
-    this.engine.setArmoryRenderOverride((renderer) => {
-      this.armoryBench.render(renderer, this.cachedViewportW, this.cachedViewportH);
-    });
+    try {
+      const bench = await this.ensureArmoryBench();
+      if (bench.isOpen()) return;
+      this.lobbyEl.classList.add('hidden');
+      bench.open({
+        marker: this.activeMarker,
+        barrel: this.activeBarrel,
+        finish: this.settings.armoryFinish,
+        teamColor: this.fpTeamColor ?? 'blue',
+        visualStyle: this.settings.weaponStyle,
+      });
+      this.engine.setArmoryRenderOverride((renderer) => {
+        bench.render(renderer, this.cachedViewportW, this.cachedViewportH);
+      });
+    } catch {
+      this.showStudioToast('UNABLE TO OPEN ARMORY BENCH', 2200);
+    }
   }
 
   private clearDemoQueryFromUrl(): void {
@@ -2415,6 +2557,7 @@ class Dp3WebApp {
 
   private async refreshServerDemos(): Promise<void> {
     try {
+      const { fetchServerDemos } = await import('./replay/index.js');
       const res = await fetchServerDemos();
       this.lobbyMenu.setServerDemos(res.demos, res.pballMounted);
     } catch {
@@ -2432,7 +2575,8 @@ class Dp3WebApp {
     this.hudEl.classList.remove('hidden');
     this.showStudioToast(`LOADING ${label}${mapHint}...`, 4000);
     try {
-      const header = await this.demoStudio.loadDemoUrl(demo.url, {
+      const studio = await this.ensureDemoStudio();
+      const header = await studio.loadDemoUrl(demo.url, {
         filename: demo.filename,
         autoPlay: true,
         showUi: true,
@@ -2468,7 +2612,8 @@ class Dp3WebApp {
     this.hudEl.classList.remove('hidden');
     this.showStudioToast(`LOADING ${file.name}...`, 4000);
     try {
-      const header = await this.demoStudio.loadDemoFile(file, {
+      const studio = await this.ensureDemoStudio();
+      const header = await studio.loadDemoFile(file, {
         filename: file.name,
         autoPlay: true,
         showUi: true,
@@ -2494,13 +2639,19 @@ class Dp3WebApp {
     }
   }
 
-  private async launchDemoDeepLink(link: DemoDeepLink): Promise<void> {
+  private async launchDemoDeepLink(search: string, filenameHint: string): Promise<void> {
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
-    const cleanLabel = link.filename.replace(/\.(?:dm2|dp3demo)$/i, '').replace(/_/g, ' ');
+    const cleanLabel = filenameHint.replace(/\.(?:dm2|dp3demo)$/i, '').replace(/_/g, ' ');
     this.showStudioToast(`LOADING ${cleanLabel.toUpperCase()}...`, 5000);
     try {
-      const header = await this.demoStudio.loadDeepLink(link, {
+      const [replayMod, studio] = await Promise.all([
+        import('./replay/index.js'),
+        this.ensureDemoStudio(),
+      ]);
+      const link = replayMod.parseDemoDeepLink(search);
+      if (!link) throw new Error('Invalid replay link');
+      const header = await studio.loadDeepLink(link, {
         autoPlay: true,
         showUi: true,
       });
@@ -2523,7 +2674,7 @@ class Dp3WebApp {
       this.lobbyEl.classList.remove('hidden');
       this.hudEl.classList.add('hidden');
       this.lobbyMenu.setActiveTab('replays');
-      this.lobbyMenu.setReplaysStatus(`Could not load "${link.filename}": ${msg}`, 'error');
+      this.lobbyMenu.setReplaysStatus(`Could not load "${filenameHint}": ${msg}`, 'error');
       this.showStudioToast(`DEMO LINK FAILED: ${msg}`, 3200);
       const fallback = this.catalog[0];
       if (fallback) {
@@ -2534,6 +2685,8 @@ class Dp3WebApp {
 
   private handleTeamSwitchChoice(choice: TeamSwitchChoice): void {
     if (!this.joinedRoomId) return;
+    this.killcam.notifyTeamSwitch();
+    this.spectatorBroadcastHud.renderKillcam(null);
     const target = toJoinTeamTarget(choice);
     this.net.joinTeam(target);
     this.scoreboardHud.resetDirty();
@@ -2555,6 +2708,8 @@ class Dp3WebApp {
 
   private handleConsoleTeamCommand(choice: ConsoleTeamChoice): string | void {
     if (!this.joinedRoomId) return 'Join a match first to switch teams.';
+    this.killcam.notifyTeamSwitch();
+    this.spectatorBroadcastHud.renderKillcam(null);
     if (choice === 'auto') {
       this.net.joinTeam('auto');
       return 'Joined auto-balanced team.';
@@ -2993,9 +3148,18 @@ class Dp3WebApp {
 
   private clearRemoteRigs(): void {
     for (const rem of this.remotes.values()) {
+      resetRemoteInterpBuffer(rem.interp);
       this.engine.scene.remove(rem.rig.root);
     }
     this.remotes.clear();
+    this.remoteInterpClock.reset(this.net.binaryActive);
+  }
+
+  private resetRemoteInterpBuffers(): void {
+    this.remoteInterpClock.reset(this.net.binaryActive);
+    for (const rem of this.remotes.values()) {
+      resetRemoteInterpBuffer(rem.interp);
+    }
   }
 
   private syncFlagBaseStatesFromSnap(snap: WorldSnapshot, mySnap?: PlayerSnapshot): void {
@@ -3112,13 +3276,15 @@ class Dp3WebApp {
     this.net.connect();
     await this.refreshLobbyMeta();
 
-    const deepLink = this.pendingDemoDeepLink;
-    this.pendingDemoDeepLink = null;
+    const deepLinkSearch = this.pendingDemoDeepLinkSearch;
+    const deepLinkFilename = this.pendingDemoDeepLinkFilename;
+    this.pendingDemoDeepLinkSearch = null;
+    this.pendingDemoDeepLinkFilename = null;
     this.lastFramePerfMs = performance.now();
     requestAnimationFrame((t) => this.frameLoop(t));
 
-    if (deepLink) {
-      await this.launchDemoDeepLink(deepLink);
+    if (deepLinkSearch && deepLinkFilename) {
+      await this.launchDemoDeepLink(deepLinkSearch, deepLinkFilename);
     } else if (this.pendingPracticeDeepLink) {
       this.pendingPracticeDeepLink = false;
       await this.enterSoloPractice(this.inviteMapName ?? undefined);
@@ -3135,7 +3301,7 @@ class Dp3WebApp {
     } else {
       if (this.pendingArmoryDeepLink) {
         this.pendingArmoryDeepLink = false;
-        this.openArmoryBench();
+        void this.openArmoryBench();
       }
       const invitedEntry = this.inviteMapName
         ? this.catalog.find((m) => m.name.toLowerCase() === this.inviteMapName!.toLowerCase())
@@ -4185,38 +4351,6 @@ class Dp3WebApp {
     return fallback;
   }
 
-  private sampleRemoteAtTime(rem: RemoteInterp, renderTimeMs: number, out: RemotePoseScratch): void {
-    const sArr = rem.samples;
-    const head = rem.sampleHead;
-    const count = rem.sampleCount;
-    let a = sArr[head];
-    let b = sArr[(head + count - 1) % REMOTE_RING_CAP];
-    if (renderTimeMs <= a.timeMs) {
-      b = a;
-    } else if (renderTimeMs >= b.timeMs) {
-      a = b;
-    } else {
-      for (let i = count - 1; i >= 1; i--) {
-        const prev = sArr[(head + i - 1) % REMOTE_RING_CAP];
-        if (prev.timeMs <= renderTimeMs) {
-          a = prev;
-          b = sArr[(head + i) % REMOTE_RING_CAP];
-          break;
-        }
-      }
-    }
-    const span = b.timeMs - a.timeMs;
-    const f = span > 0.1 ? Math.max(0, Math.min(1, (renderTimeMs - a.timeMs) / span)) : 1;
-    out.x = a.x + (b.x - a.x) * f;
-    out.y = a.y + (b.y - a.y) * f;
-    out.z = a.z + (b.z - a.z) * f;
-    let dyaw = b.yaw - a.yaw;
-    while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-    while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-    out.yaw = a.yaw + dyaw * f;
-    out.pitch = a.pitch + (b.pitch - a.pitch) * f;
-  }
-
   private updateSpectateBanner(
     visible: boolean,
     mode: 'chase' | 'free',
@@ -4540,8 +4674,8 @@ class Dp3WebApp {
           this.isIntermissionVoteActive() ||
           this.dp2Console.isOpen() ||
           this.chatHud.isTyping() ||
-          this.demoStudio.isReplaying() ||
-          this.armoryBench.isOpen()
+          this.isDemoReplaying() ||
+          this.armoryBench?.isOpen()
         ) {
           this.suppressLobbyOnPointerUnlock = false;
         } else {
@@ -4556,6 +4690,13 @@ class Dp3WebApp {
     window.addEventListener('blur', () => {
       this.sendNeutralSuspendInput();
       this.replayDragLooking = false;
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this.sendNeutralSuspendInput();
+        this.replayDragLooking = false;
+      }
     });
 
     // Classic Q2 Mouse2 (+jump) / Custom Mouse Binds: suppress browser right-click context menu on canvas & active play
@@ -4576,11 +4717,11 @@ class Dp3WebApp {
         this.controlsPanel.isCapturing() ||
         this.dp2Console.isOpen() ||
         this.chatHud.isTyping() ||
-        this.armoryBench.isOpen()
+        this.armoryBench?.isOpen()
       ) {
         return;
       }
-      if (this.demoStudio.isReplaying()) {
+      if (this.demoStudio?.isReplaying()) {
         if (e.button === 0 && this.demoStudio.player.getState().povMode === 'free') {
           this.replayDragLooking = true;
         }
@@ -4649,7 +4790,7 @@ class Dp3WebApp {
     // High-polling 1000Hz-8000Hz gaming mouse support via pointerrawupdate + getCoalescedEvents!
     if ('onpointerrawupdate' in window) {
       window.addEventListener('pointerrawupdate', (ev) => {
-        if (!this.pointerLocked || this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench.isOpen()) return;
+        if (!this.pointerLocked || this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench?.isOpen()) return;
         this.usingRawPointer = true;
         const pe = ev as PointerEvent;
         const coalesced = pe.getCoalescedEvents?.();
@@ -4668,7 +4809,7 @@ class Dp3WebApp {
     }
 
     window.addEventListener('mousemove', (e) => {
-      if (this.demoStudio.isReplaying()) {
+      if (this.demoStudio?.isReplaying()) {
         if (this.replayDragLooking && this.demoStudio.player.getState().povMode === 'free') {
           this.replayFreeYaw -= e.movementX * this.mouseSensRad;
           const nextP = this.replayFreePitch - e.movementY * this.mouseSensRad;
@@ -4676,7 +4817,7 @@ class Dp3WebApp {
         }
         return;
       }
-      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench.isOpen()) return;
+      if (!this.pointerLocked || this.usingRawPointer || this.dp2Console.isOpen() || this.chatHud.isTyping() || this.armoryBench?.isOpen()) return;
       this.applyMouseDelta(e.movementX, e.movementY);
     });
 
@@ -4690,8 +4831,8 @@ class Dp3WebApp {
           !this.isInPlayableSession() ||
           this.dp2Console.isOpen() ||
           this.chatHud.isTyping() ||
-          this.demoStudio.isReplaying() ||
-          this.armoryBench.isOpen()
+          this.isDemoReplaying() ||
+          this.armoryBench?.isOpen()
         ) {
           return;
         }
@@ -4714,7 +4855,7 @@ class Dp3WebApp {
     );
 
     window.addEventListener('keydown', (e) => {
-      if (this.controlsPanel.isCapturing() || this.dp2Console.isOpen() || this.armoryBench.isOpen()) return;
+      if (this.controlsPanel.isCapturing() || this.dp2Console.isOpen() || this.armoryBench?.isOpen()) return;
       if (this.chatHud.isTyping()) {
         this.chatHud.handleKeyDown(e);
         return;
@@ -4728,13 +4869,17 @@ class Dp3WebApp {
       ) {
         return;
       }
+      if (e.code === 'Escape' && !e.repeat) {
+        this.sendNeutralSuspendInput();
+        return;
+      }
       if (e.code === 'F7') {
         e.preventDefault();
         if (!e.repeat) {
-          const bytes = this.demoStudio.captureHighlight(15);
+          const bytes = this.demoRecorder.captureHighlight(15);
           if (bytes) {
             this.lastDemoBytes = bytes;
-            this.demoStudio.downloadDemo(bytes);
+            this.downloadDemoBytes(bytes);
             this.showStudioToast('15s HIGHLIGHT SAVED (.dp3demo)!', 2400);
           } else {
             this.showStudioToast('HIGHLIGHT BUFFER EMPTY — PLAY A FEW SECONDS FIRST', 1800);
@@ -4742,7 +4887,7 @@ class Dp3WebApp {
         }
         return;
       }
-      if (this.demoStudio.isReplaying()) {
+      if (this.isDemoReplaying()) {
         this.keys.add(e.code);
         return;
       }
@@ -4784,7 +4929,7 @@ class Dp3WebApp {
       }
 
       // Solo Practice quick checkpoint cycle ([ / ]) when unbound to another command
-      if (this.practiceActive && inPlayCanvas && !e.repeat) {
+      if (this.practiceActive && this.practiceSession && this.practiceHud && inPlayCanvas && !e.repeat) {
         if (e.code === 'BracketRight' && !this.dp2Console.keybinds.resolveKeyEvent(e.code)) {
           const cp = this.practiceSession.cycleCheckpoint(1);
           this.syncPracticeVfxFromSession();
@@ -5022,6 +5167,9 @@ class Dp3WebApp {
             this.currentMap = parsedMap;
             this.currentCollider = nextCollider;
             this.mapSurface = inferSurfaceForMap(parsedMap.name);
+            this.killcam.notifyMapSwitch();
+            this.spectatorBroadcastHud.renderKillcam(null);
+            this.resetRemoteInterpBuffers();
             this.predictedStep = 0;
             this.clearLocalPredictedBalls();
             this.visor.clear();
@@ -5165,39 +5313,20 @@ class Dp3WebApp {
     }
   }
 
-  private pushRemoteSample(
-    rem: RemoteInterp,
-    timeMs: number,
-    x: number,
-    y: number,
-    z: number,
-    yaw: number,
-    pitch: number,
-  ): void {
-    const idx = (rem.sampleHead + rem.sampleCount) % REMOTE_RING_CAP;
-    if (rem.sampleCount < REMOTE_RING_CAP) {
-      rem.sampleCount++;
-    } else {
-      rem.sampleHead = (rem.sampleHead + 1) % REMOTE_RING_CAP;
-    }
-    const slot = rem.samples[idx];
-    slot.timeMs = timeMs;
-    slot.x = x;
-    slot.y = y;
-    slot.z = z;
-    slot.yaw = yaw;
-    slot.pitch = pitch;
-  }
-
   private onSnapshot(snap: WorldSnapshot): void {
     const now = performance.now();
-    this.demoStudio.pushLiveSnapshot(snap, now);
+    this.demoRecorder.pushSnapshot(snap, now);
     this.latestSnap = snap;
-    this.activeRoomMode = snap.mode;
+    if (snap.mode !== this.activeRoomMode) {
+      this.activeRoomMode = snap.mode;
+      this.killcam.notifyModeSwitch();
+      this.spectatorBroadcastHud.renderKillcam(null);
+    }
     this.lastSnapAtPerfMs = now;
-    if (this.demoStudio.isReplaying()) {
+    if (this.isDemoReplaying()) {
       return;
     }
+    this.remoteInterpClock.observeSnapshot(now, this.net.binaryActive, this.net.jitterMs);
     if (snap.rooms.length > 0) {
       this.rooms = snap.rooms;
       this.renderRoomsListIfDirty();
@@ -5363,7 +5492,7 @@ class Dp3WebApp {
       alive: Boolean(mySnap?.alive),
       isSpectator: isSpecOrObs,
       isPractice: this.practiceActive,
-      isReplay: this.demoStudio.isReplaying(),
+      isReplay: this.isDemoReplaying(),
     });
     if (snap.matchOver) {
       this.killcam.notifyMatchEnd();
@@ -5386,6 +5515,8 @@ class Dp3WebApp {
       this.fpRig.setNoAir?.(Boolean(mySnap.noAir));
 
       if (this.lastRoundNumber > 0 && snap.roundNumber !== this.lastRoundNumber) {
+        this.killcam.notifyRoundReset();
+        this.spectatorBroadcastHud.renderKillcam(null);
         this.needsSpawnYawSync = true;
         this.visor.clear();
         this.fpRig.clearPaintSplash?.();
@@ -5409,7 +5540,7 @@ class Dp3WebApp {
       if (justEliminated) {
         this.combatFeedback.resetStreak();
         this.cameraJuice.resetSprings();
-        if (!snap.matchOver && !isSpecOrObs && !this.practiceActive && !this.demoStudio.isReplaying()) {
+        if (!snap.matchOver && !isSpecOrObs && !this.practiceActive && !this.isDemoReplaying()) {
           let killerId = '';
           let killerName = '';
           let killerTeam: TeamId = 1;
@@ -5449,7 +5580,7 @@ class Dp3WebApp {
               triggerTimeMs: now,
               isSpectator: isSpecOrObs,
               isPractice: this.practiceActive,
-              isReplay: this.demoStudio.isReplaying(),
+              isReplay: this.isDemoReplaying(),
             });
           }
         }
@@ -5628,6 +5759,10 @@ class Dp3WebApp {
     // Push timestamped samples into each remote player's preallocated interpolation ring
     const localTeam: TeamId | 0 = mySnap?.team ?? 0;
     const localTeamChanged = localTeam !== this.lastLocalTeam;
+    if (localTeamChanged && this.lastLocalTeam !== 0) {
+      this.killcam.notifyTeamSwitch();
+      this.spectatorBroadcastHud.renderKillcam(null);
+    }
     this.lastLocalTeam = localTeam;
     const activeScrim = snap.scrim ?? this.activeScrimState;
     if (activeScrim) {
@@ -5666,16 +5801,11 @@ class Dp3WebApp {
           this.settings.highContrastRim,
         );
         this.engine.scene.add(rig.root);
-        const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
-        for (let k = 0; k < REMOTE_RING_CAP; k++) {
-          ring[k] = { timeMs: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
-        }
+        const interp = createRemoteInterpBuffer(DEFAULT_REMOTE_INTERP_RING_CAP);
         const poseVel: [number, number, number] = [p.velocity[0], p.velocity[1], p.velocity[2]];
         rem = {
           rig,
-          samples: ring,
-          sampleHead: 0,
-          sampleCount: 0,
+          interp,
           ducked: p.ducked,
           onGround: p.onGround ?? true,
           crouchSliding: p.crouchSliding ?? false,
@@ -5701,11 +5831,36 @@ class Dp3WebApp {
             dt: SIM_DT,
           },
         };
-        this.pushRemoteSample(rem, now, p.origin[0], p.origin[1], p.origin[2], p.yaw, p.pitch);
+        pushRemoteInterpSample(
+          rem.interp,
+          now,
+          p.origin[0],
+          p.origin[1],
+          p.origin[2],
+          p.yaw,
+          p.pitch,
+          p.velocity[0],
+          p.velocity[1],
+          p.velocity[2],
+          false,
+        );
         this.remotes.set(p.id, rem);
       } else {
-        this.pushRemoteSample(rem, now, p.origin[0], p.origin[1], p.origin[2], p.yaw, p.pitch);
-        if (p.alive && !rem.alive) {
+        const respawned = p.alive && !rem.alive;
+        pushRemoteInterpSample(
+          rem.interp,
+          now,
+          p.origin[0],
+          p.origin[1],
+          p.origin[2],
+          p.yaw,
+          p.pitch,
+          p.velocity[0],
+          p.velocity[1],
+          p.velocity[2],
+          respawned,
+        );
+        if (respawned) {
           rem.rig.clearPaintHits?.();
           rem.stepAccum = 0;
         }
@@ -6064,7 +6219,7 @@ class Dp3WebApp {
       nowPerfMs >= this.lowFpsGraceUntilPerfMs &&
       this.joinedRoomId &&
       this.lobbyEl.classList.contains('hidden') &&
-      !this.demoStudio.isReplaying()
+      !this.isDemoReplaying()
     ) {
       const tip = this.lowFpsAdvisor.update(0.25, fps, nativeHz, this.engine.preset);
       if (tip) {
@@ -6091,7 +6246,9 @@ class Dp3WebApp {
   }
 
   private renderReplayFrame(dtSec: number, nowPerfMs: number): void {
-    const snap = this.demoStudio.update(dtSec);
+    const studio = this.demoStudio;
+    if (!studio) return;
+    const snap = studio.update(dtSec);
     if (snap) {
       if (snap.mapName && snap.mapName !== this.loadedMapName) {
         const cat = this.catalog.find((m) => m.name === snap.mapName);
@@ -6099,7 +6256,7 @@ class Dp3WebApp {
         void this.ensureMapLoaded(snap.mapName, source);
       }
 
-      const st = this.demoStudio.player.getState();
+      const st = studio.player.getState();
       const povMode: ReplayPovMode = st.povMode;
       let povPlayer: PlayerSnapshot | null = null;
       if (st.povPlayerId) {
@@ -6326,16 +6483,10 @@ class Dp3WebApp {
             rig.setEliminatedPose?.(elimPose);
           }
           this.engine.scene.add(rig.root);
-          const ring: InterpSample[] = new Array<InterpSample>(REMOTE_RING_CAP);
-          for (let k = 0; k < REMOTE_RING_CAP; k++) {
-            ring[k] = { timeMs: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
-          }
           const poseVel: [number, number, number] = [p.velocity[0], p.velocity[1], p.velocity[2]];
           rem = {
             rig,
-            samples: ring,
-            sampleHead: 0,
-            sampleCount: 0,
+            interp: createRemoteInterpBuffer(DEFAULT_REMOTE_INTERP_RING_CAP),
             ducked: p.ducked,
             onGround: p.onGround ?? true,
             crouchSliding: p.crouchSliding ?? false,
@@ -6622,7 +6773,7 @@ class Dp3WebApp {
     }
 
     // Wave 3: Interactive 3D WebGPU Armory Gun Bench branch (zero combat tick overhead while inspecting!)
-    if (this.armoryBench.isOpen()) {
+    if (this.armoryBench?.isOpen()) {
       this.armoryBench.update(dtSec);
       if (this.renderEngineSafe(nowPerfMs)) {
         this.captureStudio.captureIfArmed(this.canvas, `armory_${this.armoryBench.getState().marker}`);
@@ -6631,7 +6782,7 @@ class Dp3WebApp {
     }
 
     // Lane L: Scrubbable Demo Replay branch (zero live net input while replaying!)
-    if (this.demoStudio.isReplaying()) {
+    if (this.isDemoReplaying()) {
       this.renderReplayFrame(dtSec, nowPerfMs);
       return;
     }
@@ -6647,10 +6798,8 @@ class Dp3WebApp {
       }
     }
 
-    // Compute shared adaptive jitter-buffer render time once for both chasecam & remote rigs!
-    const baseDelayMs = this.net.binaryActive ? 22 : 38;
-    const interpDelayMs = Math.max(20, Math.min(85, baseDelayMs + this.net.jitterMs * 2.4));
-    const renderTimeMs = nowPerfMs - interpDelayMs;
+    // Compute smooth, monotonic adaptive jitter-buffer render time once for both chasecam & remote rigs!
+    const renderTimeMs = this.remoteInterpClock.computeRenderTimeMs(nowPerfMs, dtSec);
 
     // 1. Fixed 64Hz client-side jitmove prediction, Killcam, spectator broadcast/chasecam/free-cam, or lobby director
     const lobbyOpen = !this.lobbyEl.classList.contains('hidden');
@@ -6789,16 +6938,18 @@ class Dp3WebApp {
           this.worldEntities.processShatterEvents(stepEv.tickShatterEvents);
 
           // Step rollout course stopwatch + refresh PB ghost trail on new PB!
-          const prevPbMs = this.practiceSession.getPersonalBest()?.bestTimeMs ?? null;
-          const runSt = this.practiceSession.step({
-            nowMs: nowPerfMs,
-            origin: this.localPmove.origin,
-            velocity: this.localPmove.velocity,
-            onGround: this.localPmove.onGround,
-          });
-          if (runSt.isNewPb && runSt.pbTimeMs !== prevPbMs) {
-            this.practiceVfx.setGhostTrail(this.practiceSession.getActiveGhostTrail());
-            this.showStudioToast(`NEW ROLLOUT PB: ${(runSt.elapsedMs / 1000).toFixed(2)}s!`, 2600);
+          if (this.practiceSession && this.practiceVfx) {
+            const prevPbMs = this.practiceSession.getPersonalBest()?.bestTimeMs ?? null;
+            const runSt = this.practiceSession.step({
+              nowMs: nowPerfMs,
+              origin: this.localPmove.origin,
+              velocity: this.localPmove.velocity,
+              onGround: this.localPmove.onGround,
+            });
+            if (runSt.isNewPb && runSt.pbTimeMs !== prevPbMs) {
+              this.practiceVfx.setGhostTrail(this.practiceSession.getActiveGhostTrail());
+              this.showStudioToast(`NEW ROLLOUT PB: ${(runSt.elapsedMs / 1000).toFixed(2)}s!`, 2600);
+            }
           }
         } else {
           stepPmove(this.currentCollider, this.localPmove, pkt, SIM_DT, physicsCfg, liveDynBoxes);
@@ -6855,7 +7006,7 @@ class Dp3WebApp {
       }
 
       // Live Solo Practice HUD + 3D PracticeOverlayVfx (0 lines executed when practiceActive === false!)
-      if (this.practiceActive && this.practiceVfx.isEnabled()) {
+      if (this.practiceActive && this.practiceSession && this.practiceHud && this.practiceVfx?.isEnabled()) {
         const nowSec = nowPerfMs * 0.001;
         if (this.practiceSession.arcPreviewEnabled) {
           const cookMs = this.grenadeCooking
@@ -7085,8 +7236,7 @@ class Dp3WebApp {
           let tYaw = target.yaw;
           let tPitch = target.pitch;
           let tDucked = target.ducked;
-          if (rem && rem.sampleCount > 0) {
-            this.sampleRemoteAtTime(rem, renderTimeMs, TMP_REMOTE_POSE);
+          if (rem && rem.interp.count > 0 && sampleRemoteInterpInto(rem.interp, renderTimeMs, TMP_REMOTE_POSE)) {
             tx = TMP_REMOTE_POSE.x;
             ty = TMP_REMOTE_POSE.y;
             tz = TMP_REMOTE_POSE.z;
@@ -7309,9 +7459,9 @@ class Dp3WebApp {
       const showElimPose = !rem.alive && !rem.isSpectator && rem.eliminatedPose !== 'none';
       const visible = (rem.alive || showElimPose) && !rem.isSpectator && remId !== hiddenChaseTargetId;
       rem.rig.root.visible = visible;
-      if (!visible || rem.sampleCount === 0) continue;
+      if (!visible || rem.interp.count === 0) continue;
 
-      this.sampleRemoteAtTime(rem, renderTimeMs, TMP_REMOTE_POSE);
+      if (!sampleRemoteInterpInto(rem.interp, renderTimeMs, TMP_REMOTE_POSE)) continue;
       const ix = TMP_REMOTE_POSE.x;
       const iy = TMP_REMOTE_POSE.y;
       const iz = TMP_REMOTE_POSE.z;
@@ -7330,10 +7480,14 @@ class Dp3WebApp {
 
       rem.rig.root.rotation.y = TMP_REMOTE_POSE.yaw - Math.PI / 2;
 
-      const stepDist = Math.hypot(ix - rem.lastX, iy - rem.lastY);
+      const stepDist = TMP_REMOTE_POSE.snapped ? 0 : Math.hypot(ix - rem.lastX, iy - rem.lastY);
       rem.lastX = ix;
       rem.lastY = iy;
-      if (rem.alive && stepDist > 0.15) rem.stride += dtSec * 11;
+      if (TMP_REMOTE_POSE.snapped) {
+        rem.stepAccum = 0;
+      } else if (rem.alive && stepDist > 0.15) {
+        rem.stride += dtSec * 11;
+      }
 
       if (rem.alive && rem.onGround && stepDist > 0.05 && stepDist < 48) {
         rem.stepAccum += stepDist;

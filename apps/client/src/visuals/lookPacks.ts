@@ -146,10 +146,10 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.68, 0.56, 0.47],
     sunBiasWeight: 0.35,
     hemiSkyColor: 0x84b5f5,
-    hemiGroundColor: 0x3b4456,
-    hemiIntensity: 1.02,
+    hemiGroundColor: 0x3f495c,
+    hemiIntensity: 1.04,
     fillColor: 0x6f9ce6,
-    fillIntensity: 0.66,
+    fillIntensity: 0.68,
     fillDirection: [-0.65, 0.42, -0.62],
     viewmodelLightColor: 0xe6f0ff,
     viewmodelLightIntensity: 2.3,
@@ -189,7 +189,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
       snowLumaCap: 0.78,
       wetSheen: 0.06,
       dustCrevice: 0.0,
-      glintStrength: 0.34,
+      glintStrength: 0.29,
       specAAStrength: 1.0,
       waterReflectBias: 0.15,
     },
@@ -204,15 +204,15 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.34, 0.86, 0.38],
     sunBiasWeight: 0.45,
     hemiSkyColor: 0x7398d4,
-    hemiGroundColor: 0x3b332c,
-    hemiIntensity: 1.06,
+    hemiGroundColor: 0x423a32,
+    hemiIntensity: 1.1,
     fillColor: 0xffb870,
-    fillIntensity: 0.74,
+    fillIntensity: 0.76,
     fillDirection: [-0.72, 0.38, -0.58],
     viewmodelLightColor: 0xdcebff,
     viewmodelLightIntensity: 2.6,
     fogColor: 0x162133,
-    fogDensity: 0.0027,
+    fogDensity: 0.0025,
     clearColor: 0x0d1524,
     exposure: 1.08,
     skyCubeEnvIntensity: 0.88,
@@ -259,21 +259,21 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     label: 'Mediterranean Sandstone Fortress',
     subtitle: 'Golden fortress sun + warm-ochre sandstone crevices & cool azure arch bounce',
     sunColor: 0xffe0aa,
-    sunIntensity: 2.24,
+    sunIntensity: 2.18,
     sunDirectionBias: [0.62, 0.64, 0.45],
     sunBiasWeight: 0.32,
     hemiSkyColor: 0x7dbdf8,
-    hemiGroundColor: 0x624d38,
-    hemiIntensity: 1.05,
+    hemiGroundColor: 0x66513c,
+    hemiIntensity: 1.08,
     fillColor: 0x7cb4f0,
-    fillIntensity: 0.7,
+    fillIntensity: 0.72,
     fillDirection: [-0.66, 0.45, -0.6],
     viewmodelLightColor: 0xfff0dc,
     viewmodelLightIntensity: 2.2,
     fogColor: 0x45586e,
     fogDensity: 0.0019,
     clearColor: 0x263f5e,
-    exposure: 1.06,
+    exposure: 1.05,
     skyCubeEnvIntensity: 0.92,
     skyCubeBackgroundIntensity: 1.0,
     skyDome: {
@@ -321,7 +321,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.48, 0.76, -0.44],
     sunBiasWeight: 0.38,
     hemiSkyColor: 0x7aa2dc,
-    hemiGroundColor: 0x344054,
+    hemiGroundColor: 0x3a475c,
     hemiIntensity: 1.24,
     fillColor: 0x82ace8,
     fillIntensity: 0.78,
@@ -329,9 +329,9 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     viewmodelLightColor: 0xd9ebff,
     viewmodelLightIntensity: 2.75,
     fogColor: 0x18263b,
-    fogDensity: 0.0028,
+    fogDensity: 0.0026,
     clearColor: 0x0e1828,
-    exposure: 1.14,
+    exposure: 1.13,
     skyCubeEnvIntensity: 1.05,
     skyCubeBackgroundIntensity: 1.0,
     skyDome: {
@@ -375,21 +375,21 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     label: 'Late-Afternoon Industrial Steel',
     subtitle: 'Angled golden-hour key light contrasted against cool slate steel & concrete shadows',
     sunColor: 0xffc987,
-    sunIntensity: 2.28,
+    sunIntensity: 2.18,
     sunDirectionBias: [0.76, 0.48, 0.43],
     sunBiasWeight: 0.4,
     hemiSkyColor: 0x7ba4d8,
-    hemiGroundColor: 0x454a52,
-    hemiIntensity: 1.0,
+    hemiGroundColor: 0x494f58,
+    hemiIntensity: 1.04,
     fillColor: 0x6f98cc,
     fillIntensity: 0.72,
     fillDirection: [-0.74, 0.36, -0.56],
     viewmodelLightColor: 0xffe8cf,
     viewmodelLightIntensity: 2.35,
     fogColor: 0x333e4f,
-    fogDensity: 0.0023,
+    fogDensity: 0.0021,
     clearColor: 0x1d2633,
-    exposure: 1.06,
+    exposure: 1.05,
     skyCubeEnvIntensity: 0.95,
     skyCubeBackgroundIntensity: 0.98,
     skyDome: {
@@ -433,21 +433,21 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     label: 'Competitive Dusk Arena',
     subtitle: 'Balanced twilight sky contrast & clean neutral-warm figure-ground separation',
     sunColor: 0xffe6c0,
-    sunIntensity: 2.15,
+    sunIntensity: 2.12,
     sunDirectionBias: [0.58, 0.72, 0.38],
     sunBiasWeight: 0.25,
     hemiSkyColor: 0x9ec6f4,
-    hemiGroundColor: 0x433b33,
-    hemiIntensity: 1.02,
+    hemiGroundColor: 0x463e36,
+    hemiIntensity: 1.04,
     fillColor: 0x82ace6,
-    fillIntensity: 0.66,
+    fillIntensity: 0.68,
     fillDirection: [-0.62, 0.46, -0.58],
     viewmodelLightColor: 0xe4f1ff,
     viewmodelLightIntensity: 2.4,
     fogColor: 0x223040,
-    fogDensity: 0.0023,
+    fogDensity: 0.0021,
     clearColor: 0x162233,
-    exposure: 1.06,
+    exposure: 1.05,
     skyCubeEnvIntensity: 0.9,
     skyCubeBackgroundIntensity: 0.98,
     skyDome: {
@@ -477,7 +477,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
       agxExposureScale: DEFAULT_CDL_GRADE.agxExposureScale,
     },
     surface: {
-      snowLumaCap: 0.88,
+      snowLumaCap: 0.78,
       wetSheen: 0.05,
       dustCrevice: 0.05,
       glintStrength: 0.0,
@@ -488,16 +488,37 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
 });
 
 /**
- * Resolves a DP2 map name (e.g. `pbcup`, `blitz`, `castle1`, `midnight2`, `shazam33`,
- * `builtin_speedball`, or variants like `pbcup_renoir`) to its Look Pack 2.0 recipe.
+ * Resolves a DP2 map name across all Top-12 tournament maps & classic variants
+ * (`pbcup`, `pbcup_sassault`, `pbcup_2fort5`, `icecap`, `blitz`, `kaos`, `midnight`,
+ * `midnight2`, `castle1`, `italy`, `propaint1`, `shazam33`, `shazam44`, `airtime`,
+ * plus `builtin_speedball` fallback) to its Look Pack 2.0 competitive lighting recipe.
  */
 export function resolveLookPack(mapName: string): MapLookPack {
-  const n = (mapName || '').trim().toLowerCase();
-  if (n.includes('pbcup')) return LOOK_PACKS.pbcup;
-  if (n.includes('blitz')) return LOOK_PACKS.blitz;
-  if (n.includes('castle')) return LOOK_PACKS.castle1;
-  if (n.includes('midnight')) return LOOK_PACKS.midnight2;
-  if (n.includes('shazam')) return LOOK_PACKS.shazam33;
+  const raw = (mapName || '').trim().replace(/\\/g, '/').toLowerCase();
+  const slashIdx = raw.lastIndexOf('/');
+  const base = slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
+  const n = base.endsWith('.bsp') ? base.slice(0, -4) : base;
+
+  // Arctic / snow-capped maps (strict snowLumaCap <= 0.78 & disciplined micro-glint)
+  if (n.includes('pbcup') || n.includes('icecap') || n.includes('arctic') || n.includes('snow')) {
+    return LOOK_PACKS.pbcup;
+  }
+  // Moonlit / dark gorge night maps (lifted competitive ambient floor + crisp water reflections)
+  if (n.includes('midnight')) {
+    return LOOK_PACKS.midnight2;
+  }
+  // Night stadium & dark-bunker arenas (lifted shadow fill + overhead floodlights)
+  if (n.includes('blitz') || n.includes('kaos')) {
+    return LOOK_PACKS.blitz;
+  }
+  // Mediterranean sandstone / fortress / village / paint-arena maps (lifted arch bounce, zero washed highlights)
+  if (n.includes('castle') || n.includes('italy') || n.includes('propaint')) {
+    return LOOK_PACKS.castle1;
+  }
+  // Daylight tournament speedball / industrial steel arenas (crisp competitive figure-ground contrast)
+  if (n.includes('shazam') || n.includes('airtime')) {
+    return LOOK_PACKS.shazam33;
+  }
   return LOOK_PACKS.default;
 }
 
@@ -590,6 +611,10 @@ export function setLookPackShaderQuality(preset: QualityPreset): void {
 // Procedural Look-Pack Sky Dome Generator + skyCube Atmosphere Tuning
 // ============================================================================
 
+const STADIUM_FLOOD_MASTS = [0.12, 0.37, 0.62, 0.87] as const;
+const _tmpSunBias = new THREE.Vector3();
+const _tmpSunDir = new THREE.Vector3();
+
 function deterministicHash(i: number): number {
   const s = Math.sin(i * 127.1 + 311.7) * 43758.5453123;
   return s - Math.floor(s);
@@ -648,9 +673,8 @@ export function paintLookPackSkyCanvas(canvas: HTMLCanvasElement, pack: MapLookP
 
   // 4. Optional stadium floodlight mast glow pools along the night horizon (`blitz`)
   if (sky.stadiumFloodGlows) {
-    const masts = [0.12, 0.37, 0.62, 0.87];
-    for (let i = 0; i < masts.length; i++) {
-      const mx = masts[i] * w;
+    for (let i = 0; i < STADIUM_FLOOD_MASTS.length; i++) {
+      const mx = STADIUM_FLOOD_MASTS[i] * w;
       const my = h * 0.46;
       const r = h * 0.24;
       const fg = ctx.createRadialGradient(mx, my, 4, mx, my, r);
@@ -767,24 +791,24 @@ export function applySkyCubeAtmosphere(
 /**
  * Computes the biased sun/moon/floodlight world position around the arena center,
  * blending authentic BSP `sunDir` (if present) with the Look Pack's dramatic angle bias.
+ * Pass an optional `out` vector to write in-place with zero heap allocations.
  */
 export function computeLookPackSunPosition(
   pack: MapLookPack,
   center: THREE.Vector3,
   mapSunDirThree?: THREE.Vector3 | null,
   distance = 82,
+  out: THREE.Vector3 = new THREE.Vector3(),
 ): THREE.Vector3 {
-  const bias = new THREE.Vector3(
-    pack.sunDirectionBias[0],
-    pack.sunDirectionBias[1],
-    pack.sunDirectionBias[2],
-  ).normalize();
+  _tmpSunBias
+    .set(pack.sunDirectionBias[0], pack.sunDirectionBias[1], pack.sunDirectionBias[2])
+    .normalize();
 
   const dir = mapSunDirThree
-    ? mapSunDirThree.clone().normalize().lerp(bias, pack.sunBiasWeight).normalize()
-    : bias;
+    ? _tmpSunDir.copy(mapSunDirThree).normalize().lerp(_tmpSunBias, pack.sunBiasWeight).normalize()
+    : _tmpSunBias;
 
-  return new THREE.Vector3(
+  return out.set(
     center.x + dir.x * distance,
     Math.max(center.y + 34, center.y + dir.y * distance),
     center.z + dir.z * distance,
@@ -818,8 +842,7 @@ export function applyLookPackToEngine(opts: ApplyLookPackOptions): MapLookPack {
 
   opts.sunLight.color.setHex(pack.sunColor);
   opts.sunLight.intensity = pack.sunIntensity;
-  const sunPos = computeLookPackSunPosition(pack, opts.arenaCenter, opts.mapSunDirThree);
-  opts.sunLight.position.copy(sunPos);
+  computeLookPackSunPosition(pack, opts.arenaCenter, opts.mapSunDirThree, 82, opts.sunLight.position);
 
   opts.hemiLight.color.setHex(pack.hemiSkyColor);
   opts.hemiLight.groundColor.setHex(pack.hemiGroundColor);
@@ -839,7 +862,12 @@ export function applyLookPackToEngine(opts: ApplyLookPackOptions): MapLookPack {
   }
 
   opts.renderer.setClearColor(pack.clearColor, 1);
-  opts.scene.fog = new THREE.FogExp2(pack.fogColor, pack.fogDensity);
+  if (opts.scene.fog instanceof THREE.FogExp2) {
+    opts.scene.fog.color.setHex(pack.fogColor);
+    opts.scene.fog.density = pack.fogDensity;
+  } else {
+    opts.scene.fog = new THREE.FogExp2(pack.fogColor, pack.fogDensity);
+  }
 
   // Sync live TSL uniforms for world shaders & ULTRA AgX-Punchy CDL grade (0 shader recompiles!)
   applyLookPackSurfaceUniforms(pack, opts.preset);

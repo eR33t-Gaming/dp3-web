@@ -29,6 +29,7 @@ import {
 import { TeamColor, TeamColorsMap, TeamId, Vec3 } from '@dp3/bsp';
 import { EliminatedPose, HitZone, MARKER_PROFILES, MarkerId } from '@dp3/sim';
 import {
+  CLASSIC_TEAM_HEX,
   DEFAULT_VISIBILITY_RIM_STRENGTH,
   ResolvedPlayerDisplayColor,
   TeamPaletteMode,
@@ -247,7 +248,7 @@ const NEUTRAL_HEX = 0xcbd5e1;
 
 function resolveRigColorHex(color: RigTeamColor): number {
   if (color === 'neutral') return NEUTRAL_HEX;
-  return TEAM_HEX[color] ?? NEUTRAL_HEX;
+  return CLASSIC_TEAM_HEX[color] ?? TEAM_HEX[color] ?? NEUTRAL_HEX;
 }
 
 function toBaseTeamColor(color: RigTeamColor): TeamColor {
@@ -1653,10 +1654,14 @@ function createKitPartMaterial(opts: {
       const viewDir = positionViewDirection;
       const viewNorm = normalView;
       const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
-      const rim = pow(float(1.0).sub(ndotv), float(2.85));
-      const silhouetteRim = pow(float(1.0).sub(ndotv), float(2.1)).mul(uVisRimBoost);
-      const wetGlint = pow(float(1.0).sub(ndotv), float(4.0)).mul(hitWet).mul(0.28);
-      const rimGlow = uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)).add(silhouetteRim));
+      const fresnelBase = float(1.0).sub(ndotv);
+      const rim = pow(fresnelBase, float(2.75));
+      const edgeFocus = smoothstep(float(0.16), float(0.92), fresnelBase);
+      const silhouetteRim = pow(fresnelBase, float(2.35)).mul(edgeFocus).mul(uVisRimBoost);
+      const wetGlint = pow(fresnelBase, float(4.0)).mul(hitWet).mul(0.28);
+      const rimGlow = uTeamColor.mul(
+        float(opts.baseEmissive).add(rim.mul(opts.rimStrength * 0.88)).add(silhouetteRim),
+      );
       const paintEm = hitEval.xyz.mul(mix(float(0.08), float(0.22), hitWet)).add(vec3(wetGlint, wetGlint, wetGlint));
       return mix(rimGlow, paintEm, hitEval.w);
     })();
@@ -1667,9 +1672,13 @@ function createKitPartMaterial(opts: {
       const viewDir = positionViewDirection;
       const viewNorm = normalView;
       const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
-      const rim = pow(float(1.0).sub(ndotv), float(3.0));
-      const silhouetteRim = pow(float(1.0).sub(ndotv), float(2.1)).mul(uVisRimBoost);
-      return uTeamColor.mul(float(opts.baseEmissive).add(rim.mul(opts.rimStrength)).add(silhouetteRim));
+      const fresnelBase = float(1.0).sub(ndotv);
+      const rim = pow(fresnelBase, float(2.9));
+      const edgeFocus = smoothstep(float(0.16), float(0.92), fresnelBase);
+      const silhouetteRim = pow(fresnelBase, float(2.35)).mul(edgeFocus).mul(uVisRimBoost);
+      return uTeamColor.mul(
+        float(opts.baseEmissive).add(rim.mul(opts.rimStrength * 0.88)).add(silhouetteRim),
+      );
     })();
   }
 
@@ -1808,11 +1817,19 @@ export function createIqmAthleteMaterial(opts: {
     const viewDir = positionViewDirection;
     const viewNorm = normalView;
     const ndotv = clamp(abs(dot(viewNorm, viewDir)), float(0.0), float(1.0));
-    const rim = pow(float(1.0).sub(ndotv), float(2.85));
-    const silhouetteRim = pow(float(1.0).sub(ndotv), float(2.1)).mul(uVisRimBoost).mul(float(1.0).sub(isFace));
-    const wetGlint = pow(float(1.0).sub(ndotv), float(4.0)).mul(hitWet).mul(0.28);
-    const baseEm = mix(float(0.05), float(0.16), isLens).mul(float(1.0).sub(isFace));
-    const rimGlow = uTeamColor.mul(baseEm.add(rim.mul(rimWeight)).add(silhouetteRim));
+    const fresnelBase = float(1.0).sub(ndotv);
+    const nonFace = float(1.0).sub(isFace);
+    // Focus silhouette clarity cleanly on jersey & mask without tinting `default_face` or washing out bright snow
+    const kitEmphasis = smoothstep(float(0.16), float(0.38), rimWeight);
+    const ambientFloor = mix(mix(float(0.032), float(0.068), kitEmphasis), float(0.15), isLens);
+    const baseRim = pow(fresnelBase, float(2.75)).mul(rimWeight).mul(0.88);
+    const edgeFocus = smoothstep(float(0.16), float(0.92), fresnelBase);
+    const silhouetteRim = pow(fresnelBase, float(2.35))
+      .mul(edgeFocus)
+      .mul(uVisRimBoost)
+      .mul(mix(float(0.68), float(1.08), kitEmphasis));
+    const wetGlint = pow(fresnelBase, float(4.0)).mul(hitWet).mul(0.28);
+    const rimGlow = uTeamColor.mul(ambientFloor.add(baseRim).add(silhouetteRim)).mul(nonFace);
     const paintEm = hitEval.xyz.mul(mix(float(0.08), float(0.22), hitWet)).add(vec3(wetGlint, wetGlint, wetGlint));
     return mix(rimGlow, paintEm, hitEval.w);
   })();
@@ -2055,9 +2072,26 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     }),
   );
   const paintActive = new Uint8Array(MAX_CHARACTER_PAINT_HITS);
+  const paintDrying = new Uint8Array(MAX_CHARACTER_PAINT_HITS);
   let activeHitCount = 0;
+  let dryingHitCount = 0;
   let hitCursor = 0;
   let explicitUpdateUsed = false;
+
+  // Zero-GC dirty-state caches for carried CTF flag & repeated `applyTeamPalette` calls
+  let lastCarriedFlagColor: TeamColor | null = null;
+  let carriedFlagVisible = false;
+  let lastFlagAnchorLow = -1;
+  let palCacheValid = false;
+  let palCachePlayerTeam: TeamId | 0 | null | undefined = undefined;
+  let palCacheLocalTeam: TeamId | 0 | null | undefined = undefined;
+  let palCacheMode: TeamPaletteMode = 'classic_map';
+  let palCacheRim: boolean | number = false;
+  let palCacheMap1: TeamColor | undefined = undefined;
+  let palCacheMap2: TeamColor | undefined = undefined;
+  let palCacheMap3: TeamColor | undefined = undefined;
+  let palCacheMap4: TeamColor | undefined = undefined;
+  let palCacheResolved: ResolvedPlayerDisplayColor | null = null;
 
   const initHex = resolveRigColorHex(initialColor);
 
@@ -2521,12 +2555,14 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   const boneOverlay: IqmPoseBoneOverlay = {};
   const handWorldOut = new THREE.Matrix4();
 
-  // Zero-GC helper: advances wet-to-dry drying (12s) and downward gravity drips (2.5s) across all active slots
+  // Zero-GC helper: advances wet-to-dry drying (12s) and downward gravity drips (2.5s) ONLY for still-drying slots!
+  // Once all stamped splats reach matte dried state (`ageSec >= 12s`), this becomes an O(1) 0-write early return.
   const stepPaintHits = (dtSec: number) => {
-    if (activeHitCount === 0 || !Number.isFinite(dtSec) || dtSec <= 0) return;
+    if (dryingHitCount === 0 || !Number.isFinite(dtSec) || dtSec <= 0) return;
     const clampedDt = Math.min(dtSec, 60);
+    const activeUniforms = iqmMesh ? iqmHitUniforms : procHitUniforms;
     for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
-      if (paintActive[i] === 0) continue;
+      if (paintDrying[i] === 0) continue;
       const rec = paintRecords[i];
       rec.ageSec += clampedDt;
       const wet = Math.max(0, 1 - rec.ageSec / PAINT_HIT_DRY_DURATION_SEC);
@@ -2534,10 +2570,13 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       // Gravity drip elongates smoothly over the first ~2.5s while wet, then freezes permanently!
       const dripFrac = Math.min(1, rec.ageSec / PAINT_HIT_DRIP_GROW_SEC);
       const dripLen = rec.radius * 0.85 * dripFrac * (2 - dripFrac);
-      iqmHitUniforms.meta[i].value.x = wet;
-      iqmHitUniforms.meta[i].value.y = dripLen;
-      procHitUniforms.meta[i].value.x = wet;
-      procHitUniforms.meta[i].value.y = dripLen;
+      const metaVal = activeUniforms.meta[i].value;
+      metaVal.x = wet;
+      metaVal.y = dripLen;
+      if (wet <= 0 && dripFrac >= 1) {
+        paintDrying[i] = 0;
+        dryingHitCount = Math.max(0, dryingHitCount - 1);
+      }
     }
   };
 
@@ -2610,15 +2649,21 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
         rec.restPos[0] = TMP_HIT_REST_POS.x;
         rec.restPos[1] = TMP_HIT_REST_POS.y;
         rec.restPos[2] = TMP_HIT_REST_POS.z;
+        TMP_HIT_COLOR.setHex(rec.colorHex);
+        const dripFrac = Math.min(1, rec.ageSec / PAINT_HIT_DRIP_GROW_SEC);
+        const dripLen = rec.radius * 0.85 * dripFrac * (2 - dripFrac);
         iqmHitUniforms.pos[i].value.set(
           TMP_HIT_REST_POS.x,
           TMP_HIT_REST_POS.y,
           TMP_HIT_REST_POS.z,
           rec.radius,
         );
+        iqmHitUniforms.col[i].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
+        iqmHitUniforms.meta[i].value.set(rec.wetness, dripLen, Math.sin(rec.seed), Math.cos(rec.seed));
       }
     }
 
+    lastFlagAnchorLow = -1;
     procGroup.visible = false;
     iqmGroup.visible = true;
   };
@@ -2634,15 +2679,21 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   }
 
   const clearPaintHits = () => {
+    if (activeHitCount === 0 && dryingHitCount === 0 && hitCursor === 0) return;
     for (let i = 0; i < MAX_CHARACTER_PAINT_HITS; i++) {
-      iqmHitUniforms.pos[i].value.set(0, 0, 0, 0);
-      iqmHitUniforms.col[i].value.set(1, 0, 0, 0);
-      iqmHitUniforms.meta[i].value.set(0, 0, 0, 1);
-      procHitUniforms.pos[i].value.set(0, 0, 0, 0);
-      procHitUniforms.col[i].value.set(1, 0, 0, 0);
-      procHitUniforms.meta[i].value.set(0, 0, 0, 1);
-      if (procHitUniforms.zone) procHitUniforms.zone[i].value = -1;
+      if (paintActive[i] === 0 && paintDrying[i] === 0) continue;
+      if (iqmMesh) {
+        iqmHitUniforms.pos[i].value.set(0, 0, 0, 0);
+        iqmHitUniforms.col[i].value.set(1, 0, 0, 0);
+        iqmHitUniforms.meta[i].value.set(0, 0, 0, 1);
+      } else {
+        procHitUniforms.pos[i].value.set(0, 0, 0, 0);
+        procHitUniforms.col[i].value.set(1, 0, 0, 0);
+        procHitUniforms.meta[i].value.set(0, 0, 0, 1);
+        if (procHitUniforms.zone) procHitUniforms.zone[i].value = -1;
+      }
       paintActive[i] = 0;
+      paintDrying[i] = 0;
       const rec = paintRecords[i];
       rec.radius = 0;
       rec.ageSec = 0;
@@ -2650,6 +2701,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       rec.boneIndex = -1;
     }
     activeHitCount = 0;
+    dryingHitCount = 0;
     hitCursor = 0;
   };
 
@@ -2673,6 +2725,10 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       paintActive[slot] = 1;
       activeHitCount = Math.min(MAX_CHARACTER_PAINT_HITS, activeHitCount + 1);
     }
+    if (paintDrying[slot] === 0) {
+      paintDrying[slot] = 1;
+      dryingHitCount = Math.min(MAX_CHARACTER_PAINT_HITS, dryingHitCount + 1);
+    }
 
     const lx = Array.isArray(localPos) ? localPos[0] : localPos.x;
     const ly = Array.isArray(localPos) ? localPos[1] : localPos.y;
@@ -2685,10 +2741,11 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     TMP_HIT_IQM_POS.set(lx, ly + 0.75, lz);
     let resolvedZone: CharacterHitZone = hitZone ?? inferHitZoneFromRigLocal(lx, ly);
     let resolvedBone = -1;
-    if (iqmLoaded && iqmSkeleton) {
+    const usingIqm = iqmLoaded !== null && iqmSkeleton !== null && iqmMesh !== null;
+    if (usingIqm) {
       const res = unskinHitToIqmRestPose(
-        iqmLoaded.model,
-        iqmSkeleton.bones,
+        iqmLoaded!.model,
+        iqmSkeleton!.bones,
         TMP_HIT_IQM_POS,
         hitZone,
         TMP_HIT_REST_POS,
@@ -2698,13 +2755,6 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     } else {
       TMP_HIT_REST_POS.copy(TMP_HIT_IQM_POS);
     }
-
-    // 2. Transform hit cleanly into the matching procedural limb group's local space (standalone fallback parity!)
-    root.updateMatrixWorld(true);
-    TMP_HIT_WORLD.set(lx, ly, lz).applyMatrix4(root.matrixWorld);
-    const procLimb = getProcLimbGroupForZone(resolvedZone, lx);
-    TMP_HIT_PROC.copy(TMP_HIT_WORLD);
-    procLimb.worldToLocal(TMP_HIT_PROC);
 
     // Deterministic organic splatter orientation seed per hit
     const seed =
@@ -2729,25 +2779,35 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     rec.wetness = 1.0;
     rec.seed = seed;
 
-    iqmHitUniforms.pos[slot].value.set(
-      TMP_HIT_REST_POS.x,
-      TMP_HIT_REST_POS.y,
-      TMP_HIT_REST_POS.z,
-      safeRadius,
-    );
-    iqmHitUniforms.col[slot].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
-    iqmHitUniforms.meta[slot].value.set(1.0, 0.0, sinSeed, cosSeed);
+    if (usingIqm) {
+      // Fast-path: IQM is active -> skip full scene-tree `root.updateMatrixWorld(true)` & hidden procedural uniforms!
+      iqmHitUniforms.pos[slot].value.set(
+        TMP_HIT_REST_POS.x,
+        TMP_HIT_REST_POS.y,
+        TMP_HIT_REST_POS.z,
+        safeRadius,
+      );
+      iqmHitUniforms.col[slot].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
+      iqmHitUniforms.meta[slot].value.set(1.0, 0.0, sinSeed, cosSeed);
+    } else {
+      // Standalone procedural fallback path: transform into matching limb group local space
+      root.updateMatrixWorld(true);
+      TMP_HIT_WORLD.set(lx, ly, lz).applyMatrix4(root.matrixWorld);
+      const procLimb = getProcLimbGroupForZone(resolvedZone, lx);
+      TMP_HIT_PROC.copy(TMP_HIT_WORLD);
+      procLimb.worldToLocal(TMP_HIT_PROC);
 
-    procHitUniforms.pos[slot].value.set(
-      TMP_HIT_PROC.x,
-      TMP_HIT_PROC.y,
-      TMP_HIT_PROC.z,
-      safeRadius,
-    );
-    procHitUniforms.col[slot].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
-    procHitUniforms.meta[slot].value.set(1.0, 0.0, sinSeed, cosSeed);
-    if (procHitUniforms.zone) {
-      procHitUniforms.zone[slot].value = HIT_ZONE_TO_CODE[resolvedZone];
+      procHitUniforms.pos[slot].value.set(
+        TMP_HIT_PROC.x,
+        TMP_HIT_PROC.y,
+        TMP_HIT_PROC.z,
+        safeRadius,
+      );
+      procHitUniforms.col[slot].value.set(TMP_HIT_COLOR.r, TMP_HIT_COLOR.g, TMP_HIT_COLOR.b, 1.0);
+      procHitUniforms.meta[slot].value.set(1.0, 0.0, sinSeed, cosSeed);
+      if (procHitUniforms.zone) {
+        procHitUniforms.zone[slot].value = HIT_ZONE_TO_CODE[resolvedZone];
+      }
     }
   };
 
@@ -2780,15 +2840,17 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
   const applyDisplayHexImpl = (hex: number) => {
     const cleanHex = (Number.isFinite(hex) ? Math.round(hex) : NEUTRAL_HEX) & 0xffffff;
+    if (cleanHex === currentDisplayHex) return;
     currentDisplayHex = cleanHex;
-    for (let i = 0; i < allKitSurfaces.length; i++) {
-      allKitSurfaces[i].uTeamColor.value.setHex(cleanHex);
-    }
     if (iqmSurface) {
       iqmSurface.uTeamColor.value.setHex(cleanHex);
+    } else {
+      for (let i = 0; i < allKitSurfaces.length; i++) {
+        allKitSurfaces[i].uTeamColor.value.setHex(cleanHex);
+      }
+      podMat.color.setHex(cleanHex);
+      podMat.emissive.setHex(cleanHex);
     }
-    podMat.color.setHex(cleanHex);
-    podMat.emissive.setHex(cleanHex);
   };
 
   const setTeamColorImpl = (color: RigTeamColor) => {
@@ -2820,15 +2882,19 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     const clamped = enabled
       ? clampVisibilityRimStrength(strength !== undefined ? strength : DEFAULT_VISIBILITY_RIM_STRENGTH)
       : 0;
-    visRimEnabled = enabled && clamped > 0;
-    visRimStrength = visRimEnabled ? clamped : 0;
-    for (let i = 0; i < allKitSurfaces.length; i++) {
-      allKitSurfaces[i].uVisRimBoost.value = visRimStrength;
-      allKitSurfaces[i].material.depthTest = true;
-    }
+    const nextEnabled = enabled && clamped > 0;
+    const nextStrength = nextEnabled ? clamped : 0;
+    if (nextEnabled === visRimEnabled && nextStrength === visRimStrength) return;
+    visRimEnabled = nextEnabled;
+    visRimStrength = nextStrength;
     if (iqmSurface) {
       iqmSurface.uVisRimBoost.value = visRimStrength;
       iqmSurface.material.depthTest = true;
+    } else {
+      for (let i = 0; i < allKitSurfaces.length; i++) {
+        allKitSurfaces[i].uVisRimBoost.value = visRimStrength;
+        allKitSurfaces[i].material.depthTest = true;
+      }
     }
   };
 
@@ -2844,7 +2910,30 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     mode: TeamPaletteMode,
     highContrastRim: boolean | number = false,
   ): ResolvedPlayerDisplayColor => {
-    const resolved = resolvePlayerDisplayColor(playerTeam, localTeam, mapColors, mode, highContrastRim);
+    const m1 = mapColors?.[1];
+    const m2 = mapColors?.[2];
+    const m3 = mapColors?.[3];
+    const m4 = mapColors?.[4];
+    if (
+      palCacheValid &&
+      palCacheResolved !== null &&
+      playerTeam === palCachePlayerTeam &&
+      localTeam === palCacheLocalTeam &&
+      mode === palCacheMode &&
+      highContrastRim === palCacheRim &&
+      m1 === palCacheMap1 &&
+      m2 === palCacheMap2 &&
+      m3 === palCacheMap3 &&
+      m4 === palCacheMap4 &&
+      currentDisplayHex === palCacheResolved.hex &&
+      (visRimEnabled ? visRimStrength : 0) === palCacheResolved.rimStrength
+    ) {
+      return palCacheResolved;
+    }
+
+    const resolved = Object.freeze(
+      resolvePlayerDisplayColor(playerTeam, localTeam, mapColors, mode, highContrastRim),
+    );
     if (resolved.isNeutral) {
       setTeamColorImpl('neutral');
     } else if (mode === 'classic_map' && resolved.semanticColor !== 'neutral') {
@@ -2853,7 +2942,37 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       setDisplayColorImpl(resolved.hex);
     }
     setVisibilityRimImpl(resolved.rimStrength > 0, resolved.rimStrength);
+
+    palCacheValid = true;
+    palCachePlayerTeam = playerTeam;
+    palCacheLocalTeam = localTeam;
+    palCacheMode = mode;
+    palCacheRim = highContrastRim;
+    palCacheMap1 = m1;
+    palCacheMap2 = m2;
+    palCacheMap3 = m3;
+    palCacheMap4 = m4;
+    palCacheResolved = resolved;
     return resolved;
+  };
+
+  // Zero-GC helper: updates carried CTF flag visibility & color ONLY on state change (0 per-frame writes!)
+  const syncCarriedFlag = (carryingFlagColor: TeamColor | null) => {
+    if (carryingFlagColor) {
+      if (!carriedFlagVisible) {
+        carriedFlag.visible = true;
+        carriedFlagVisible = true;
+      }
+      if (carryingFlagColor !== lastCarriedFlagColor) {
+        lastCarriedFlagColor = carryingFlagColor;
+        const fHex = CLASSIC_TEAM_HEX[carryingFlagColor] ?? TEAM_HEX[carryingFlagColor];
+        cClothMat.color.setHex(fHex);
+        cClothMat.emissive.setHex(fHex);
+      }
+    } else if (carriedFlagVisible) {
+      carriedFlag.visible = false;
+      carriedFlagVisible = false;
+    }
   };
 
   return {
@@ -3107,21 +3226,15 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
           boneOverlay,
         );
 
-        // Sync carried CTF flag height cleanly with standing vs crouching/kneeling posture
-        if (iqmFlagAnchor) {
+        // Sync carried CTF flag height cleanly with standing vs crouching/kneeling posture (only while carrying & changed!)
+        if (carryingFlagColor && iqmFlagAnchor) {
           const isLow = duckBlend > 0.01 || kneelBlend > 0.01 ? Math.max(duckBlend, kneelBlend) : 0;
-          iqmFlagAnchor.position.set(0, 0.78 - isLow * 0.42, 0.04 + isLow * 0.05);
+          if (Math.abs(isLow - lastFlagAnchorLow) > 1e-4) {
+            lastFlagAnchorLow = isLow;
+            iqmFlagAnchor.position.set(0, 0.78 - isLow * 0.42, 0.04 + isLow * 0.05);
+          }
         }
-
-        if (carryingFlagColor) {
-          carriedFlag.visible = true;
-          const fHex = TEAM_HEX[carryingFlagColor];
-          cClothMat.color.setHex(fHex);
-          cClothMat.emissive.setHex(fHex);
-          cClothMat.emissiveIntensity = 0.42;
-        } else {
-          carriedFlag.visible = false;
-        }
+        syncCarriedFlag(carryingFlagColor);
         return;
       }
 
@@ -3244,15 +3357,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       solveTwoBoneArm(rightArm.shoulder, rightArm.elbow, TMP_SHOULDER_R, TMP_RH_TARGET, 1.0, 0.27, 0.25);
       solveTwoBoneArm(leftArm.shoulder, leftArm.elbow, TMP_SHOULDER_L, TMP_LH_TARGET, -1.0, 0.27, 0.25);
 
-      if (carryingFlagColor) {
-        carriedFlag.visible = true;
-        const fHex = TEAM_HEX[carryingFlagColor];
-        cClothMat.color.setHex(fHex);
-        cClothMat.emissive.setHex(fHex);
-        cClothMat.emissiveIntensity = 0.42;
-      } else {
-        carriedFlag.visible = false;
-      }
+      syncCarriedFlag(carryingFlagColor);
     },
   };
 }

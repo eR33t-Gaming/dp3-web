@@ -91,7 +91,7 @@ export function computePaintballBallistics(
     if (input.co2 !== undefined && input.co2Max !== undefined) {
       const safeCo2 = Number.isFinite(input.co2) ? Math.max(0, input.co2) : 0;
       const safeMax = Number.isFinite(input.co2Max) ? Math.max(1, input.co2Max) : 1;
-      co2Pct = (safeCo2 / safeMax) * 100;
+      co2Pct = Math.min(100, (safeCo2 / safeMax) * 100);
     } else if (input.co2Percent !== undefined) {
       co2Pct = Number.isFinite(input.co2Percent)
         ? Math.max(0, Math.min(100, input.co2Percent))
@@ -99,18 +99,34 @@ export function computePaintballBallistics(
     }
   }
 
+  const rulesetSpeedMult = Number.isFinite(rulesetCfg.ballSpeedMult)
+    ? Math.max(0, rulesetCfg.ballSpeedMult)
+    : 1;
+  const rulesetGravity = Number.isFinite(rulesetCfg.ballGravity) ? rulesetCfg.ballGravity : 0;
+  const rulesetDragPerSec =
+    Number.isFinite(rulesetCfg.ballDragPerSec) && rulesetCfg.ballDragPerSec > 0
+      ? rulesetCfg.ballDragPerSec
+      : 0;
+  const rulesetAddPlayerSpeed = Number.isFinite(rulesetCfg.ballAddPlayerSpeed)
+    ? rulesetCfg.ballAddPlayerSpeed
+    : 0;
+  const rulesetCurveMult =
+    Number.isFinite(rulesetCfg.barrelCurveMult) && rulesetCfg.barrelCurveMult > 0
+      ? rulesetCfg.barrelCurveMult
+      : 0;
+
   const co2VelMult = isInstagib ? 1.0 : computeLowCo2VelocityMult(co2Pct);
   const speed = isInstagib
     ? INSTAGIB_SPEED
-    : prof.baseSpeed * barrelProf.speedMult * rulesetCfg.ballSpeedMult * co2VelMult;
+    : prof.baseSpeed * barrelProf.speedMult * rulesetSpeedMult * co2VelMult;
   const gravity = isInstagib
     ? INSTAGIB_GRAVITY
-    : rulesetCfg.ballGravity * barrelProf.gravityMult;
-  const dragPerSec = isInstagib ? 0 : rulesetCfg.ballDragPerSec;
-  const addPlayerSpeed = isInstagib ? 0 : rulesetCfg.ballAddPlayerSpeed;
+    : rulesetGravity * barrelProf.gravityMult;
+  const dragPerSec = isInstagib ? 0 : rulesetDragPerSec;
+  const addPlayerSpeed = isInstagib ? 0 : rulesetAddPlayerSpeed;
   const curveAccelMag = isInstagib
     ? 0
-    : BASE_ORTHOGONAL_CURVE_AMP * rulesetCfg.barrelCurveMult * barrelProf.curveMult;
+    : BASE_ORTHOGONAL_CURVE_AMP * rulesetCurveMult * barrelProf.curveMult;
 
   const seq =
     input.shotSeq !== undefined && Number.isFinite(input.shotSeq)
@@ -229,9 +245,12 @@ export function computePaintballLaunchVelocity(
     playerVelocity && Number.isFinite(playerVelocity[2]) ? playerVelocity[2] : 0;
   const pVz = playerOnGround && rawPvz < 0 ? 0 : rawPvz;
 
-  out[0] = dx * safeSpeed + pvx * safeAdd;
-  out[1] = dy * safeSpeed + pvy * safeAdd;
-  out[2] = dz * safeSpeed + pVz * safeAdd;
+  const ovx = dx * safeSpeed + pvx * safeAdd;
+  const ovy = dy * safeSpeed + pvy * safeAdd;
+  const ovz = dz * safeSpeed + pVz * safeAdd;
+  out[0] = Number.isFinite(ovx) ? ovx : 0;
+  out[1] = Number.isFinite(ovy) ? ovy : 0;
+  out[2] = Number.isFinite(ovz) ? ovz : 0;
   return out;
 }
 
@@ -319,9 +338,12 @@ export function computeOrthogonalCurveAccel(
   const latAcc = Math.cos(curvePhaseRad) * curveAccelMag * dirH;
   const vertAcc = Math.sin(curvePhaseRad) * curveAccelMag * CURVE_VERT_SCALE * dirV;
 
-  out[0] = rx * latAcc + ux * vertAcc;
-  out[1] = ry * latAcc + uy * vertAcc;
-  out[2] = rz * latAcc + uz * vertAcc;
+  const ax = rx * latAcc + ux * vertAcc;
+  const ay = ry * latAcc + uy * vertAcc;
+  const az = rz * latAcc + uz * vertAcc;
+  out[0] = Number.isFinite(ax) ? ax : 0;
+  out[1] = Number.isFinite(ay) ? ay : 0;
+  out[2] = Number.isFinite(az) ? az : 0;
   return out;
 }
 
@@ -362,11 +384,13 @@ export function stepPaintballInto(
   }
 
   const gravity = Number.isFinite(params.gravity) ? params.gravity : 0;
-  vz -= gravity * dtSec;
+  const nextVz = vz - gravity * dtSec;
+  vz = Number.isFinite(nextVz) ? nextVz : 0;
 
   const dragPerSec = Number.isFinite(params.dragPerSec) ? params.dragPerSec : 0;
   if (dragPerSec > 0) {
-    const dragScale = Math.exp(-dragPerSec * dtSec);
+    const dragExp = dragPerSec * dtSec;
+    const dragScale = dragExp >= 745 ? 0 : Math.exp(-dragExp);
     vx *= dragScale;
     vy *= dragScale;
     vz *= dragScale;
@@ -391,17 +415,23 @@ export function stepPaintballInto(
       params.curveDirV ?? 1,
       SCRATCH_CURVE_ACCEL,
     );
-    vx += SCRATCH_CURVE_ACCEL[0] * dtSec;
-    vy += SCRATCH_CURVE_ACCEL[1] * dtSec;
-    vz += SCRATCH_CURVE_ACCEL[2] * dtSec;
+    const cvx = vx + SCRATCH_CURVE_ACCEL[0] * dtSec;
+    const cvy = vy + SCRATCH_CURVE_ACCEL[1] * dtSec;
+    const cvz = vz + SCRATCH_CURVE_ACCEL[2] * dtSec;
+    vx = Number.isFinite(cvx) ? cvx : vx;
+    vy = Number.isFinite(cvy) ? cvy : vy;
+    vz = Number.isFinite(cvz) ? cvz : vz;
   }
 
-  outVel[0] = vx;
-  outVel[1] = vy;
-  outVel[2] = vz;
-  outOrigin[0] = ox + vx * dtSec;
-  outOrigin[1] = oy + vy * dtSec;
-  outOrigin[2] = oz + vz * dtSec;
+  outVel[0] = Number.isFinite(vx) ? vx : 0;
+  outVel[1] = Number.isFinite(vy) ? vy : 0;
+  outVel[2] = Number.isFinite(vz) ? vz : 0;
+  const nx = ox + outVel[0] * dtSec;
+  const ny = oy + outVel[1] * dtSec;
+  const nz = oz + outVel[2] * dtSec;
+  outOrigin[0] = Number.isFinite(nx) ? nx : ox;
+  outOrigin[1] = Number.isFinite(ny) ? ny : oy;
+  outOrigin[2] = Number.isFinite(nz) ? nz : oz;
 }
 
 /**
@@ -468,7 +498,7 @@ export function samplePaintballTrajectory(
 
   const safeStepDt =
     Number.isFinite(stepDt) && stepDt > 0 ? Math.max(1e-6, stepDt) : 1 / 64;
-  const eps = 1e-11 * Math.max(1, totalSec);
+  const eps = Math.min(totalSec * 0.5, 1e-11 * Math.max(1, totalSec));
   const curOrigin: Vec3 = [ox, oy, oz];
   const curVel: Vec3 = [vx, vy, vz];
   let elapsed = 0;

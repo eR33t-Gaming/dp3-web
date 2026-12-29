@@ -310,6 +310,15 @@ export class Dp3WebGpuEngine {
   private lastBeaconNowMs = 0;
   private lastWorldEntNowMs = 0;
   private intermissionCamera: IntermissionCameraState | null = null;
+  private readonly intermissionPosThree = new THREE.Vector3();
+  private readonly intermissionQuat = new THREE.Quaternion();
+  private readonly intermissionState: IntermissionCameraState = {
+    active: false,
+    originQ2: [0, 0, 0],
+    anglesDeg: [0, 0, 0],
+    positionThree: this.intermissionPosThree,
+    quaternion: this.intermissionQuat,
+  };
   private readonly tmpIntermissionEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   // Map identity & zero-alloc hot-loop trackers
@@ -320,6 +329,7 @@ export class Dp3WebGpuEngine {
   private scannedReflectiveRoots = new WeakSet<THREE.Object3D>();
   private readonly reflectiveMeshes = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
   private readonly activeDynamicShadowMeshes = new Set<THREE.Object3D>();
+  private lastDynamicShadowEnabled = false;
   private ultraScanFrame = 0;
   private staticShadowBaked = false;
   private pendingReflectorEnableFrames = 0;
@@ -330,6 +340,50 @@ export class Dp3WebGpuEngine {
   private readonly tmpZeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
   private readonly tmpInvCamQuat = new THREE.Quaternion();
   private readonly tmpVmSunDir = new THREE.Vector3();
+  private readonly tmpRendererSize = new THREE.Vector2();
+  private readonly tmpHiddenReflector: THREE.Object3D[] = [];
+  private readonly atmosphereLightsBag: {
+    sunLight: THREE.DirectionalLight;
+    hemiLight: THREE.HemisphereLight;
+    fillLight: THREE.DirectionalLight;
+    viewmodelLight: THREE.PointLight;
+  };
+  private readonly atmosphereSkyBag: {
+    sunTint: ReturnType<typeof uniform<THREE.Color>>;
+    skyGain: ReturnType<typeof uniform<number>>;
+  };
+  private readonly atmosphereOptionsBag: {
+    renderer: WebGPURenderer;
+    arenaCenter: THREE.Vector3;
+    updateLightPositions: false;
+    colorGradeUniforms: typeof GLOBAL_COLOR_GRADE_UNIFORMS;
+  };
+
+  // Dirty-tracking caches for zero-redundancy viewmodel overlay light sync at 180-360Hz
+  private vmLightsDirty = true;
+  private vmLastCamQx = Number.NaN;
+  private vmLastCamQy = Number.NaN;
+  private vmLastCamQz = Number.NaN;
+  private vmLastCamQw = Number.NaN;
+  private vmLastSunDx = Number.NaN;
+  private vmLastSunDy = Number.NaN;
+  private vmLastSunDz = Number.NaN;
+  private vmLastSunR = -1;
+  private vmLastSunG = -1;
+  private vmLastSunB = -1;
+  private vmLastSunIntensity = -1;
+  private vmLastHemiR = -1;
+  private vmLastHemiG = -1;
+  private vmLastHemiB = -1;
+  private vmLastHemiGr = -1;
+  private vmLastHemiGg = -1;
+  private vmLastHemiGb = -1;
+  private vmLastHemiIntensity = -1;
+  private vmLastKeyR = -1;
+  private vmLastKeyG = -1;
+  private vmLastKeyB = -1;
+  private vmLastKeyIntensity = -1;
+  private vmLastEnvIntensity = -1;
 
   // Dedicated 62° no-clip viewmodel overlay & studio Gun Bench override
   private viewmodelRoot: THREE.Object3D | null = null;
@@ -368,18 +422,23 @@ export class Dp3WebGpuEngine {
     this.viewmodelKeyLight = new THREE.DirectionalLight(0xfff4e6, 0.88);
     this.viewmodelKeyLight.position.set(1.15, 1.35, 0.85);
     this.viewmodelKeyLight.castShadow = false;
+    this.viewmodelKeyLight.updateMatrix();
+    this.viewmodelKeyLight.matrixAutoUpdate = false;
     this.viewmodelScene.add(this.viewmodelKeyLight);
 
     this.viewmodelRimLight = new THREE.DirectionalLight(0x9ed4ff, 0.68);
     this.viewmodelRimLight.position.set(-1.35, 0.72, -1.25);
     this.viewmodelRimLight.castShadow = false;
+    this.viewmodelRimLight.updateMatrix();
+    this.viewmodelRimLight.matrixAutoUpdate = false;
     this.viewmodelScene.add(this.viewmodelRimLight);
 
-    // Legacy camera-local light retained for LookPack compatibility
+    // Detached color/intensity carrier retained for LookPack & AtmospherePack compatibility
+    // (kept OUT of `this.scene` / `this.camera` so world BSP & 3rd-person fragment shaders
+    // never evaluate a dead dynamic PointLight at 180-360Hz!)
     this.viewmodelLight = new THREE.PointLight(0xe4f1ff, 2.4, 1.55, 2.0);
     this.viewmodelLight.position.set(0.32, 0.28, -0.1);
     this.viewmodelLight.castShadow = false;
-    this.camera.add(this.viewmodelLight);
 
     this.renderer = new WebGPURenderer({
       canvas,
@@ -501,6 +560,23 @@ export class Dp3WebGpuEngine {
     // Round 6 Lane M: Single-draw-call 4-Team Flag Base Ground Halos (0.00ms when 0 bases)
     this.flagBeacons = new FlagBaseBeaconSystem({ preset: this.preset });
     this.scene.add(this.flagBeacons.group);
+
+    this.atmosphereLightsBag = {
+      sunLight: this.sunLight,
+      hemiLight: this.hemiLight,
+      fillLight: this.fillLight,
+      viewmodelLight: this.viewmodelLight,
+    };
+    this.atmosphereSkyBag = {
+      sunTint: this.uHillaireSunTint,
+      skyGain: this.uHillaireSkyGain,
+    };
+    this.atmosphereOptionsBag = {
+      renderer: this.renderer,
+      arenaCenter: this.tmpCenter,
+      updateLightPositions: false,
+      colorGradeUniforms: GLOBAL_COLOR_GRADE_UNIFORMS,
+    };
 
     applyLookPackSurfaceUniforms(this.activeLookPack, this.preset);
     updateColorGradeUniforms(
@@ -668,13 +744,24 @@ export class Dp3WebGpuEngine {
 
   /**
    * Positions the camera at a DP2 `info_player_intermission` scenic victory viewpoint
-   * (converting Q2 Z-up `originQ2` & `[pitchDeg, yawDeg, rollDeg]` cleanly to Three.js Y-up).
+   * (converting Q2 Z-up `originQ2` & `[pitchDeg, yawDeg, rollDeg]` cleanly to Three.js Y-up
+   * with zero per-call heap allocations).
    */
   setIntermissionCamera(originQ2: Vec3, anglesDeg: Vec3 = [0, 0, 0]): IntermissionCameraState {
-    const posThree = q2ToThreeInto(originQ2, new THREE.Vector3());
+    const ox = Number.isFinite(originQ2[0]) ? originQ2[0] : 0;
+    const oy = Number.isFinite(originQ2[1]) ? originQ2[1] : 0;
+    const oz = Number.isFinite(originQ2[2]) ? originQ2[2] : 0;
     const pitchDeg = Number.isFinite(anglesDeg[0]) ? anglesDeg[0] : 0;
     const yawDeg = Number.isFinite(anglesDeg[1]) ? anglesDeg[1] : 0;
     const rollDeg = Number.isFinite(anglesDeg[2]) ? anglesDeg[2] : 0;
+
+    this.intermissionState.originQ2[0] = ox;
+    this.intermissionState.originQ2[1] = oy;
+    this.intermissionState.originQ2[2] = oz;
+    this.intermissionState.anglesDeg[0] = pitchDeg;
+    this.intermissionState.anglesDeg[1] = yawDeg;
+    this.intermissionState.anglesDeg[2] = rollDeg;
+    q2ToThreeInto(this.intermissionState.originQ2, this.intermissionPosThree);
 
     // Q2 yaw=0 faces +X, yaw=90 faces +Y (= Three.js -Z); Q2 positive pitch looks downward
     this.tmpIntermissionEuler.set(
@@ -683,29 +770,45 @@ export class Dp3WebGpuEngine {
       rollDeg * DEG_TO_RAD,
       'YXZ',
     );
-    const quat = new THREE.Quaternion().setFromEuler(this.tmpIntermissionEuler);
+    this.intermissionQuat.setFromEuler(this.tmpIntermissionEuler);
+    this.intermissionState.active = true;
+    this.intermissionCamera = this.intermissionState;
 
-    this.intermissionCamera = {
-      active: true,
-      originQ2: [originQ2[0], originQ2[1], originQ2[2]],
-      anglesDeg: [pitchDeg, yawDeg, rollDeg],
-      positionThree: posThree,
-      quaternion: quat,
-    };
-
-    this.camera.position.copy(posThree);
-    this.camera.quaternion.copy(quat);
-    return this.intermissionCamera;
+    this.camera.position.copy(this.intermissionPosThree);
+    this.camera.quaternion.copy(this.intermissionQuat);
+    return this.intermissionState;
   }
 
   /** Releases scenic intermission camera lock cleanly back to normal gameplay control. */
   clearIntermissionCamera(): void {
+    this.intermissionState.active = false;
     this.intermissionCamera = null;
   }
 
   /** Returns active DP2 `info_player_intermission` camera pose, or `null` when inactive. */
   getIntermissionCamera(): Readonly<IntermissionCameraState> | null {
     return this.intermissionCamera;
+  }
+
+  private isAttachedToScene(obj: THREE.Object3D): boolean {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      if (cur === this.scene) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  private syncDynamicShadowEnabled(force = false): void {
+    const wantDynamic =
+      this.preset === 'ultra' &&
+      !this.ultraPrewarming &&
+      this.activeDynamicShadowMeshes.size > 0;
+    if (!force && wantDynamic === this.lastDynamicShadowEnabled) {
+      return;
+    }
+    this.lastDynamicShadowEnabled = wantDynamic;
+    this.splitShadows.setDynamicEnabled(wantDynamic);
   }
 
   private isDescendantOfCamera(obj: THREE.Object3D): boolean {
@@ -766,9 +869,7 @@ export class Dp3WebGpuEngine {
         delete child.userData.dp3DynamicShadowActor;
         this.activeDynamicShadowMeshes.delete(child);
       });
-      this.splitShadows.setDynamicEnabled(
-        this.preset === 'ultra' && this.activeDynamicShadowMeshes.size > 0,
-      );
+      this.syncDynamicShadowEnabled();
       this.scannedDynamicRoots.add(obj);
       return;
     }
@@ -786,9 +887,7 @@ export class Dp3WebGpuEngine {
       mesh.userData.dp3DynamicShadowActor = true;
       this.activeDynamicShadowMeshes.add(mesh);
     });
-    this.splitShadows.setDynamicEnabled(
-      this.preset === 'ultra' && this.activeDynamicShadowMeshes.size > 0,
-    );
+    this.syncDynamicShadowEnabled();
     this.scannedDynamicRoots.add(obj);
   }
 
@@ -1060,7 +1159,7 @@ export class Dp3WebGpuEngine {
 
     // Ensure PassNode's RenderTarget has the exact format, MSAA sample count & dimensions `PassNode.setup()` uses
     // so `compileAsync` produces a 100% RenderPipeline cache hit when `PostProcessing.render()` activates!
-    const size = renderer.getSize(new THREE.Vector2());
+    const size = renderer.getSize(this.tmpRendererSize);
     const pr = renderer.getPixelRatio();
     passRuntime.renderTarget.samples =
       passRuntime.options?.samples === undefined ? (renderer.samples ?? 4) : passRuntime.options.samples;
@@ -1129,7 +1228,8 @@ export class Dp3WebGpuEngine {
             reflRt.setSize(drawW, drawH);
           }
           // Temporarily hide dp3NoReflection subtrees so ONLY static architecture + sky compile for reflector!
-          const hiddenTemp: THREE.Object3D[] = [];
+          const hiddenTemp = this.tmpHiddenReflector;
+          hiddenTemp.length = 0;
           for (let i = 0; i < this.scene.children.length; i++) {
             const ch = this.scene.children[i];
             if (ch.visible && (ch === this.camera || ch.userData?.dp3NoReflection === true)) {
@@ -1148,6 +1248,7 @@ export class Dp3WebGpuEngine {
             for (let i = 0; i < hiddenTemp.length; i++) {
               hiddenTemp[i].visible = true;
             }
+            hiddenTemp.length = 0;
           }
         }
       }
@@ -1175,7 +1276,7 @@ export class Dp3WebGpuEngine {
       this.ultraWarmedKeys.add(warmKey);
       this.splitShadows.setPreset('ultra');
       this.scanUltraSceneHooks();
-      this.splitShadows.setDynamicEnabled(this.activeDynamicShadowMeshes.size > 0);
+      this.syncDynamicShadowEnabled(true);
       this.volumetricBeams.setPreset('ultra');
       this.syncVolumetricConeInstances();
       this.syncFogForPreset();
@@ -1222,9 +1323,7 @@ export class Dp3WebGpuEngine {
     if (this.preset === 'ultra') {
       this.scanUltraSceneHooks();
     }
-    this.splitShadows.setDynamicEnabled(
-      this.preset === 'ultra' && this.activeDynamicShadowMeshes.size > 0,
-    );
+    this.syncDynamicShadowEnabled(true);
 
     if (this.preset === 'raw') {
       // 360Hz RAW competitive mode: pixelRatio 1.0, zero shadow sampling, zero fog/reflections/post
@@ -1276,6 +1375,7 @@ export class Dp3WebGpuEngine {
       // shadows & cones untouched) while Dawn async-compiles all ULTRA PostProcessing +
       // ReflectorNode pipelines in parallel across worker threads!
       this.splitShadows.setPreset('esports');
+      this.lastDynamicShadowEnabled = false;
       this.splitShadows.setDynamicEnabled(false);
       this.volumetricBeams.coneMesh.visible = false;
       applyToneMappingForPreset(
@@ -1327,6 +1427,7 @@ export class Dp3WebGpuEngine {
   }
 
   setFov(fovDeg: number): void {
+    if (!Number.isFinite(fovDeg)) return;
     const clamped = Math.max(75, Math.min(120, fovDeg));
     if (Math.abs(this.camera.fov - clamped) > 0.05) {
       this.camera.fov = clamped;
@@ -1362,30 +1463,131 @@ export class Dp3WebGpuEngine {
     this.armoryRenderOverride = cb;
   }
 
-  private syncViewmodelOverlayLights(): void {
-    // Sync real map sun compass direction into viewmodel camera space (zero allocations!)
-    this.tmpInvCamQuat.copy(this.camera.quaternion).invert();
-    this.tmpVmSunDir.copy(this.tmpSunDir);
-    if (this.tmpVmSunDir.lengthSq() < 1e-6) {
-      this.tmpVmSunDir.set(0.56, 0.72, 0.41).normalize();
+  private syncViewmodelOverlayLights(force = false): void {
+    // 1. Sync real map sun compass direction into viewmodel camera space ONLY when
+    // camera orientation or world sun direction changed (0 quaternion work while holding an angle!)
+    const q = this.camera.quaternion;
+    const qx = q.x;
+    const qy = q.y;
+    const qz = q.z;
+    const qw = q.w;
+    let sdx = this.tmpSunDir.x;
+    let sdy = this.tmpSunDir.y;
+    let sdz = this.tmpSunDir.z;
+    if (sdx * sdx + sdy * sdy + sdz * sdz < 1e-6) {
+      sdx = 0.560568;
+      sdy = 0.720731;
+      sdz = 0.410416;
     }
-    this.tmpVmSunDir.applyQuaternion(this.tmpInvCamQuat).normalize();
-    this.viewmodelSunLight.position.copy(this.tmpVmSunDir).multiplyScalar(3.0);
-    this.viewmodelSunLight.color.copy(this.sunLight.color);
-    this.viewmodelSunLight.intensity = Math.max(1.15, Math.min(2.6, this.sunLight.intensity * 0.85));
 
-    // Sync sky/ground hemisphere bounce & live IBL environment cubemap
-    this.viewmodelHemiLight.color.copy(this.hemiLight.color);
-    this.viewmodelHemiLight.groundColor.copy(this.hemiLight.groundColor);
-    this.viewmodelHemiLight.intensity = Math.max(0.55, this.hemiLight.intensity * 0.92);
+    if (
+      force ||
+      this.vmLightsDirty ||
+      Math.abs(qx - this.vmLastCamQx) > 1e-5 ||
+      Math.abs(qy - this.vmLastCamQy) > 1e-5 ||
+      Math.abs(qz - this.vmLastCamQz) > 1e-5 ||
+      Math.abs(qw - this.vmLastCamQw) > 1e-5 ||
+      Math.abs(sdx - this.vmLastSunDx) > 1e-5 ||
+      Math.abs(sdy - this.vmLastSunDy) > 1e-5 ||
+      Math.abs(sdz - this.vmLastSunDz) > 1e-5
+    ) {
+      if (Number.isFinite(qx) && Number.isFinite(qy) && Number.isFinite(qz) && Number.isFinite(qw)) {
+        this.vmLastCamQx = qx;
+        this.vmLastCamQy = qy;
+        this.vmLastCamQz = qz;
+        this.vmLastCamQw = qw;
+        this.vmLastSunDx = sdx;
+        this.vmLastSunDy = sdy;
+        this.vmLastSunDz = sdz;
 
-    this.viewmodelKeyLight.color.copy(this.viewmodelLight.color);
-    this.viewmodelKeyLight.intensity = Math.max(0.65, Math.min(1.45, this.viewmodelLight.intensity * 0.36));
+        this.tmpInvCamQuat.set(qx, qy, qz, qw).invert();
+        this.tmpVmSunDir.set(sdx, sdy, sdz).applyQuaternion(this.tmpInvCamQuat);
+        const lenSq = this.tmpVmSunDir.lengthSq();
+        if (lenSq > 1e-6 && Math.abs(lenSq - 1.0) > 1e-4) {
+          this.tmpVmSunDir.multiplyScalar(1 / Math.sqrt(lenSq));
+        }
+        this.viewmodelSunLight.position.set(
+          this.tmpVmSunDir.x * 3.0,
+          this.tmpVmSunDir.y * 3.0,
+          this.tmpVmSunDir.z * 3.0,
+        );
+      }
+    }
+
+    // 2. Dirty-checked color/intensity & IBL sync (skips 10+ light property writes on 99.9% of 180-360Hz frames!)
+    const sunCol = this.sunLight.color;
+    const sunInt = this.sunLight.intensity;
+    const hemiCol = this.hemiLight.color;
+    const hemiGnd = this.hemiLight.groundColor;
+    const hemiInt = this.hemiLight.intensity;
+    const keyCol = this.viewmodelLight.color;
+    const keyInt = this.viewmodelLight.intensity;
+    const envInt = Math.max(0.75, this.scene.environmentIntensity || 1.0);
+
+    if (
+      force ||
+      this.vmLightsDirty ||
+      sunCol.r !== this.vmLastSunR ||
+      sunCol.g !== this.vmLastSunG ||
+      sunCol.b !== this.vmLastSunB ||
+      sunInt !== this.vmLastSunIntensity
+    ) {
+      this.vmLastSunR = sunCol.r;
+      this.vmLastSunG = sunCol.g;
+      this.vmLastSunB = sunCol.b;
+      this.vmLastSunIntensity = sunInt;
+      this.viewmodelSunLight.color.copy(sunCol);
+      this.viewmodelSunLight.intensity = Math.max(1.15, Math.min(2.6, sunInt * 0.85));
+    }
+
+    if (
+      force ||
+      this.vmLightsDirty ||
+      hemiCol.r !== this.vmLastHemiR ||
+      hemiCol.g !== this.vmLastHemiG ||
+      hemiCol.b !== this.vmLastHemiB ||
+      hemiGnd.r !== this.vmLastHemiGr ||
+      hemiGnd.g !== this.vmLastHemiGg ||
+      hemiGnd.b !== this.vmLastHemiGb ||
+      hemiInt !== this.vmLastHemiIntensity
+    ) {
+      this.vmLastHemiR = hemiCol.r;
+      this.vmLastHemiG = hemiCol.g;
+      this.vmLastHemiB = hemiCol.b;
+      this.vmLastHemiGr = hemiGnd.r;
+      this.vmLastHemiGg = hemiGnd.g;
+      this.vmLastHemiGb = hemiGnd.b;
+      this.vmLastHemiIntensity = hemiInt;
+      this.viewmodelHemiLight.color.copy(hemiCol);
+      this.viewmodelHemiLight.groundColor.copy(hemiGnd);
+      this.viewmodelHemiLight.intensity = Math.max(0.55, hemiInt * 0.92);
+    }
+
+    if (
+      force ||
+      this.vmLightsDirty ||
+      keyCol.r !== this.vmLastKeyR ||
+      keyCol.g !== this.vmLastKeyG ||
+      keyCol.b !== this.vmLastKeyB ||
+      keyInt !== this.vmLastKeyIntensity
+    ) {
+      this.vmLastKeyR = keyCol.r;
+      this.vmLastKeyG = keyCol.g;
+      this.vmLastKeyB = keyCol.b;
+      this.vmLastKeyIntensity = keyInt;
+      this.viewmodelKeyLight.color.copy(keyCol);
+      this.viewmodelKeyLight.intensity = Math.max(0.65, Math.min(1.45, keyInt * 0.36));
+    }
 
     if (this.viewmodelScene.environment !== this.scene.environment) {
       this.viewmodelScene.environment = this.scene.environment;
     }
-    this.viewmodelScene.environmentIntensity = Math.max(0.75, this.scene.environmentIntensity || 1.0);
+    if (force || this.vmLightsDirty || envInt !== this.vmLastEnvIntensity) {
+      this.vmLastEnvIntensity = envInt;
+      this.viewmodelScene.environmentIntensity = envInt;
+    }
+
+    this.vmLightsDirty = false;
   }
 
   private createLiveHillaireSkyDome(): THREE.Mesh {
@@ -1539,6 +1741,7 @@ export class Dp3WebGpuEngine {
       const beaconCount = this.flagBeacons.setMap(map);
       this.hasActiveFlagBeacons = beaconCount > 0;
       this.lastBeaconNowMs = 0;
+      this.intermissionState.active = false;
       this.intermissionCamera = null;
 
       // Refresh auto-tag scanner for the newly loaded map's scene children
@@ -1546,9 +1749,7 @@ export class Dp3WebGpuEngine {
       if (this.preset === 'ultra') {
         this.scanUltraSceneHooks();
       }
-      this.splitShadows.setDynamicEnabled(
-        this.preset === 'ultra' && this.activeDynamicShadowMeshes.size > 0,
-      );
+      this.syncDynamicShadowEnabled(true);
     } else {
       // Same map (e.g. async skyCube finish): update live uniforms WITHOUT destroying planar RenderTargets!
       const skyGain = this.syncHillaireSkyDomeUniforms(map.name);
@@ -1571,6 +1772,7 @@ export class Dp3WebGpuEngine {
       this.scene.background = null;
       this.skyDome.visible = false;
       this.hillaireSkyDome.visible = true;
+      this.hillaireSkyDome.position.copy(this.camera.position);
       if (this.rendererReady) {
         try {
           this.scene.environment = this.hillaireSky.buildPmremEnvironment(this.renderer);
@@ -1586,7 +1788,8 @@ export class Dp3WebGpuEngine {
 
     this.syncFogForPreset();
     this.syncReflectivePreset();
-    this.syncViewmodelOverlayLights();
+    this.vmLightsDirty = true;
+    this.syncViewmodelOverlayLights(true);
     this.bakeStaticShadows();
   }
 
@@ -1606,27 +1809,15 @@ export class Dp3WebGpuEngine {
         : this.esportsFog;
     controller.applyToScene(
       this.scene,
-      {
-        sunLight: this.sunLight,
-        hemiLight: this.hemiLight,
-        fillLight: this.fillLight,
-        viewmodelLight: this.viewmodelLight,
-      },
+      this.atmosphereLightsBag,
       activeFog,
-      {
-        sunTint: this.uHillaireSunTint,
-        skyGain: this.uHillaireSkyGain,
-      },
+      this.atmosphereSkyBag,
       this.activeLookPack,
       this.preset,
-      {
-        renderer: this.renderer,
-        arenaCenter: this.tmpCenter,
-        updateLightPositions: false,
-        colorGradeUniforms: GLOBAL_COLOR_GRADE_UNIFORMS,
-      },
+      this.atmosphereOptionsBag,
     );
-    this.syncViewmodelOverlayLights();
+    this.vmLightsDirty = true;
+    this.syncViewmodelOverlayLights(true);
   }
 
   /**
@@ -1637,9 +1828,10 @@ export class Dp3WebGpuEngine {
     const children = this.scene.children;
     const hasActivePlane = this.planarReflections.plane !== null;
 
-    // Prune detached dynamic casters so empty scenes bypass the 1024² dynamic shadow pass completely
+    // Prune detached dynamic casters (walks full parent chain so child meshes of removed rig
+    // Groups never leak across long matches, keeping empty arenas at 0 dynamic shadow cost!)
     for (const mesh of this.activeDynamicShadowMeshes) {
-      if (!mesh.parent) {
+      if (!this.isAttachedToScene(mesh)) {
         this.activeDynamicShadowMeshes.delete(mesh);
       }
     }
@@ -1702,9 +1894,7 @@ export class Dp3WebGpuEngine {
       });
     }
 
-    this.splitShadows.setDynamicEnabled(
-      this.preset === 'ultra' && this.activeDynamicShadowMeshes.size > 0,
-    );
+    this.syncDynamicShadowEnabled();
   }
 
   getDrawCalls(): number {
@@ -1749,17 +1939,24 @@ export class Dp3WebGpuEngine {
       this.camera.quaternion.copy(this.intermissionCamera.quaternion);
     }
 
-    this.skyDome.position.copy(this.camera.position);
-    this.hillaireSkyDome.position.copy(this.camera.position);
+    if (this.skyDome.visible) {
+      this.skyDome.position.copy(this.camera.position);
+    }
+    if (this.hillaireSkyDome.visible) {
+      this.hillaireSkyDome.position.copy(this.camera.position);
+    }
+
+    // Lazily read monotonic clock AT MOST ONCE per frame only when an active timed subsystem needs it
+    let frameNowMs = -1;
 
     // Strictly 0.00ms dry fast-path: single boolean skip when not submerged & exit droplets finished!
     if (this.underwaterActive) {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      frameNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const dtSec =
         this.lastUnderwaterNowMs > 0
-          ? Math.max(0, Math.min(0.1, (nowMs - this.lastUnderwaterNowMs) * 0.001))
+          ? Math.max(0, Math.min(0.1, (frameNowMs - this.lastUnderwaterNowMs) * 0.001))
           : 1 / 120;
-      this.lastUnderwaterNowMs = nowMs;
+      this.lastUnderwaterNowMs = frameNowMs;
       this.underwaterFx.update(dtSec, this.camera);
 
       const uwFog = this.underwaterFx.getUnderwaterFogParams();
@@ -1787,23 +1984,27 @@ export class Dp3WebGpuEngine {
 
     // Advance flag base beacon pulse/shimmer clock in ESPORTS/ULTRA (1 float uniform write; 0 in RAW or when 0 beacons!)
     if (this.hasActiveFlagBeacons && this.preset !== 'raw') {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (frameNowMs < 0) {
+        frameNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      }
       const dtSec =
         this.lastBeaconNowMs > 0
-          ? Math.max(0, Math.min(0.1, (nowMs - this.lastBeaconNowMs) * 0.001))
+          ? Math.max(0, Math.min(0.1, (frameNowMs - this.lastBeaconNowMs) * 0.001))
           : 1 / 120;
-      this.lastBeaconNowMs = nowMs;
+      this.lastBeaconNowMs = frameNowMs;
       this.flagBeacons.update(dtSec);
     }
 
     // Advance shatter shard physics ONLY while shards are alive (single boolean check -> 0.00ms idle!)
     if (this.worldEntities?.hasActiveShards()) {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (frameNowMs < 0) {
+        frameNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      }
       const dtSec =
         this.lastWorldEntNowMs > 0
-          ? Math.max(0, Math.min(0.05, (nowMs - this.lastWorldEntNowMs) * 0.001))
+          ? Math.max(0, Math.min(0.05, (frameNowMs - this.lastWorldEntNowMs) * 0.001))
           : 1 / 120;
-      this.lastWorldEntNowMs = nowMs;
+      this.lastWorldEntNowMs = frameNowMs;
       this.worldEntities.update(dtSec);
     } else if (this.lastWorldEntNowMs !== 0) {
       this.lastWorldEntNowMs = 0;
@@ -1912,10 +2113,10 @@ export class Dp3WebGpuEngine {
   }
 
   private onResize(): void {
-    const aspect =
-      typeof window !== 'undefined' && window.innerHeight > 0
-        ? window.innerWidth / window.innerHeight
-        : 16 / 9;
+    if (typeof window === 'undefined' || window.innerWidth <= 0 || window.innerHeight <= 0) {
+      return;
+    }
+    const aspect = window.innerWidth / window.innerHeight;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
     this.viewmodelCamera.aspect = aspect;

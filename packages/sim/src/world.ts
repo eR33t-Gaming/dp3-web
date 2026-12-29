@@ -104,10 +104,37 @@ import {
   isSpectateMode,
 } from './protocol.js';
 
+interface SolidBoxRaycastHit {
+  boxId: string;
+  fraction: number;
+  hitPos: Vec3;
+  normal: Vec3;
+}
+
 const SCRATCH_WORLD_TR = createTraceResult();
+const SCRATCH_COVER_TR = createTraceResult();
 const SCRATCH_NEXT_ORIGIN: Vec3 = [0, 0, 0];
 const SCRATCH_PROBE_A: Vec3 = [0, 0, 0];
 const SCRATCH_PROBE_B: Vec3 = [0, 0, 0];
+const SCRATCH_COVER_A: Vec3 = [0, 0, 0];
+const SCRATCH_COVER_B: Vec3 = [0, 0, 0];
+const SCRATCH_FLAG_POS: Vec3 = [0, 0, 0];
+const SCRATCH_SOLID_HIT: SolidBoxRaycastHit = {
+  boxId: '',
+  fraction: 1,
+  hitPos: [0, 0, 0],
+  normal: [0, 0, 1],
+};
+const PONG_PROBE_DIRS: readonly (readonly [number, number])[] = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [Math.SQRT1_2, Math.SQRT1_2],
+  [Math.SQRT1_2, -Math.SQRT1_2],
+  [-Math.SQRT1_2, Math.SQRT1_2],
+  [-Math.SQRT1_2, -Math.SQRT1_2],
+];
 const SCRATCH_HIST_ORIGIN: Vec3 = [0, 0, 0];
 const SCRATCH_HIST_STATE = { origin: SCRATCH_HIST_ORIGIN, ducked: false, alive: false };
 const SCRATCH_FROZEN_INPUT: PmoveInput = {
@@ -616,6 +643,156 @@ function segmentVsSphere(p0: Vec3, p1: Vec3, center: Vec3, radius: number): numb
   return t >= 0 && t <= 1 ? t : null;
 }
 
+/**
+ * Zero-allocation ray-vs-AABB slab trace against active dynamic solid boxes (doors, plats, intact breakables).
+ */
+function raycastSolidBoxes(
+  start: Vec3,
+  end: Vec3,
+  boxes: readonly PlatColliderBox[],
+  skipId: string | null,
+  out: SolidBoxRaycastHit,
+): SolidBoxRaycastHit | null {
+  const count = boxes.length;
+  if (count === 0) return null;
+
+  const sx = start[0];
+  const sy = start[1];
+  const sz = start[2];
+  const dx = end[0] - sx;
+  const dy = end[1] - sy;
+  const dz = end[2] - sz;
+
+  let bestFrac = 2;
+  let bestId = '';
+  let bestNX = 0;
+  let bestNY = 0;
+  let bestNZ = 1;
+
+  for (let i = 0; i < count; i++) {
+    const b = boxes[i];
+    if (skipId !== null && b.id === skipId) continue;
+
+    let tEnter = -Infinity;
+    let tExit = Infinity;
+    let hitAxis = -1;
+    let hitSign = 0;
+
+    // X slab
+    if (dx > -1e-8 && dx < 1e-8) {
+      if (sx < b.mins[0] || sx > b.maxs[0]) continue;
+    } else {
+      const inv = 1 / dx;
+      let t1 = (b.mins[0] - sx) * inv;
+      let t2 = (b.maxs[0] - sx) * inv;
+      let sign = -1;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+        sign = 1;
+      }
+      if (t1 > tEnter) {
+        tEnter = t1;
+        hitAxis = 0;
+        hitSign = sign;
+      }
+      if (t2 < tExit) tExit = t2;
+      if (tEnter > tExit) continue;
+    }
+
+    // Y slab
+    if (dy > -1e-8 && dy < 1e-8) {
+      if (sy < b.mins[1] || sy > b.maxs[1]) continue;
+    } else {
+      const inv = 1 / dy;
+      let t1 = (b.mins[1] - sy) * inv;
+      let t2 = (b.maxs[1] - sy) * inv;
+      let sign = -1;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+        sign = 1;
+      }
+      if (t1 > tEnter) {
+        tEnter = t1;
+        hitAxis = 1;
+        hitSign = sign;
+      }
+      if (t2 < tExit) tExit = t2;
+      if (tEnter > tExit) continue;
+    }
+
+    // Z slab
+    if (dz > -1e-8 && dz < 1e-8) {
+      if (sz < b.mins[2] || sz > b.maxs[2]) continue;
+    } else {
+      const inv = 1 / dz;
+      let t1 = (b.mins[2] - sz) * inv;
+      let t2 = (b.maxs[2] - sz) * inv;
+      let sign = -1;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+        sign = 1;
+      }
+      if (t1 > tEnter) {
+        tEnter = t1;
+        hitAxis = 2;
+        hitSign = sign;
+      }
+      if (t2 < tExit) tExit = t2;
+      if (tEnter > tExit) continue;
+    }
+
+    if (tExit < 0 || tEnter > 1) continue;
+    const frac = tEnter < 0 ? 0 : tEnter;
+    if (frac >= bestFrac) continue;
+
+    bestFrac = frac;
+    bestId = b.id;
+    if (tEnter >= 0 && hitAxis >= 0) {
+      bestNX = hitAxis === 0 ? hitSign : 0;
+      bestNY = hitAxis === 1 ? hitSign : 0;
+      bestNZ = hitAxis === 2 ? hitSign : 0;
+    } else {
+      const ax = Math.abs(dx);
+      const ay = Math.abs(dy);
+      const az = Math.abs(dz);
+      if (ax >= ay && ax >= az && ax > 1e-8) {
+        bestNX = dx > 0 ? -1 : 1;
+        bestNY = 0;
+        bestNZ = 0;
+      } else if (ay >= az && ay > 1e-8) {
+        bestNX = 0;
+        bestNY = dy > 0 ? -1 : 1;
+        bestNZ = 0;
+      } else if (az > 1e-8) {
+        bestNX = 0;
+        bestNY = 0;
+        bestNZ = dz > 0 ? -1 : 1;
+      } else {
+        bestNX = 0;
+        bestNY = 0;
+        bestNZ = 1;
+      }
+    }
+  }
+
+  if (bestFrac > 1) return null;
+  out.boxId = bestId;
+  out.fraction = bestFrac;
+  out.hitPos[0] = sx + dx * bestFrac;
+  out.hitPos[1] = sy + dy * bestFrac;
+  out.hitPos[2] = sz + dz * bestFrac;
+  out.normal[0] = bestNX;
+  out.normal[1] = bestNY;
+  out.normal[2] = bestNZ;
+  return out;
+}
+
 export class MatchWorld {
   readonly roomId: string;
   readonly roomName: string;
@@ -656,6 +833,7 @@ export class MatchWorld {
   private readonly dynPlayerRefs: DynamicPlayerRef[] = [];
   private readonly usedSlots = new Uint8Array(256);
   private readonly baseByTeam: Partial<Record<TeamId, BspBaseZone>> = {};
+  private readonly hurtZones: { mins: Vec3; maxs: Vec3 }[] = [];
   private readonly pickupMask: number[] = [];
   private readonly unavailablePickups: number[] = [];
   private readonly pendingGrenadeBursts: PendingGrenadeBurst[] = [];
@@ -710,6 +888,7 @@ export class MatchWorld {
   private pongGoalTeam1: Vec3 = [-400, 0, 64];
   private pongGoalTeam2: Vec3 = [400, 0, 64];
   private pongGoalRadius = PONG_GOAL_RADIUS;
+  private pongStuckMs = 0;
 
   constructor(
     roomId: string,
@@ -756,6 +935,7 @@ export class MatchWorld {
         this.baseByTeam[b.team] = b;
       }
     }
+    this.initHurtZones(map);
     this.initModeRuntimeState();
     this.resetFlags();
     this.initPickups();
@@ -1207,6 +1387,54 @@ export class MatchWorld {
     this.resetPongOrb();
   }
 
+  private initHurtZones(map: BspMapData): void {
+    for (let i = 0; i < map.entities.length; i++) {
+      const ent = map.entities[i];
+      if (ent.classname.toLowerCase() !== 'trigger_hurt') continue;
+      const rawFlags = ent.properties.spawnflags ?? ent.properties.SPAWNFLAGS;
+      const spawnflags = rawFlags !== undefined ? Math.trunc(Number(rawFlags)) : 0;
+      if (Number.isFinite(spawnflags) && (spawnflags & 1) !== 0) continue;
+
+      let modelIndex = ent.modelIndex;
+      if (modelIndex === undefined) {
+        const rawModel = ent.properties.model ?? ent.properties.MODEL;
+        if (typeof rawModel === 'string' && rawModel.startsWith('*')) {
+          const parsed = Number(rawModel.slice(1));
+          if (Number.isInteger(parsed) && parsed > 0) modelIndex = parsed;
+        }
+      }
+      if (modelIndex !== undefined) {
+        const sub =
+          map.submodels[modelIndex]?.index === modelIndex
+            ? map.submodels[modelIndex]
+            : map.submodels.find((s) => s.index === modelIndex);
+        if (sub) {
+          const ox = (sub.origin[0] ?? 0) + (ent.origin?.[0] ?? 0);
+          const oy = (sub.origin[1] ?? 0) + (ent.origin?.[1] ?? 0);
+          const oz = (sub.origin[2] ?? 0) + (ent.origin?.[2] ?? 0);
+          const x0 = sub.mins[0] + ox;
+          const y0 = sub.mins[1] + oy;
+          const z0 = sub.mins[2] + oz;
+          const x1 = sub.maxs[0] + ox;
+          const y1 = sub.maxs[1] + oy;
+          const z1 = sub.maxs[2] + oz;
+          this.hurtZones.push({
+            mins: [Math.min(x0, x1), Math.min(y0, y1), Math.min(z0, z1)],
+            maxs: [Math.max(x0, x1), Math.max(y0, y1), Math.max(z0, z1)],
+          });
+          continue;
+        }
+      }
+      if (ent.origin) {
+        const o = ent.origin;
+        this.hurtZones.push({
+          mins: [o[0] - 32, o[1] - 32, o[2] - 16],
+          maxs: [o[0] + 32, o[1] + 32, o[2] + 32],
+        });
+      }
+    }
+  }
+
   private resetPongOrb(): void {
     this.pongOrigin[0] = this.pongHomeOrigin[0];
     this.pongOrigin[1] = this.pongHomeOrigin[1];
@@ -1215,6 +1443,7 @@ export class MatchWorld {
     this.pongVelocity[1] = 0;
     this.pongVelocity[2] = 0;
     this.pongLastTouchTeam = 0;
+    this.pongStuckMs = 0;
   }
 
   private clampPongVelocity(): void {
@@ -1762,6 +1991,9 @@ export class MatchWorld {
   }
 
   spawnPlayer(p: SimPlayer): void {
+    if (p.carryingFlagId) {
+      this.dropCarriedFlag(p);
+    }
     const teamSpawns = this.map.spawns.filter((s) => s.team === p.team);
     const pool = teamSpawns.length > 0 ? teamSpawns : this.map.spawns;
     const idx = this.spawnCounters[p.team]++ % Math.max(1, pool.length);
@@ -1914,14 +2146,36 @@ export class MatchWorld {
   }
 
   applyHumanInput(playerId: string, pkt: PlayerInputPacket): void {
+    if (!pkt || typeof pkt !== 'object' || Array.isArray(pkt)) return;
     const p = this.players.get(playerId);
     if (!p) return;
-    p.lastAckSeq = Math.max(p.lastAckSeq, pkt.seq);
+    const safeSeq =
+      typeof pkt.seq === 'number' && Number.isFinite(pkt.seq) && pkt.seq >= 0
+        ? Math.trunc(pkt.seq)
+        : p.lastAckSeq;
+    const safeDtMs =
+      typeof pkt.dtMs === 'number' && Number.isFinite(pkt.dtMs)
+        ? clamp(pkt.dtMs, 0, 100)
+        : 16;
+    void safeDtMs;
+    const fallbackYaw = Number.isFinite(p.yaw) ? p.yaw : 0;
+    const fallbackPitch = Number.isFinite(p.pitch) ? clamp(p.pitch, -1.48, 1.48) : 0;
+
+    p.lastAckSeq = Math.max(p.lastAckSeq, safeSeq);
     p.lastHumanInputMs = this.serverTimeMs;
-    p.yaw = pkt.yaw;
-    p.pitch = clamp(pkt.pitch, -1.48, 1.48);
-    p.pendingInput.forward = clamp(pkt.forward, -1, 1);
-    p.pendingInput.right = clamp(pkt.right, -1, 1);
+    p.yaw = typeof pkt.yaw === 'number' && Number.isFinite(pkt.yaw) ? pkt.yaw : fallbackYaw;
+    p.pitch =
+      typeof pkt.pitch === 'number' && Number.isFinite(pkt.pitch)
+        ? clamp(pkt.pitch, -1.48, 1.48)
+        : fallbackPitch;
+    p.pendingInput.forward =
+      typeof pkt.forward === 'number' && Number.isFinite(pkt.forward)
+        ? clamp(pkt.forward, -1, 1)
+        : 0;
+    p.pendingInput.right =
+      typeof pkt.right === 'number' && Number.isFinite(pkt.right)
+        ? clamp(pkt.right, -1, 1)
+        : 0;
     p.pendingInput.yaw = p.yaw;
     p.pendingInput.pitch = p.pitch;
     const jump = Boolean(pkt.jump);
@@ -1938,7 +2192,11 @@ export class MatchWorld {
     // Round-7 latch fix: brief 1-frame throw taps arriving before the next tick are never overwritten by a subsequent false packet
     p.wantThrowGrenade = p.wantThrowGrenade || tg;
     p.wantThrowSmoke = p.wantThrowSmoke || ts;
-    if (typeof pkt.grenadeCookMs === 'number' && Number.isFinite(pkt.grenadeCookMs)) {
+    if (
+      typeof pkt.grenadeCookMs === 'number' &&
+      Number.isFinite(pkt.grenadeCookMs) &&
+      pkt.grenadeCookMs >= 0
+    ) {
       if (tg || !p.wantThrowGrenade) {
         p.pendingGrenadeCookMs = clamp(pkt.grenadeCookMs, 0, GRENADE_MAX_COOK_MS);
       }
@@ -1946,7 +2204,11 @@ export class MatchWorld {
       p.pendingGrenadeCookMs = 0;
     }
     // Edge-detect pkt.marker changes so stale in-flight client packets never revert a fresh map pickup
-    if (pkt.marker && pkt.marker !== p.lastInputMarker) {
+    if (
+      typeof pkt.marker === 'string' &&
+      Object.prototype.hasOwnProperty.call(MARKER_PROFILES, pkt.marker) &&
+      pkt.marker !== p.lastInputMarker
+    ) {
       p.lastInputMarker = pkt.marker;
       if (pkt.marker !== p.marker) {
         this.selectMarker(p, pkt.marker);
@@ -1962,6 +2224,9 @@ export class MatchWorld {
     if (this.mode === 'instagib' && marker !== 'pgp') {
       return false;
     }
+    if (typeof marker !== 'string' || !Object.prototype.hasOwnProperty.call(MARKER_PROFILES, marker)) {
+      return false;
+    }
     const ruleset = this.getRuleset();
     if (ruleset.pickupProgression && !p.ownedMarkers.has(marker)) {
       return false;
@@ -1972,6 +2237,7 @@ export class MatchWorld {
 
   switchMarker(p: SimPlayer, marker: MarkerId): void {
     if (this.mode === 'instagib' && marker !== 'pgp') return;
+    if (typeof marker !== 'string' || !Object.prototype.hasOwnProperty.call(MARKER_PROFILES, marker)) return;
     const prof = MARKER_PROFILES[marker];
     if (!prof) return;
     if (marker === p.marker) return;
@@ -2257,8 +2523,8 @@ export class MatchWorld {
       return;
     }
 
+    this.dropCarriedFlag(p);
     if (p.alive) {
-      this.dropCarriedFlag(p);
       this.clearPlayerInputs(p);
       p.alive = false;
       p.dynRef.alive = false;
@@ -2364,6 +2630,181 @@ export class MatchWorld {
     return item;
   }
 
+  private isPointOutOfPlayableBounds(x: number, y: number, z: number): boolean {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return true;
+    const bMins = this.map.bounds.mins;
+    const bMaxs = this.map.bounds.maxs;
+    return (
+      x < bMins[0] - 64 ||
+      x > bMaxs[0] + 64 ||
+      y < bMins[1] - 64 ||
+      y > bMaxs[1] + 64 ||
+      z < bMins[2] - 64 ||
+      z > bMaxs[2] + 256
+    );
+  }
+
+  private isPointInHurtZone(x: number, y: number, z: number): boolean {
+    const zones = this.hurtZones;
+    for (let i = 0; i < zones.length; i++) {
+      const hz = zones[i];
+      if (
+        x + DROPPED_ITEM_MAXS[0] >= hz.mins[0] &&
+        x + DROPPED_ITEM_MINS[0] <= hz.maxs[0] &&
+        y + DROPPED_ITEM_MAXS[1] >= hz.mins[1] &&
+        y + DROPPED_ITEM_MINS[1] <= hz.maxs[1] &&
+        z + DROPPED_ITEM_MAXS[2] >= hz.mins[2] &&
+        z + DROPPED_ITEM_MINS[2] <= hz.maxs[2]
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private returnFlagHome(
+    fl: SimFlag,
+    announceText?: string,
+    accent: TeamColor | 'neutral' = 'neutral',
+    actorId?: string,
+  ): void {
+    if (fl.carrierId) {
+      const prev = this.players.get(fl.carrierId);
+      if (prev && prev.carryingFlagId === fl.id) {
+        prev.carryingFlagId = null;
+        prev.escortBy.clear();
+      }
+    }
+    fl.state = 'home';
+    fl.carrierId = null;
+    fl.droppedAtMs = 0;
+    fl.dropperId = null;
+    fl.dropperGraceUntilMs = 0;
+    fl.origin[0] = fl.homeOrigin[0];
+    fl.origin[1] = fl.homeOrigin[1];
+    fl.origin[2] = fl.homeOrigin[2];
+    this.removeDroppedFlagItems(fl.id);
+    if (announceText) {
+      this.pushAnnouncement(announceText, accent, {
+        kind: 'flag',
+        flagAction: 'return',
+        ...(actorId ? { actorId } : {}),
+      });
+    }
+  }
+
+  /**
+   * Validates & snaps a dropped flag cleanly out of solid geometry onto valid playable floor.
+   * Returns false if the drop point is in void, out of bounds, inside trigger_hurt, or trapped in solid.
+   */
+  private resolveSafeDroppedFlagPosition(
+    rawX: number,
+    rawY: number,
+    rawZ: number,
+    snapToFloor: boolean,
+    outPos: Vec3,
+  ): boolean {
+    if (this.isPointOutOfPlayableBounds(rawX, rawY, rawZ) || this.isPointInHurtZone(rawX, rawY, rawZ)) {
+      return false;
+    }
+
+    let x = rawX;
+    let y = rawY;
+    let z = rawZ;
+
+    // Escape solid geometry cleanly if carrier dropped against a wall, curb, or deck edge
+    SCRATCH_PROBE_A[0] = x;
+    SCRATCH_PROBE_A[1] = y;
+    SCRATCH_PROBE_A[2] = z;
+    let solidTr = this.collider.traceBoxInto(
+      DROPPED_ITEM_MINS,
+      DROPPED_ITEM_MAXS,
+      SCRATCH_PROBE_A,
+      SCRATCH_PROBE_A,
+      MASK_SHOT,
+      SCRATCH_WORLD_TR,
+    );
+    if (solidTr.startsolid || solidTr.allsolid) {
+      let escaped = false;
+      for (let lift = 8; lift <= 48; lift += 8) {
+        SCRATCH_PROBE_A[0] = x;
+        SCRATCH_PROBE_A[1] = y;
+        SCRATCH_PROBE_A[2] = z + lift;
+        solidTr = this.collider.traceBoxInto(
+          DROPPED_ITEM_MINS,
+          DROPPED_ITEM_MAXS,
+          SCRATCH_PROBE_A,
+          SCRATCH_PROBE_A,
+          MASK_SHOT,
+          SCRATCH_WORLD_TR,
+        );
+        if (!solidTr.startsolid && !solidTr.allsolid) {
+          z += lift;
+          escaped = true;
+          break;
+        }
+      }
+      if (!escaped) {
+        for (let di = 0; di < 4; di++) {
+          const candX = x + PONG_PROBE_DIRS[di][0] * 16;
+          const candY = y + PONG_PROBE_DIRS[di][1] * 16;
+          SCRATCH_PROBE_A[0] = candX;
+          SCRATCH_PROBE_A[1] = candY;
+          SCRATCH_PROBE_A[2] = z + 8;
+          solidTr = this.collider.traceBoxInto(
+            DROPPED_ITEM_MINS,
+            DROPPED_ITEM_MAXS,
+            SCRATCH_PROBE_A,
+            SCRATCH_PROBE_A,
+            MASK_SHOT,
+            SCRATCH_WORLD_TR,
+          );
+          if (!solidTr.startsolid && !solidTr.allsolid) {
+            x = candX;
+            y = candY;
+            z += 8;
+            escaped = true;
+            break;
+          }
+        }
+      }
+      if (!escaped) return false;
+    }
+
+    if (snapToFloor) {
+      SCRATCH_PROBE_A[0] = x;
+      SCRATCH_PROBE_A[1] = y;
+      SCRATCH_PROBE_A[2] = z + 4;
+      SCRATCH_PROBE_B[0] = x;
+      SCRATCH_PROBE_B[1] = y;
+      SCRATCH_PROBE_B[2] = z - 512;
+      const floorTr = this.collider.traceBoxInto(
+        DROPPED_ITEM_MINS,
+        DROPPED_ITEM_MAXS,
+        SCRATCH_PROBE_A,
+        SCRATCH_PROBE_B,
+        MASK_SHOT,
+        SCRATCH_WORLD_TR,
+      );
+      if (!floorTr.hit) {
+        return false; // Open void underneath -> return flag home safely!
+      }
+      if (!floorTr.startsolid) {
+        x = floorTr.endpos[0];
+        y = floorTr.endpos[1];
+        z = floorTr.endpos[2] + 6;
+      }
+    }
+
+    if (this.isPointOutOfPlayableBounds(x, y, z) || this.isPointInHurtZone(x, y, z)) {
+      return false;
+    }
+    outPos[0] = x;
+    outPos[1] = y;
+    outPos[2] = z;
+    return true;
+  }
+
   private dropCarriedFlag(
     p: SimPlayer,
     withToss = false,
@@ -2371,21 +2812,34 @@ export class MatchWorld {
     tossVelocity?: Vec3,
     selfGraceMs = 0,
   ): void {
-    if (!p.carryingFlagId) return;
-    const fl = this.flags.find((f) => f.id === p.carryingFlagId);
-    if (fl) {
+    const carriedId = p.carryingFlagId;
+    let foundAny = false;
+    for (let fi = 0; fi < this.flags.length; fi++) {
+      const fl = this.flags[fi];
+      if (fl.id !== carriedId && fl.carrierId !== p.id) continue;
+      foundAny = true;
+
+      const rawX = tossOrigin ? tossOrigin[0] : p.pmove.origin[0];
+      const rawY = tossOrigin ? tossOrigin[1] : p.pmove.origin[1];
+      const rawZ = tossOrigin ? tossOrigin[2] : p.pmove.origin[2] + (withToss ? 16 : 0);
+
+      this.removeDroppedFlagItems(fl.id);
+      if (!this.resolveSafeDroppedFlagPosition(rawX, rawY, rawZ, !withToss, SCRATCH_FLAG_POS)) {
+        fl.carrierId = null;
+        this.returnFlagHome(fl, 'Flag returned to base!');
+        continue;
+      }
+
+      const ox = SCRATCH_FLAG_POS[0];
+      const oy = SCRATCH_FLAG_POS[1];
+      const oz = SCRATCH_FLAG_POS[2];
       fl.state = 'dropped';
       fl.carrierId = null;
       fl.droppedAtMs = this.serverTimeMs;
       fl.dropperId = selfGraceMs > 0 ? p.id : null;
       fl.dropperGraceUntilMs = selfGraceMs > 0 ? this.serverTimeMs + selfGraceMs : 0;
-
-      const ox = tossOrigin ? tossOrigin[0] : p.pmove.origin[0];
-      const oy = tossOrigin ? tossOrigin[1] : p.pmove.origin[1];
-      const oz = tossOrigin ? tossOrigin[2] : p.pmove.origin[2] + (withToss ? 16 : 0);
       fl.origin = [ox, oy, oz];
 
-      this.removeDroppedFlagItems(fl.id);
       if (withToss) {
         const vel: Vec3 = tossVelocity
           ? [tossVelocity[0], tossVelocity[1], tossVelocity[2]]
@@ -2402,8 +2856,10 @@ export class MatchWorld {
         });
       }
     }
-    p.carryingFlagId = null;
-    p.escortBy.clear();
+    if (foundAny || p.carryingFlagId !== null) {
+      p.carryingFlagId = null;
+      p.escortBy.clear();
+    }
   }
 
   private takeBestSpareCo2(p: SimPlayer): Co2BottleSize | null {
@@ -2690,9 +3146,25 @@ export class MatchWorld {
     SCRATCH_PROBE_B[1] = ey + fy * 8192;
     SCRATCH_PROBE_B[2] = ez + fz * 8192;
     const eyeTr = this.collider.traceRayInto(SCRATCH_PROBE_A, SCRATCH_PROBE_B, MASK_SHOT, SCRATCH_WORLD_TR);
-    const hitX = eyeTr.hit ? eyeTr.endpos[0] : SCRATCH_PROBE_B[0];
-    const hitY = eyeTr.hit ? eyeTr.endpos[1] : SCRATCH_PROBE_B[1];
-    const hitZ = eyeTr.hit ? eyeTr.endpos[2] : SCRATCH_PROBE_B[2];
+    let eyeBestFrac = eyeTr.fraction;
+    let hitX = eyeTr.hit ? eyeTr.endpos[0] : SCRATCH_PROBE_B[0];
+    let hitY = eyeTr.hit ? eyeTr.endpos[1] : SCRATCH_PROBE_B[1];
+    let hitZ = eyeTr.hit ? eyeTr.endpos[2] : SCRATCH_PROBE_B[2];
+    if (this.dynamics.hasDynamicEntities) {
+      const eyeDyn = raycastSolidBoxes(
+        SCRATCH_PROBE_A,
+        SCRATCH_PROBE_B,
+        this.dynamics.getActiveSolidBoxes(),
+        null,
+        SCRATCH_SOLID_HIT,
+      );
+      if (eyeDyn && eyeDyn.fraction < eyeBestFrac) {
+        eyeBestFrac = eyeDyn.fraction;
+        hitX = eyeDyn.hitPos[0];
+        hitY = eyeDyn.hitPos[1];
+        hitZ = eyeDyn.hitPos[2];
+      }
+    }
     const eyeDist = Math.hypot(hitX - ex, hitY - ey, hitZ - ez);
 
     let mx: number;
@@ -2707,12 +3179,23 @@ export class MatchWorld {
       const wantMy = ey + fy * 18 + ry * 4;
       const wantMz = ez + fz * 18 - 2;
 
-      // Guard muzzle offset against right-hand bunker corner clipping
+      // Guard muzzle offset against right-hand bunker corner, thin wall, breakable, & closed door/plat clipping
       SCRATCH_PROBE_B[0] = wantMx;
       SCRATCH_PROBE_B[1] = wantMy;
       SCRATCH_PROBE_B[2] = wantMz;
       const muzTr = this.collider.traceRayInto(SCRATCH_PROBE_A, SCRATCH_PROBE_B, MASK_SHOT, SCRATCH_WORLD_TR);
-      if (muzTr.hit) {
+      let muzBlocked = muzTr.hit || muzTr.startsolid;
+      if (!muzBlocked && this.dynamics.hasDynamicEntities) {
+        muzBlocked =
+          raycastSolidBoxes(
+            SCRATCH_PROBE_A,
+            SCRATCH_PROBE_B,
+            this.dynamics.getActiveSolidBoxes(),
+            null,
+            SCRATCH_SOLID_HIT,
+          ) !== null;
+      }
+      if (muzBlocked) {
         mx = ex + fx * 6;
         my = ey + fy * 6;
         mz = ez + fz * 6;
@@ -3674,13 +4157,6 @@ export class MatchWorld {
 
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
-      if (now >= it.expiresAtMs || it.origin[2] < minVoidZ) {
-        const last = items.length - 1;
-        if (i !== last) items[i] = items[last];
-        items.pop();
-        continue;
-      }
-
       let backingFlag: SimFlag | undefined;
       if (it.kind === 'flag' && it.flagId) {
         for (let fi = 0; fi < this.flags.length; fi++) {
@@ -3695,6 +4171,21 @@ export class MatchWorld {
           items.pop();
           continue;
         }
+      }
+
+      const itemInvalidPos =
+        it.origin[2] < minVoidZ ||
+        (backingFlag !== undefined &&
+          (this.isPointOutOfPlayableBounds(it.origin[0], it.origin[1], it.origin[2]) ||
+            this.isPointInHurtZone(it.origin[0], it.origin[1], it.origin[2])));
+      if (now >= it.expiresAtMs || itemInvalidPos) {
+        const last = items.length - 1;
+        if (i !== last) items[i] = items[last];
+        items.pop();
+        if (backingFlag) {
+          this.returnFlagHome(backingFlag, 'Flag returned to base!');
+        }
+        continue;
       }
 
       if (!it.grounded) {
@@ -3755,6 +4246,16 @@ export class MatchWorld {
         }
 
         if (backingFlag) {
+          if (
+            this.isPointOutOfPlayableBounds(it.origin[0], it.origin[1], it.origin[2]) ||
+            this.isPointInHurtZone(it.origin[0], it.origin[1], it.origin[2])
+          ) {
+            const last = items.length - 1;
+            if (i !== last) items[i] = items[last];
+            items.pop();
+            this.returnFlagHome(backingFlag, 'Flag returned to base!');
+            continue;
+          }
           backingFlag.origin[0] = it.origin[0];
           backingFlag.origin[1] = it.origin[1];
           backingFlag.origin[2] = it.origin[2];
@@ -3855,8 +4356,56 @@ export class MatchWorld {
   }
 
   /**
-   * Advances one ballistic paintball by `dt` seconds with swept BSP + player collision.
-   * Returns true if still in flight, false if it terminated on a player or solid wall.
+   * Prevents the 6u paintball radius expansion in `segmentVsAabb` from ghost-hitting a player
+   * through a thin wall, sharp bunker corner, intact breakable, or closed sliding door/plat.
+   */
+  private isPlayerHitOccluded(
+    hx: number,
+    hy: number,
+    hz: number,
+    boxOrigin: Vec3,
+    maxs: Vec3,
+  ): boolean {
+    const cx = clamp(hx, boxOrigin[0] + PLAYER_MINS[0], boxOrigin[0] + maxs[0]);
+    const cy = clamp(hy, boxOrigin[1] + PLAYER_MINS[1], boxOrigin[1] + maxs[1]);
+    const cz = clamp(hz, boxOrigin[2] + PLAYER_MINS[2], boxOrigin[2] + maxs[2]);
+    const dx = cx - hx;
+    const dy = cy - hy;
+    const dz = cz - hz;
+    if (dx * dx + dy * dy + dz * dz <= 1e-6) {
+      return false;
+    }
+    SCRATCH_COVER_A[0] = hx;
+    SCRATCH_COVER_A[1] = hy;
+    SCRATCH_COVER_A[2] = hz;
+    SCRATCH_COVER_B[0] = cx;
+    SCRATCH_COVER_B[1] = cy;
+    SCRATCH_COVER_B[2] = cz;
+    const tr = this.collider.traceRayInto(
+      SCRATCH_COVER_A,
+      SCRATCH_COVER_B,
+      MASK_SHOT,
+      SCRATCH_COVER_TR,
+    );
+    if (tr.hit || tr.startsolid) return true;
+    if (
+      this.dynamics.hasDynamicEntities &&
+      raycastSolidBoxes(
+        SCRATCH_COVER_A,
+        SCRATCH_COVER_B,
+        this.dynamics.getActiveSolidBoxes(),
+        null,
+        SCRATCH_SOLID_HIT,
+      ) !== null
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Advances one ballistic paintball by `dt` seconds with swept BSP + dynamic solid + player collision.
+   * Returns true if still in flight, false if it terminated on a player or solid surface.
    */
   private stepSingleProjectile(
     b: SimProjectile,
@@ -3882,9 +4431,16 @@ export class MatchWorld {
     let brkNormX = 0;
     let brkNormY = 0;
     let brkNormZ = 1;
+    let hitDynamicSolid = false;
+    let dynHitX = 0;
+    let dynHitY = 0;
+    let dynHitZ = 0;
+    let dynNormX = 0;
+    let dynNormY = 0;
+    let dynNormZ = 1;
     let hitPongOrb = false;
 
-    // Check intact func_breakable glass/crates BEFORE world wall hit so intact breakables stop paintballs
+    // Check intact func_breakable glass/crates AND closed func_door / func_plat solid boxes BEFORE players
     if (this.dynamics.hasDynamicEntities) {
       const brkHit = this.dynamics.raycastIntactBreakable(b.origin, SCRATCH_NEXT_ORIGIN);
       if (brkHit && brkHit.fraction < bestFrac) {
@@ -3897,6 +4453,24 @@ export class MatchWorld {
         brkNormY = brkHit.normal[1];
         brkNormZ = brkHit.normal[2];
       }
+      const solidHit = raycastSolidBoxes(
+        b.origin,
+        SCRATCH_NEXT_ORIGIN,
+        this.dynamics.getActiveSolidBoxes(),
+        hitBreakableId,
+        SCRATCH_SOLID_HIT,
+      );
+      if (solidHit && solidHit.fraction < bestFrac) {
+        bestFrac = solidHit.fraction;
+        hitBreakableId = null;
+        hitDynamicSolid = true;
+        dynHitX = solidHit.hitPos[0];
+        dynHitY = solidHit.hitPos[1];
+        dynHitZ = solidHit.hitPos[2];
+        dynNormX = solidHit.normal[0];
+        dynNormY = solidHit.normal[1];
+        dynNormZ = solidHit.normal[2];
+      }
     }
 
     // In Classic DP2 Paintball Pong, test ray segment against the midfield orb sphere (radius + 6 = 38u)
@@ -3906,6 +4480,7 @@ export class MatchWorld {
         bestFrac = orbT;
         hitPongOrb = true;
         hitBreakableId = null;
+        hitDynamicSolid = false;
       }
     }
 
@@ -3928,6 +4503,10 @@ export class MatchWorld {
         const maxs = hist.ducked ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS;
         const t = segmentVsAabb(b.origin, SCRATCH_NEXT_ORIGIN, hist.origin, PLAYER_MINS, maxs, 6);
         if (t !== null && t < bestFrac) {
+          const hx = b.origin[0] + (SCRATCH_NEXT_ORIGIN[0] - b.origin[0]) * t;
+          const hy = b.origin[1] + (SCRATCH_NEXT_ORIGIN[1] - b.origin[1]) * t;
+          const hz = b.origin[2] + (SCRATCH_NEXT_ORIGIN[2] - b.origin[2]) * t;
+          if (this.isPlayerHitOccluded(hx, hy, hz, hist.origin, maxs)) continue;
           bestFrac = t;
           hitPlayer = target;
           hitPlayerOriginX = hist.origin[0];
@@ -3935,6 +4514,7 @@ export class MatchWorld {
           hitPlayerOriginZ = hist.origin[2];
           hitPlayerDucked = hist.ducked;
           hitBreakableId = null;
+          hitDynamicSolid = false;
           hitPongOrb = false;
         }
       }
@@ -3945,6 +4525,10 @@ export class MatchWorld {
         const maxs = target.pmove.ducked ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS;
         const t = segmentVsAabb(b.origin, SCRATCH_NEXT_ORIGIN, target.pmove.origin, PLAYER_MINS, maxs, 6);
         if (t !== null && t < bestFrac) {
+          const hx = b.origin[0] + (SCRATCH_NEXT_ORIGIN[0] - b.origin[0]) * t;
+          const hy = b.origin[1] + (SCRATCH_NEXT_ORIGIN[1] - b.origin[1]) * t;
+          const hz = b.origin[2] + (SCRATCH_NEXT_ORIGIN[2] - b.origin[2]) * t;
+          if (this.isPlayerHitOccluded(hx, hy, hz, target.pmove.origin, maxs)) continue;
           bestFrac = t;
           hitPlayer = target;
           hitPlayerOriginX = target.pmove.origin[0];
@@ -3952,6 +4536,7 @@ export class MatchWorld {
           hitPlayerOriginZ = target.pmove.origin[2];
           hitPlayerDucked = target.pmove.ducked;
           hitBreakableId = null;
+          hitDynamicSolid = false;
           hitPongOrb = false;
         }
       }
@@ -3993,6 +4578,7 @@ export class MatchWorld {
       this.pongVelocity[2] += (b.velocity[2] / vLen) * 240 + 65;
       this.clampPongVelocity();
       this.pongLastTouchTeam = b.team;
+      this.pongStuckMs = 0;
       return false;
     }
 
@@ -4054,6 +4640,23 @@ export class MatchWorld {
       return false;
     }
 
+    if (hitDynamicSolid) {
+      const splatOrigin: Vec3 = [dynHitX, dynHitY, dynHitZ];
+      const splatNormal: Vec3 = [dynNormX, dynNormY, dynNormZ];
+      const splat: SplatEvent = {
+        id: this.nextSplatId++,
+        origin: splatOrigin,
+        normal: splatNormal,
+        color: b.color,
+        radius: 12 + (b.id % 5) * 2.2,
+        shooterId: b.ownerId,
+        surface: this.surfaceIndex.lookup(splatOrigin, splatNormal),
+      };
+      tickSplats.push(splat);
+      this.recordSplat(splat);
+      return false;
+    }
+
     if (worldTr.hit) {
       if ((worldTr.surfaceFlags & SURF_SKY) === 0) {
         const splatOrigin: Vec3 = [worldTr.endpos[0], worldTr.endpos[1], worldTr.endpos[2]];
@@ -4098,6 +4701,7 @@ export class MatchWorld {
     this.dynamics.reset();
     this.resetFlags();
     this.resetPickups();
+    this.pongStuckMs = 0;
     if (this.mode === 'koth') {
       this.hillOwnerTeam = 0;
       this.hillCapturingTeam = 0;
@@ -4131,6 +4735,7 @@ export class MatchWorld {
       }
       p.eliminatedThisRound = false;
       p.streak = 0;
+      p.carryingFlagId = null;
       p.recentTaggedBy.clear();
       p.escortBy.clear();
       if (!p.manualSpectate && !p.isSpectator) {
@@ -4603,12 +5208,36 @@ export class MatchWorld {
     const players = this.playerList;
     for (let fi = 0; fi < this.flags.length; fi++) {
       const fl = this.flags[fi];
-      if (fl.state === 'carried' && fl.carrierId) {
-        const carrier = this.players.get(fl.carrierId);
-        if (!carrier || !carrier.alive) {
-          fl.state = 'dropped';
+      if (fl.state === 'carried') {
+        const carrier = fl.carrierId ? this.players.get(fl.carrierId) : undefined;
+        const carrierValid =
+          carrier !== undefined &&
+          carrier.alive &&
+          !carrier.isSpectator &&
+          !carrier.manualSpectate &&
+          (fl.team === 0 || carrier.team !== fl.team) &&
+          carrier.carryingFlagId === fl.id;
+        if (!carrierValid) {
+          if (carrier && carrier.carryingFlagId === fl.id) {
+            carrier.carryingFlagId = null;
+            carrier.escortBy.clear();
+          }
           fl.carrierId = null;
-          fl.droppedAtMs = this.serverTimeMs;
+          const dropX = carrier ? carrier.pmove.origin[0] : fl.origin[0];
+          const dropY = carrier ? carrier.pmove.origin[1] : fl.origin[1];
+          const dropZ = carrier ? carrier.pmove.origin[2] : fl.origin[2];
+          if (!this.resolveSafeDroppedFlagPosition(dropX, dropY, dropZ, true, SCRATCH_FLAG_POS)) {
+            this.returnFlagHome(fl, 'Flag returned to base!');
+          } else {
+            fl.state = 'dropped';
+            fl.droppedAtMs = this.serverTimeMs;
+            fl.dropperId = null;
+            fl.dropperGraceUntilMs = 0;
+            fl.origin[0] = SCRATCH_FLAG_POS[0];
+            fl.origin[1] = SCRATCH_FLAG_POS[1];
+            fl.origin[2] = SCRATCH_FLAG_POS[2];
+            this.removeDroppedFlagItems(fl.id);
+          }
           continue;
         }
         fl.origin[0] = carrier.pmove.origin[0];
@@ -4628,16 +5257,7 @@ export class MatchWorld {
         const homeBase = this.baseByTeam[carrier.team];
         if (homeBase && pointInBox(carrier.pmove.origin, homeBase.mins, homeBase.maxs, 48)) {
           if (this.isScrimWarmup()) {
-            carrier.escortBy.clear();
-            carrier.carryingFlagId = null;
-            fl.state = 'home';
-            fl.carrierId = null;
-            fl.dropperId = null;
-            fl.dropperGraceUntilMs = 0;
-            fl.origin[0] = fl.homeOrigin[0];
-            fl.origin[1] = fl.homeOrigin[1];
-            fl.origin[2] = fl.homeOrigin[2];
-            this.removeDroppedFlagItems(fl.id);
+            this.returnFlagHome(fl);
             continue;
           }
           this.scores[carrier.team] = getTeamScore(this.scores, carrier.team) + 1;
@@ -4651,16 +5271,7 @@ export class MatchWorld {
               }
             }
           }
-          carrier.escortBy.clear();
-          carrier.carryingFlagId = null;
-          fl.state = 'home';
-          fl.carrierId = null;
-          fl.dropperId = null;
-          fl.dropperGraceUntilMs = 0;
-          fl.origin[0] = fl.homeOrigin[0];
-          fl.origin[1] = fl.homeOrigin[1];
-          fl.origin[2] = fl.homeOrigin[2];
-          this.removeDroppedFlagItems(fl.id);
+          this.returnFlagHome(fl);
           const teamColor = this.getTeamColorFor(carrier.team);
           this.pushAnnouncement(
             `${carrier.name} captured the flag for ${teamColor.toUpperCase()}! (${this.formatScoreSummary()})`,
@@ -4672,41 +5283,36 @@ export class MatchWorld {
         continue;
       }
 
-      // Auto-return dropped flags after 18 seconds
-      if (fl.state === 'dropped' && this.serverTimeMs - fl.droppedAtMs > 18000) {
-        fl.state = 'home';
-        fl.dropperId = null;
-        fl.dropperGraceUntilMs = 0;
-        fl.origin[0] = fl.homeOrigin[0];
-        fl.origin[1] = fl.homeOrigin[1];
-        fl.origin[2] = fl.homeOrigin[2];
-        this.removeDroppedFlagItems(fl.id);
-        this.pushAnnouncement('Flag returned to base!', 'neutral', { kind: 'flag', flagAction: 'return' });
+      // Non-carried flags must never retain a stale carrierId
+      fl.carrierId = null;
+
+      // Return dropped flags that ended up out of playable bounds or inside trigger_hurt, or timed out (18s)
+      if (fl.state === 'dropped') {
+        const invalidDroppedPos =
+          this.isPointOutOfPlayableBounds(fl.origin[0], fl.origin[1], fl.origin[2]) ||
+          this.isPointInHurtZone(fl.origin[0], fl.origin[1], fl.origin[2]);
+        if (invalidDroppedPos || this.serverTimeMs - fl.droppedAtMs > 18000) {
+          this.returnFlagHome(fl, 'Flag returned to base!');
+        }
       }
 
       // Check pickup / friendly return
       for (let pi = 0; pi < players.length; pi++) {
         const p = players[pi];
-        if (!p.alive) continue;
+        if (!p.alive || p.isSpectator || p.manualSpectate) continue;
         if (fl.dropperId === p.id && this.serverTimeMs < fl.dropperGraceUntilMs) continue;
         if (distSq3(p.pmove.origin, fl.origin) > 64 * 64) continue;
 
         if (fl.team === p.team) {
           // Touch own dropped flag -> instant return & increment returns stat!
           if (fl.state === 'dropped') {
-            fl.state = 'home';
-            fl.dropperId = null;
-            fl.dropperGraceUntilMs = 0;
-            fl.origin[0] = fl.homeOrigin[0];
-            fl.origin[1] = fl.homeOrigin[1];
-            fl.origin[2] = fl.homeOrigin[2];
-            this.removeDroppedFlagItems(fl.id);
             p.returns++;
             const teamColor = this.getTeamColorFor(p.team);
-            this.pushAnnouncement(
+            this.returnFlagHome(
+              fl,
               `${p.name} returned the ${teamColor.toUpperCase()} flag!`,
               teamColor,
-              { kind: 'flag', flagAction: 'return', actorId: p.id },
+              p.id,
             );
           }
         } else if (!p.carryingFlagId) {
@@ -4725,6 +5331,24 @@ export class MatchWorld {
           });
           break;
         }
+      }
+    }
+
+    // Final invariant sweep: guarantee ZERO stale carryingFlagId on any player (2-team & 4-team)
+    for (let pi = 0; pi < players.length; pi++) {
+      const p = players[pi];
+      if (!p.carryingFlagId) continue;
+      let matched = false;
+      for (let fi = 0; fi < this.flags.length; fi++) {
+        const fl = this.flags[fi];
+        if (fl.id === p.carryingFlagId && fl.state === 'carried' && fl.carrierId === p.id) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        p.carryingFlagId = null;
+        p.escortBy.clear();
       }
     }
   }
@@ -4761,13 +5385,16 @@ export class MatchWorld {
         );
         if (this.handleTeamScoreAdvance(soleSurvivor)) return;
       } else {
-        this.pushAnnouncement(`Round ${this.roundNumber} Draw!`, 'neutral', { kind: 'round' });
+        this.pushAnnouncement('ROUND DRAW — DOUBLE ELIMINATION!', 'neutral', { kind: 'round' });
         if (this.checkMatchEnd()) return;
       }
       this.roundState = 'intermission';
       this.roundEndMs =
         this.serverTimeMs +
         (this.mode === 'duel' ? DUEL_INTERMISSION_MS : this.getRuleset().elimIntermissionMs);
+      this.projectiles.length = 0;
+      this.grenades.length = 0;
+      this.pendingGrenadeBursts.length = 0;
     }
   }
 
@@ -4862,6 +5489,9 @@ export class MatchWorld {
     if (this.handleTeamScoreAdvance(winnerTeam)) return;
     this.roundState = 'intermission';
     this.roundEndMs = this.serverTimeMs + SIEGE_INTERMISSION_MS;
+    this.projectiles.length = 0;
+    this.grenades.length = 0;
+    this.pendingGrenadeBursts.length = 0;
   }
 
   private stepSiege(): void {
@@ -4919,6 +5549,29 @@ export class MatchWorld {
   }
 
   private stepPongOrb(dt: number): void {
+    // 0. Immediate out-of-bounds / non-finite / allsolid recovery back to midfield
+    if (
+      this.isPointOutOfPlayableBounds(this.pongOrigin[0], this.pongOrigin[1], this.pongOrigin[2]) ||
+      !Number.isFinite(this.pongVelocity[0]) ||
+      !Number.isFinite(this.pongVelocity[1]) ||
+      !Number.isFinite(this.pongVelocity[2])
+    ) {
+      this.resetPongOrb();
+      return;
+    }
+    const startSolidCheck = this.collider.traceBoxInto(
+      PONG_ORB_MINS,
+      PONG_ORB_MAXS,
+      this.pongOrigin,
+      this.pongOrigin,
+      MASK_SHOT,
+      SCRATCH_WORLD_TR,
+    );
+    if (startSolidCheck.allsolid) {
+      this.resetPongOrb();
+      return;
+    }
+
     const players = this.playerList;
     const contactDist = this.pongRadius + 24;
     const contactDistSq = contactDist * contactDist;
@@ -4946,6 +5599,7 @@ export class MatchWorld {
         this.pongVelocity[1] += uy * 160;
         this.pongVelocity[2] += 45;
         this.pongLastTouchTeam = p.team;
+        this.pongStuckMs = 0;
       }
     }
 
@@ -4958,6 +5612,9 @@ export class MatchWorld {
 
     // 3. Up to 3 slide/bounce trace iterations against BSP world
     let remainingDt = dt;
+    let hadWallContact = false;
+    let contactWallNX = 0;
+    let contactWallNY = 0;
     for (let iter = 0; iter < 3 && remainingDt > 1e-5; iter++) {
       SCRATCH_NEXT_ORIGIN[0] = this.pongOrigin[0] + this.pongVelocity[0] * remainingDt;
       SCRATCH_NEXT_ORIGIN[1] = this.pongOrigin[1] + this.pongVelocity[1] * remainingDt;
@@ -4972,6 +5629,11 @@ export class MatchWorld {
         SCRATCH_WORLD_TR,
       );
 
+      if (tr.allsolid) {
+        this.resetPongOrb();
+        return;
+      }
+
       if (!tr.hit) {
         this.pongOrigin[0] = SCRATCH_NEXT_ORIGIN[0];
         this.pongOrigin[1] = SCRATCH_NEXT_ORIGIN[1];
@@ -4982,6 +5644,11 @@ export class MatchWorld {
       const nx = tr.planeNormal[0];
       const ny = tr.planeNormal[1];
       const nz = tr.planeNormal[2];
+      if (Math.abs(nz) < 0.7) {
+        hadWallContact = true;
+        contactWallNX += nx;
+        contactWallNY += ny;
+      }
       this.pongOrigin[0] = tr.endpos[0] + nx * 0.25;
       this.pongOrigin[1] = tr.endpos[1] + ny * 0.25;
       this.pongOrigin[2] = tr.endpos[2] + nz * 0.25;
@@ -5005,8 +5672,8 @@ export class MatchWorld {
     }
     this.clampPongVelocity();
 
-    // Guard against void falls
-    if (this.pongOrigin[2] < this.map.bounds.mins[2] - 256) {
+    // Guard against void falls or escaping map bounds
+    if (this.isPointOutOfPlayableBounds(this.pongOrigin[0], this.pongOrigin[1], this.pongOrigin[2])) {
       this.resetPongOrb();
       return;
     }
@@ -5040,6 +5707,101 @@ export class MatchWorld {
         );
         this.handleTeamScoreAdvance(scoringTeam);
       }
+      return;
+    }
+
+    // 5. Corner / wall anti-stuck guard (active play only; never spuriously nudges open midfield)
+    if (!this.isPlayInterrupted() && !this.isScrimWarmup() && this.roundCountdownMs <= 0) {
+      const vx = this.pongVelocity[0];
+      const vy = this.pongVelocity[1];
+      const vz = this.pongVelocity[2];
+      const spdSq = vx * vx + vy * vy + vz * vz;
+      if (spdSq < 144) {
+        const probeDist = this.pongRadius + 24;
+        const ox = this.pongOrigin[0];
+        const oy = this.pongOrigin[1];
+        const oz = this.pongOrigin[2];
+        let wallHits = 0;
+        let escX = contactWallNX;
+        let escY = contactWallNY;
+        const activeSolids = this.dynamics.hasDynamicEntities
+          ? this.dynamics.getActiveSolidBoxes()
+          : null;
+
+        for (let di = 0; di < PONG_PROBE_DIRS.length; di++) {
+          const dir = PONG_PROBE_DIRS[di];
+          SCRATCH_PROBE_B[0] = ox + dir[0] * probeDist;
+          SCRATCH_PROBE_B[1] = oy + dir[1] * probeDist;
+          SCRATCH_PROBE_B[2] = oz;
+          const tr = this.collider.traceRayInto(
+            this.pongOrigin,
+            SCRATCH_PROBE_B,
+            MASK_SHOT,
+            SCRATCH_WORLD_TR,
+          );
+          let hitFrac = tr.hit ? tr.fraction : 2;
+          let hitNX = tr.planeNormal[0];
+          let hitNY = tr.planeNormal[1];
+          let hitNZ = tr.planeNormal[2];
+          if (activeSolids && activeSolids.length > 0) {
+            const solidHit = raycastSolidBoxes(
+              this.pongOrigin,
+              SCRATCH_PROBE_B,
+              activeSolids,
+              null,
+              SCRATCH_SOLID_HIT,
+            );
+            if (solidHit && solidHit.fraction < hitFrac) {
+              hitFrac = solidHit.fraction;
+              hitNX = solidHit.normal[0];
+              hitNY = solidHit.normal[1];
+              hitNZ = solidHit.normal[2];
+            }
+          }
+          if (hitFrac <= 1 && Math.abs(hitNZ) < 0.7) {
+            wallHits++;
+            escX += hitNX;
+            escY += hitNY;
+          }
+        }
+
+        if (wallHits > 0 || hadWallContact) {
+          this.pongStuckMs += dt * 1000;
+          if (this.pongStuckMs > 5000) {
+            const wnLen = Math.hypot(escX, escY);
+            const wnX = wnLen > 1e-3 ? escX / wnLen : 0;
+            const wnY = wnLen > 1e-3 ? escY / wnLen : 0;
+            const toMidRawX = this.pongHomeOrigin[0] - ox;
+            const toMidRawY = this.pongHomeOrigin[1] - oy;
+            const midLen = Math.hypot(toMidRawX, toMidRawY);
+            const midX = midLen > 1e-3 ? toMidRawX / midLen : 0;
+            const midY = midLen > 1e-3 ? toMidRawY / midLen : 0;
+
+            let combX = wnLen > 1e-3 ? wnX * 0.65 + midX * 0.35 : midX;
+            let combY = wnLen > 1e-3 ? wnY * 0.65 + midY * 0.35 : midY;
+            let combLen = Math.hypot(combX, combY);
+            if (combLen <= 1e-3 && wnLen > 1e-3) {
+              combX = wnX;
+              combY = wnY;
+              combLen = 1;
+            }
+            const ux = combLen > 1e-3 ? combX / combLen : 1;
+            const uy = combLen > 1e-3 ? combY / combLen : 0;
+
+            this.pongVelocity[0] = ux * 200;
+            this.pongVelocity[1] = uy * 200;
+            this.pongVelocity[2] = Math.max(this.pongVelocity[2], 0) + 55;
+            this.clampPongVelocity();
+            this.pongStuckMs = 0;
+          }
+        } else {
+          this.pongStuckMs = 0;
+        }
+      } else {
+        this.pongStuckMs = 0;
+      }
+    } else {
+      this.pongStuckMs = 0;
     }
   }
 
@@ -5365,6 +6127,7 @@ export class MatchWorld {
 
   callVote(playerId: string, kind: 'map' | 'mode' | 'preset', rawValue: string): boolean {
     if (this.matchOver || (this.voteState && !this.voteState.winnerMap)) return false;
+    if (typeof rawValue !== 'string') return false;
     const caller = this.players.get(playerId);
     if (!caller) return false;
     const value = rawValue.trim();
@@ -5423,7 +6186,7 @@ export class MatchWorld {
     playerId: string,
     opts: { mapName?: string; candidateIndex?: number; accept?: boolean },
   ): boolean {
-    if (!this.voteState) return false;
+    if (!this.voteState || !opts || typeof opts !== 'object') return false;
     if (!this.players.has(playerId)) return false;
 
     const candidates = this.voteState.candidates;

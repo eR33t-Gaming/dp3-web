@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { BspMapData } from '@dp3/bsp';
 import { BotDirector } from '@dp3/bots';
 import {
   BreakableShatterEvent,
@@ -22,7 +23,11 @@ import {
   encodeBinarySnapshot,
   getEffectiveScoreLimit,
   isGameMode,
+  isLagCompMode,
+  isPhysicsPresetId,
+  isRulesetId,
   isSpectateMode,
+  isTeamId,
   normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
@@ -36,8 +41,11 @@ import {
 } from './matchAnalytics.js';
 
 const CHAT_MAX_LEN = 140;
+const CHAT_RAW_BOUND = 512;
 const CHAT_RATE_LIMIT_MAX = 5;
 const CHAT_RATE_LIMIT_WINDOW_MS = 4000;
+const SAFE_MAP_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const CALLVOTE_PRESET_ALIASES = new Set(['q2', 'pure', 'golden', 'classic', 'museum', 'b48']);
 export const SCRIM_IDLE_REAP_MS = 120_000;
 
 export interface GameRoomScrimOptions {
@@ -76,6 +84,7 @@ export class GameRoom {
   private readonly chatTimestamps = new Map<string, number[]>();
   private analyticsFinalizedForMatch = false;
   private prevMatchOver = false;
+  private switchingMap = false;
 
   constructor(
     id: string,
@@ -93,7 +102,16 @@ export class GameRoom {
     this.isScrim = Boolean(scrimOpts);
     this.scrimSlug = scrimOpts ? scrimOpts.slug : null;
     this.emptySinceMs = this.isScrim ? Date.now() : null;
-    const map = maps.getMap(mapName);
+    const requestedMap =
+      typeof mapName === 'string' && SAFE_MAP_NAME_RE.test(mapName.trim())
+        ? mapName.trim()
+        : maps.getDefaultMapName();
+    let map: BspMapData;
+    try {
+      map = maps.getMap(requestedMap);
+    } catch {
+      map = maps.getMap('builtin_speedball');
+    }
     const safeMode: GameMode = isGameMode(mode) ? mode : 'ctf';
     this.world = new MatchWorld(id, name, map, safeMode);
     this.world.setMapPool(maps.listCatalog());
@@ -112,6 +130,8 @@ export class GameRoom {
   }
 
   private resetAnalytics(startedAtMs = Date.now()): void {
+    const safeStartedAtMs =
+      typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
     this.analytics = new MatchAnalyticsCollector({
       roomId: this.id,
       scrimSlug: this.world.scrim?.slug ?? this.scrimSlug ?? undefined,
@@ -121,14 +141,18 @@ export class GameRoom {
       activeTeamCount: this.world.activeTeamCount,
       teamColors: this.world.teamColors,
       mapBounds: this.world.map.bounds,
-      startedAtMs,
+      startedAtMs: safeStartedAtMs,
       scoreLimit: getEffectiveScoreLimit(this.world.mode, this.world.settings),
     });
     this.analyticsFinalizedForMatch = false;
     this.prevMatchOver = this.world.matchOver;
     for (const p of this.world.players.values()) {
-      if (!p.isSpectator) {
-        this.analytics.registerPlayer({ id: p.id, name: p.name, team: p.team, isBot: p.isBot });
+      if (!p.isSpectator && !p.manualSpectate) {
+        try {
+          this.analytics.registerPlayer({ id: p.id, name: p.name, team: p.team, isBot: p.isBot });
+        } catch (err) {
+          console.error('[DP3][AnalyticsRegisterError]', this.id, err);
+        }
       }
     }
   }
@@ -142,21 +166,49 @@ export class GameRoom {
   ): MatchSummaryRecord | null {
     if (this.analyticsFinalizedForMatch) return null;
     this.analyticsFinalizedForMatch = true;
-    const finalSnap = this.world.buildSnapshot(
-      [],
-      pendingSplats,
-      pendingGrenadeEvents,
-      pendingShotEvents,
-      pendingShatterEvents,
-    );
-    this.analytics.ingestSnapshotDelta(finalSnap);
-    const summary = this.analytics.finalize({
-      endedAtMs,
-      scores: this.world.scores,
-      roundsPlayed: this.world.roundNumber,
-    });
-    this.onMatchComplete?.(summary);
-    return summary;
+    const safeEndedAtMs =
+      typeof endedAtMs === 'number' && Number.isFinite(endedAtMs) ? endedAtMs : Date.now();
+    try {
+      const finalSnap = this.world.buildSnapshot(
+        [],
+        pendingSplats,
+        pendingGrenadeEvents,
+        pendingShotEvents,
+        pendingShatterEvents,
+      );
+      this.analytics.ingestSnapshotDelta(finalSnap);
+      const summary = this.analytics.finalize({
+        endedAtMs: safeEndedAtMs,
+        scores: this.world.scores,
+        roundsPlayed: this.world.roundNumber,
+      });
+      if (this.onMatchComplete) {
+        try {
+          this.onMatchComplete(summary);
+        } catch (cbErr) {
+          console.error(
+            '[DP3][MatchCompleteCallbackError]',
+            JSON.stringify({
+              roomId: this.id,
+              matchId: summary.matchId,
+              error: cbErr instanceof Error ? cbErr.message : String(cbErr),
+            }),
+          );
+        }
+      }
+      return summary;
+    } catch (err) {
+      console.error(
+        '[DP3][MatchFinalizeError]',
+        JSON.stringify({
+          roomId: this.id,
+          mapName: this.world.map.name,
+          mode: this.world.mode,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return null;
+    }
   }
 
   private checkMatchLifecycleTransition(
@@ -166,12 +218,14 @@ export class GameRoom {
     pendingShotEvents: ShotEvent[] = [],
     pendingShatterEvents: BreakableShatterEvent[] = [],
   ): void {
+    if (this.switchingMap) return;
+    const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
     const isOver = this.world.matchOver;
     if (this.prevMatchOver && !isOver) {
-      this.resetAnalytics(nowMs);
+      this.resetAnalytics(safeNowMs);
     } else if (!this.prevMatchOver && isOver && !this.analyticsFinalizedForMatch) {
       this.finalizeCurrentMatch(
-        nowMs,
+        safeNowMs,
         pendingSplats,
         pendingGrenadeEvents,
         pendingShotEvents,
@@ -193,19 +247,33 @@ export class GameRoom {
     playerId: string,
     ready: boolean,
   ): { ok: boolean; started?: boolean; error?: string } {
-    return this.world.setScrimReady(playerId, ready);
+    if (this.switchingMap) return { ok: false, error: 'Room is rotating maps.' };
+    const res = this.world.setScrimReady(playerId, ready);
+    if (res.ok && res.started) {
+      this.resetAnalytics(Date.now());
+    }
+    return res;
   }
 
   updateScrimConfig(
     playerId: string,
     cfg: ScrimConfigUpdate,
   ): { ok: boolean; error?: string; botsEnabledChanged?: boolean } {
+    if (this.switchingMap) return { ok: false, error: 'Room is rotating maps.' };
+    const nowMs = Date.now();
+    if (this.world.matchOver && !this.analyticsFinalizedForMatch) {
+      this.finalizeCurrentMatch(nowMs);
+    }
     const res = this.world.updateScrimConfig(playerId, cfg);
     if (!res.ok) return res;
     if (res.botsEnabledChanged) {
       this.rebalanceBots();
     }
-    this.checkMatchLifecycleTransition(Date.now());
+    if (cfg.startNow || cfg.resetWarmup) {
+      this.resetAnalytics(nowMs);
+    } else {
+      this.checkMatchLifecycleTransition(nowMs);
+    }
     this.world.metaVersion++;
     return res;
   }
@@ -322,28 +390,50 @@ export class GameRoom {
     }
   }
 
-  addHuman(conn: ClientConnection, name: string): void {
+  addHuman(conn: ClientConnection, name: string, spectate = false): void {
     const team = this.world.chooseBalancedTeam();
-    this.world.retireOneBot(team);
+    if (!spectate) {
+      this.world.retireOneBot(team);
+    }
     conn.lastSentMetaVersion = 0;
     this.clients.set(conn.id, conn);
     this.emptySinceMs = null;
     this.world.addPlayer(conn.id, name, false, team);
-    this.analytics.registerPlayer({ id: conn.id, name, team, isBot: false });
-    this.rebalanceBots();
-  }
-
-  removeHuman(playerId: string, nowMs = Date.now()): void {
-    const hadClient = this.clients.delete(playerId);
-    this.chatTimestamps.delete(playerId);
-    this.world.removePlayer(playerId);
-    if (this.clients.size === 0 && (hadClient || this.emptySinceMs === null)) {
-      this.emptySinceMs = nowMs;
+    if (spectate) {
+      this.world.joinTeam(conn.id, 0);
+      this.world.setSpectateMode(conn.id, 'auto');
+    } else {
+      try {
+        this.analytics.registerPlayer({ id: conn.id, name, team, isBot: false });
+      } catch (err) {
+        console.error('[DP3][AnalyticsRegisterError]', this.id, err);
+      }
     }
     this.rebalanceBots();
   }
 
+  removeHuman(playerId: string, nowMs = Date.now()): void {
+    const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    const hadClient = this.clients.delete(playerId);
+    this.chatTimestamps.delete(playerId);
+    try {
+      this.world.removePlayer(playerId);
+    } catch (err) {
+      console.error('[DP3][RemoveHumanError]', this.id, playerId, err);
+    }
+    if (this.clients.size === 0 && (hadClient || this.emptySinceMs === null)) {
+      this.emptySinceMs = safeNowMs;
+    }
+    if (!this.switchingMap && this.world.matchOver && !this.analyticsFinalizedForMatch) {
+      this.finalizeCurrentMatch(safeNowMs);
+    }
+    if (!this.switchingMap) {
+      this.rebalanceBots();
+    }
+  }
+
   handleInput(playerId: string, input: PlayerInputPacket): void {
+    if (this.switchingMap) return;
     this.world.applyHumanInput(playerId, input);
   }
 
@@ -359,9 +449,10 @@ export class GameRoom {
     nowMs?: number,
   ): ChatMessageEvent | null {
     const sender = this.world.players.get(playerId);
-    if (!sender) return null;
+    if (!sender || typeof rawText !== 'string') return null;
 
-    const sanitized = rawText
+    const bounded = rawText.length > CHAT_RAW_BOUND ? rawText.slice(0, CHAT_RAW_BOUND) : rawText;
+    const sanitized = bounded
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/[\x00-\x1f\x7f]/g, '')
       .replace(/\s+/g, ' ')
@@ -438,24 +529,88 @@ export class GameRoom {
     return event;
   }
 
-  joinTeam(playerId: string, team: 0 | TeamId | 'auto'): boolean {
-    const changed = this.world.joinTeam(playerId, team);
-    if (changed) {
-      this.rebalanceBots();
+  hasResolvableMap(mapName: string): boolean {
+    if (typeof mapName !== 'string') return false;
+    const trimmed = mapName.trim();
+    if (!SAFE_MAP_NAME_RE.test(trimmed)) return false;
+    if (trimmed === 'builtin_speedball') return true;
+    if (this.maps.pballDir && this.maps.resolveSafeAssetPath(`maps/${trimmed}.bsp`)) {
+      return true;
     }
-    return changed;
+    const lower = trimmed.toLowerCase();
+    const catalog = this.maps.listCatalog();
+    for (let i = 0; i < catalog.length; i++) {
+      if (catalog[i].name.toLowerCase() === lower) return true;
+    }
+    return false;
   }
 
-  switchTeam(playerId: string): void {
-    this.world.switchTeam(playerId);
-    this.rebalanceBots();
+  joinTeam(playerId: string, team: 0 | TeamId | 'auto'): boolean {
+    if (this.switchingMap) return false;
+    const p = this.world.players.get(playerId);
+    if (!p) return false;
+    if (team === 0) {
+      if (p.isSpectator && p.manualSpectate && !p.alive) return false;
+    } else if (team === 'auto') {
+      if (!p.isSpectator && !p.manualSpectate) {
+        const balanced = this.world.chooseBalancedTeam(playerId);
+        if (p.team === balanced) return false;
+      }
+    } else if (!isTeamId(team) || team > this.world.activeTeamCount) {
+      return false;
+    } else if (!p.isSpectator && !p.manualSpectate && p.team === team) {
+      return false;
+    }
+
+    try {
+      const changed = this.world.joinTeam(playerId, team);
+      if (changed) {
+        this.rebalanceBots();
+      }
+      return changed;
+    } catch (err) {
+      console.error(
+        '[DP3][JoinTeamError]',
+        JSON.stringify({
+          roomId: this.id,
+          playerId,
+          team,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return false;
+    }
+  }
+
+  switchTeam(playerId: string): boolean {
+    if (this.switchingMap) return false;
+    if (!this.world.players.has(playerId)) return false;
+    try {
+      const changed = this.world.switchTeam(playerId);
+      if (changed) {
+        this.rebalanceBots();
+      }
+      return changed;
+    } catch (err) {
+      console.error(
+        '[DP3][SwitchTeamError]',
+        JSON.stringify({
+          roomId: this.id,
+          playerId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return false;
+    }
   }
 
   dropItem(playerId: string, kind: DropItemKind): boolean {
+    if (this.switchingMap) return false;
     return this.world.dropItem(playerId, kind);
   }
 
   emptyCo2(playerId: string): boolean {
+    if (this.switchingMap) return false;
     return this.world.emptyCo2(playerId);
   }
 
@@ -467,23 +622,53 @@ export class GameRoom {
     playerId: string,
     opts: { mapName?: string; candidateIndex?: number; accept?: boolean },
   ): boolean {
+    if (this.switchingMap) return false;
     return this.world.castVote(playerId, opts);
   }
 
   callVote(playerId: string, kind: 'map' | 'mode' | 'preset', value: string): boolean {
+    if (this.switchingMap || this.world.matchOver || this.world.voteState) return false;
+    if (typeof value !== 'string') return false;
+    const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim();
+    if (!cleaned || cleaned.length > 64) return false;
+
     if (kind === 'mode') {
-      const normalized = value.trim().toLowerCase();
+      const normalized = cleaned.toLowerCase();
       if (!isGameMode(normalized)) return false;
+      if (normalized === this.world.mode && this.world.tick < 4) return false;
       return this.world.callVote(playerId, kind, normalized);
     }
-    return this.world.callVote(playerId, kind, value);
+    if (kind === 'preset') {
+      const normalized = cleaned.toLowerCase();
+      if (
+        !isPhysicsPresetId(normalized) &&
+        !isRulesetId(normalized) &&
+        !isLagCompMode(normalized) &&
+        !CALLVOTE_PRESET_ALIASES.has(normalized)
+      ) {
+        return false;
+      }
+      return this.world.callVote(playerId, kind, normalized);
+    }
+    if (kind === 'map') {
+      if (!SAFE_MAP_NAME_RE.test(cleaned) || !this.hasResolvableMap(cleaned)) {
+        return false;
+      }
+      if (cleaned.toLowerCase() === this.world.map.name.toLowerCase() && this.world.tick < 4) {
+        return false;
+      }
+      return this.world.callVote(playerId, kind, cleaned);
+    }
+    return false;
   }
 
   cycleSpectate(playerId: string, dir: 1 | -1 = 1): void {
+    if (this.switchingMap) return;
     this.world.cycleSpectate(playerId, dir);
   }
 
   setSpectateMode(playerId: string, mode?: SpectateMode): void {
+    if (this.switchingMap) return;
     this.world.setSpectateMode(playerId, isSpectateMode(mode) ? mode : undefined);
     this.rebalanceBots();
   }
@@ -525,74 +710,133 @@ export class GameRoom {
   }
 
   flushPendingMapRotation(allRooms: RoomSummary[]): boolean {
+    if (this.switchingMap) return false;
     const rot = this.world.consumePendingMapRotation();
     if (!rot) return false;
-    this.switchMap(rot.mapName, rot.mode);
+    const switched = this.switchMap(rot.mapName, rot.mode, { allowFallback: true });
+    if (!switched) {
+      if (!this.world.matchOver) {
+        this.world.voteState = null;
+      }
+      return false;
+    }
     const refreshedRooms = allRooms.map((r) => (r.id === this.id ? this.getSummary() : r));
     this.broadcastMapSwitch(refreshedRooms);
     return true;
   }
 
-  switchMap(mapName: string, mode?: GameMode): void {
-    if (!this.analyticsFinalizedForMatch && this.world.matchOver) {
-      this.finalizeCurrentMatch(Date.now());
-    }
-    const nextMap = this.maps.getMap(mapName);
-    const nextMode: GameMode = isGameMode(mode) ? mode : this.world.mode;
-    const prevSettings = { ...this.world.settings };
-    const prevScrim = this.world.scrim
-      ? {
-          hostPlayerId: this.world.scrim.hostPlayerId ?? null,
-          botsEnabled: this.world.scrim.botsEnabled,
-          teamsLocked: this.world.scrim.teamsLocked,
-          readyRequired: this.world.scrim.readyRequired,
-          halftimeAtScore: this.world.scrim.halftimeAtScore,
-        }
-      : null;
-    const existingHumans = [...this.world.players.values()]
-      .filter((p) => !p.isBot)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        team: p.team,
-        isSpectator: Boolean(p.isSpectator || p.manualSpectate),
-        spectateMode: p.spectateMode,
-      }));
+  switchMap(mapName: string, mode?: GameMode, opts?: { allowFallback?: boolean }): boolean {
+    if (this.switchingMap) return false;
+    if (typeof mapName !== 'string') return false;
+    const trimmed = mapName.trim();
+    if (!SAFE_MAP_NAME_RE.test(trimmed)) return false;
+    if (!opts?.allowFallback && !this.hasResolvableMap(trimmed)) return false;
 
-    this.world = new MatchWorld(this.id, this.name, nextMap, nextMode, prevSettings);
-    this.world.setMapPool(this.maps.listCatalog());
-    if (this.isScrim && this.scrimSlug) {
-      this.world.enableScrim(this.scrimSlug, prevScrim ?? undefined);
+    let nextMap: BspMapData;
+    try {
+      nextMap = this.maps.getMap(trimmed);
+    } catch (err) {
+      console.error(
+        '[DP3][SwitchMapError]',
+        JSON.stringify({
+          roomId: this.id,
+          mapName: trimmed,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return false;
     }
-    this.bots = new BotDirector(this.world);
-    for (const h of existingHumans) {
-      const validTeam = h.team <= this.world.activeTeamCount ? h.team : undefined;
-      this.world.addPlayer(h.id, h.name, false, validTeam);
-      if (h.isSpectator) {
-        this.world.joinTeam(h.id, 0);
+    if (!nextMap || typeof nextMap.name !== 'string') return false;
+
+    const nextMode: GameMode = isGameMode(mode) ? mode : this.world.mode;
+    if (
+      !this.world.matchOver &&
+      this.world.map.name === nextMap.name &&
+      this.world.mode === nextMode &&
+      this.world.tick < 4
+    ) {
+      return false;
+    }
+
+    this.switchingMap = true;
+    try {
+      if (!this.analyticsFinalizedForMatch && this.world.matchOver) {
+        this.finalizeCurrentMatch(Date.now());
       }
-    }
-    for (const c of this.clients.values()) {
-      c.lastSentMetaVersion = 0;
-    }
-    this.rebalanceBots();
-    for (const h of existingHumans) {
-      if (h.isSpectator && isSpectateMode(h.spectateMode) && h.spectateMode !== 'none') {
-        this.world.setSpectateMode(h.id, h.spectateMode);
+      const prevSettings = { ...this.world.settings };
+      const prevScrim = this.world.scrim
+        ? {
+            hostPlayerId: this.world.scrim.hostPlayerId ?? null,
+            botsEnabled: this.world.scrim.botsEnabled,
+            teamsLocked: this.world.scrim.teamsLocked,
+            readyRequired: this.world.scrim.readyRequired,
+            halftimeAtScore: this.world.scrim.halftimeAtScore,
+          }
+        : null;
+      const existingHumans = [...this.world.players.values()]
+        .filter((p) => !p.isBot)
+        .map((p) => ({
+          id: p.id,
+          name: p.name,
+          team: p.team,
+          isSpectator: Boolean(p.isSpectator || p.manualSpectate),
+          spectateMode: p.spectateMode,
+        }));
+
+      const nextWorld = new MatchWorld(this.id, this.name, nextMap, nextMode, prevSettings);
+      nextWorld.setMapPool(this.maps.listCatalog());
+      if (this.isScrim && this.scrimSlug) {
+        nextWorld.enableScrim(this.scrimSlug, prevScrim ?? undefined);
       }
+      const nextBots = new BotDirector(nextWorld);
+
+      this.world = nextWorld;
+      this.bots = nextBots;
+      for (const h of existingHumans) {
+        const validTeam = h.team <= this.world.activeTeamCount ? h.team : undefined;
+        this.world.addPlayer(h.id, h.name, false, validTeam);
+        if (h.isSpectator) {
+          this.world.joinTeam(h.id, 0);
+        }
+      }
+      for (const c of this.clients.values()) {
+        c.lastSentMetaVersion = 0;
+      }
+      this.rebalanceBots();
+      for (const h of existingHumans) {
+        if (h.isSpectator && isSpectateMode(h.spectateMode) && h.spectateMode !== 'none') {
+          this.world.setSpectateMode(h.id, h.spectateMode);
+        }
+      }
+      this.resetAnalytics(Date.now());
+      return true;
+    } catch (err) {
+      console.error(
+        '[DP3][SwitchMapError]',
+        JSON.stringify({
+          roomId: this.id,
+          mapName: trimmed,
+          mode: nextMode,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return false;
+    } finally {
+      this.switchingMap = false;
     }
-    this.resetAnalytics(Date.now());
   }
 
   stepRealTime(nowMs: number, allRooms: RoomSummary[], roomsVersion: number): WorldSnapshot | null {
-    this.checkMatchLifecycleTransition(nowMs);
+    if (this.switchingMap) return null;
+    const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    this.checkMatchLifecycleTransition(safeNowMs);
     if (this.clients.size === 0) {
-      this.lastTickTimeMs = nowMs;
+      this.lastTickTimeMs = safeNowMs;
       return null;
     }
 
-    const elapsed = Math.min(100, Math.max(0, nowMs - this.lastTickTimeMs));
-    this.lastTickTimeMs = nowMs;
+    const elapsed = Math.min(100, Math.max(0, safeNowMs - this.lastTickTimeMs));
+    this.lastTickTimeMs = safeNowMs;
     this.accumulatorMs += elapsed;
 
     const stepMs = 1000 / SIM_TICK_RATE;
@@ -613,7 +857,7 @@ export class GameRoom {
       stepped = true;
 
       this.checkMatchLifecycleTransition(
-        nowMs,
+        safeNowMs,
         accumulatedSplats,
         accumulatedGrenadeEvents,
         accumulatedShotEvents,
@@ -656,7 +900,11 @@ export class GameRoom {
       accumulatedShatterEvents,
     );
     if (!this.analyticsFinalizedForMatch) {
-      this.analytics.ingestSnapshotDelta(snap);
+      try {
+        this.analytics.ingestSnapshotDelta(snap);
+      } catch (err) {
+        console.error('[DP3][AnalyticsIngestError]', this.id, err);
+      }
     }
     const combinedMetaVersion = this.world.metaVersion * 100000 + roomsVersion;
 
@@ -696,6 +944,7 @@ export class RoomManager {
   readonly rooms = new Map<string, GameRoom>();
   readonly scrimRooms = new Map<string, GameRoom>();
   readonly matchHistory = new MatchAnalyticsHistory(DEFAULT_HISTORY_LIMIT);
+  private readonly recordedMatchIds = new Set<string>();
   private roomSeq = 1;
   private roomsVersion = 1;
 
@@ -704,7 +953,24 @@ export class RoomManager {
   }
 
   private readonly handleMatchComplete = (summary: MatchSummaryRecord): void => {
-    this.matchHistory.push(summary);
+    if (!summary || typeof summary.matchId !== 'string' || !summary.matchId) return;
+    if (this.recordedMatchIds.has(summary.matchId)) return;
+    this.recordedMatchIds.add(summary.matchId);
+    if (this.recordedMatchIds.size > 256) {
+      const oldest = this.recordedMatchIds.values().next().value;
+      if (oldest !== undefined) this.recordedMatchIds.delete(oldest);
+    }
+    try {
+      this.matchHistory.push(summary);
+    } catch (err) {
+      console.error(
+        '[DP3][MatchHistoryPushError]',
+        JSON.stringify({
+          matchId: summary.matchId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
   };
 
   listRecentMatches(limit?: number): RecentMatchRecord[] {
@@ -715,13 +981,18 @@ export class RoomManager {
         : maxCap;
     const raw = this.matchHistory.list();
     const count = Math.min(clamped, raw.length);
-    const out = new Array<RecentMatchRecord>(count);
+    const out: RecentMatchRecord[] = [];
     for (let i = 0; i < count; i++) {
       const summary = raw[i];
-      out[i] = {
-        ...summary,
-        discordRecap: formatDiscordMatchRecap(summary),
-      };
+      if (!summary) continue;
+      try {
+        out.push({
+          ...summary,
+          discordRecap: formatDiscordMatchRecap(summary),
+        });
+      } catch (err) {
+        console.error('[DP3][MatchRecapError]', summary.matchId, err);
+      }
     }
     return out;
   }
@@ -816,7 +1087,11 @@ export class RoomManager {
     const out: RoomSummary[] = [];
     for (const r of this.rooms.values()) {
       if (!includeScrims && r.isScrim) continue;
-      out.push(r.getSummary());
+      try {
+        out.push(r.getSummary());
+      } catch (err) {
+        console.error('[DP3][RoomSummaryError]', r.id, err);
+      }
     }
     return out;
   }
@@ -825,7 +1100,11 @@ export class RoomManager {
     const out: RoomSummary[] = [];
     for (const r of this.rooms.values()) {
       if (r.isScrim && r.id !== roomId) continue;
-      out.push(r.getSummary());
+      try {
+        out.push(r.getSummary());
+      } catch (err) {
+        console.error('[DP3][RoomSummaryError]', r.id, err);
+      }
     }
     return out;
   }
@@ -861,6 +1140,10 @@ export class RoomManager {
 
   assignRoomForJoin(requestedRoomId?: string, requestedMap?: string, requestedMode?: GameMode): GameRoom {
     const validMode: GameMode | undefined = isGameMode(requestedMode) ? requestedMode : undefined;
+    const validMap =
+      typeof requestedMap === 'string' && SAFE_MAP_NAME_RE.test(requestedMap.trim())
+        ? requestedMap.trim()
+        : undefined;
     if (requestedRoomId) {
       const target = this.rooms.get(requestedRoomId);
       if (target && !target.isScrim && !target.isFullForHumans) {
@@ -871,13 +1154,13 @@ export class RoomManager {
 
     const candidates = [...this.rooms.values()]
       .filter((r) => !r.isScrim && !r.isFullForHumans)
-      .filter((r) => !requestedMap || r.world.map.name === requestedMap)
+      .filter((r) => !validMap || r.world.map.name === validMap)
       .filter((r) => !validMode || r.world.mode === validMode)
       .sort((a, b) => b.humanCount - a.humanCount);
 
     let chosen = candidates[0];
     if (!chosen) {
-      chosen = this.createRoom(requestedMap ?? this.maps.getDefaultMapName(), validMode ?? 'ctf');
+      chosen = this.createRoom(validMap ?? this.maps.getDefaultMapName(), validMode ?? 'ctf');
     }
 
     this.ensureWarmOverflowRoom(chosen.id);
@@ -889,27 +1172,34 @@ export class RoomManager {
     const publicRooms = [...this.rooms.values()].filter((r) => !r.isScrim);
     const hasSpaciousRoom = publicRooms.some((r) => r.humanCount < this.maxPlayersPerRoom - 1);
     if (!hasSpaciousRoom && publicRooms.length < 16) {
-      this.createRoom(this.maps.getDefaultMapName(), 'ctf');
+      const created = this.createRoom(this.maps.getDefaultMapName(), 'ctf');
+      publicRooms.push(created);
     }
-    if (publicRooms.length > 2) {
-      const empties = publicRooms.filter((r) => r.humanCount === 0 && r.id !== protectRoomId);
-      while (empties.length > 1) {
-        const drop = empties.pop()!;
+    if (publicRooms.length > 1) {
+      const empties = publicRooms.filter((r) => r.humanCount === 0);
+      const removable = empties.filter((r) => r.id !== protectRoomId);
+      let remainingEmpties = empties.length;
+      while (remainingEmpties > 1 && removable.length > 0 && publicRooms.length > 1) {
+        const drop = removable.pop()!;
         this.rooms.delete(drop.id);
+        remainingEmpties--;
+        const idx = publicRooms.indexOf(drop);
+        if (idx >= 0) publicRooms.splice(idx, 1);
         this.roomsVersion++;
       }
     }
   }
 
   reapIdleScrims(nowMs = Date.now(), idleMs = SCRIM_IDLE_REAP_MS): number {
+    const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
     let reaped = 0;
     for (const room of [...this.rooms.values()]) {
-      if (
-        room.isScrim &&
-        room.humanCount === 0 &&
-        room.emptySinceMs !== null &&
-        nowMs - room.emptySinceMs >= idleMs
-      ) {
+      if (!room.isScrim || room.humanCount > 0) continue;
+      if (room.emptySinceMs === null) {
+        room.emptySinceMs = safeNowMs;
+        continue;
+      }
+      if (safeNowMs - room.emptySinceMs >= idleMs) {
         this.rooms.delete(room.id);
         if (room.scrimSlug && this.scrimRooms.get(room.scrimSlug) === room) {
           this.scrimRooms.delete(room.scrimSlug);
@@ -926,7 +1216,8 @@ export class RoomManager {
   tickAll(nowMs: number): void {
     this.reapIdleScrims(nowMs);
     const publicSummaries = this.listSummaries(false);
-    for (const room of this.rooms.values()) {
+    for (const room of [...this.rooms.values()]) {
+      if (!this.rooms.has(room.id)) continue;
       const summaries = room.isScrim
         ? [...publicSummaries, room.getSummary()]
         : publicSummaries;

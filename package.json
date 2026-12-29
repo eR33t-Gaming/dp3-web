@@ -18,7 +18,7 @@
     "dev": "node scripts/dev.mjs",
     "dev:server": "npm --workspace @dp3/server run dev",
     "dev:client": "npm --workspace @dp3/client run dev",
-    "build": "npm run build --workspaces --if-present",
+    "build": "npm run typecheck && npm run build --workspaces --if-present",
     "test": "vitest run",
     "typecheck": "tsc -b packages/bsp packages/sim packages/bots apps/server apps/client",
     "soak": "npm --workspace @dp3/server run soak"

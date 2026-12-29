@@ -180,6 +180,8 @@ const CONTROLS_FALLBACK_CSS = `
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  overflow-x: hidden;
   font-family: Inter, system-ui, -apple-system, sans-serif;
   color: #e6edf5;
 }
@@ -277,8 +279,9 @@ const CONTROLS_FALLBACK_CSS = `
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 310px;
+  max-height: clamp(220px, 42vh, 360px);
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 4px;
 }
 .dp3-ctrl-group {
@@ -286,10 +289,12 @@ const CONTROLS_FALLBACK_CSS = `
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.09);
   padding: 8px 10px;
+  min-width: 0;
+  overflow-x: hidden;
 }
 .dp3-ctrl-group-head {
   display: grid;
-  grid-template-columns: minmax(140px, 1fr) 92px 92px;
+  grid-template-columns: minmax(0, 1fr) minmax(76px, 94px) minmax(76px, 94px);
   gap: 8px;
   align-items: center;
   padding-bottom: 5px;
@@ -307,7 +312,7 @@ const CONTROLS_FALLBACK_CSS = `
 }
 .dp3-ctrl-row {
   display: grid;
-  grid-template-columns: minmax(140px, 1fr) 92px 92px;
+  grid-template-columns: minmax(0, 1fr) minmax(76px, 94px) minmax(76px, 94px);
   gap: 8px;
   align-items: center;
   padding: 4px 0;
@@ -659,8 +664,30 @@ export class ControlsPanelController {
       btn.setAttribute('role', 'tab');
       btn.textContent = t.label;
       const onClick = () => this.setSubTab(t.id);
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (
+          ev.key !== 'ArrowRight' &&
+          ev.key !== 'ArrowLeft' &&
+          ev.key !== 'Home' &&
+          ev.key !== 'End'
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        let nextIdx = i;
+        if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = tabs.length - 1;
+        else nextIdx = (i + (ev.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+        const nextTab = tabs[nextIdx].id;
+        this.setSubTab(nextTab);
+        this.subTabBtns[nextIdx]?.focus();
+      };
       btn.addEventListener('click', onClick);
-      this.cleanups.push(() => btn.removeEventListener('click', onClick));
+      btn.addEventListener('keydown', onKeyDown);
+      this.cleanups.push(() => {
+        btn.removeEventListener('click', onClick);
+        btn.removeEventListener('keydown', onKeyDown);
+      });
       tabBar.appendChild(btn);
       this.subTabBtns.push(btn);
     }
@@ -750,6 +777,7 @@ export class ControlsPanelController {
         const nameEl = document.createElement('span');
         nameEl.className = 'dp3-ctrl-action-name';
         nameEl.textContent = act.label;
+        nameEl.title = act.label;
         labelWrap.appendChild(nameEl);
         if (act.hint) {
           const hintEl = document.createElement('span');
@@ -1302,6 +1330,11 @@ export class ControlsPanelController {
       if (text !== ref.lastText) {
         ref.lastText = text;
         ref.button.textContent = text;
+        ref.button.title = isCap
+          ? 'Press key, mouse button, or wheel (Esc cancels)'
+          : boundKey
+            ? `${text} — click to rebind`
+            : 'Unbound — click to bind';
       }
       if (unbound !== ref.lastUnbound) {
         ref.lastUnbound = unbound;
@@ -1378,6 +1411,7 @@ export class ControlsPanelController {
       const active = btn.dataset.controlsSubtab === this.activeSubTab;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
     }
     if (this.keybindsSectionEl) {
       this.keybindsSectionEl.classList.toggle('hidden', this.activeSubTab !== 'keybinds');

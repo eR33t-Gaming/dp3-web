@@ -73,20 +73,34 @@ export const CORNER_FLASH_DURATION_SEC = 0.045;
 const DEG2RAD = Math.PI / 180;
 const STRAFE_ROLL_MAX_RAD = STRAFE_ROLL_MAX_DEG * DEG2RAD;
 const SLIDE_ROLL_MAX_RAD = CROUCH_SLIDE_ROLL_MAX_DEG * DEG2RAD;
-const LAND_SPRING_OMEGA = 20.0;
-const ROLL_SPRING_OMEGA = 16.0;
+const LAND_SPRING_OMEGA = 22.0;
+const ROLL_SPRING_OMEGA = 16.5;
+const SLIDE_ROLL_SPRING_OMEGA = 19.5;
 const FOV_SPRING_OMEGA = 10.0;
-const SWAY_SPRING_OMEGA = 22.0;
+const SWAY_SPRING_OMEGA = 24.0;
+const MAX_PENDING_MOUSE_DELTA = 2400;
+const MAX_REASONABLE_VEL_UPS = 5000;
 
 const TMP_LOOK = new THREE.Vector3();
 
+function finiteOr(v: number | undefined, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+/**
+ * NaN-safe clamp: never leaks NaN downstream (maps NaN to 0 when 0 lies in [lo, hi], else lo).
+ */
 function clamp(v: number, lo: number, hi: number): number {
+  if (Number.isNaN(v)) {
+    return lo <= 0 && hi >= 0 ? 0 : lo;
+  }
   return v < lo ? lo : v > hi ? hi : v;
 }
 
 /**
  * Exact analytical critically-damped 2nd-order spring integrator.
- * Unconditionally stable across 30Hz–360Hz with zero timestep-dependent overshoot.
+ * Unconditionally stable across 30Hz–360Hz with zero timestep-dependent overshoot,
+ * zero heap allocations, and strict NaN/extreme-dt immunity.
  */
 export function stepCriticallyDampedSpring(
   state: CriticallyDampedSpringState,
@@ -94,14 +108,33 @@ export function stepCriticallyDampedSpring(
   omega: number,
   dt: number,
 ): number {
-  if (dt <= 0) return state.value;
-  const exp = Math.exp(-omega * dt);
-  const delta = state.value - target;
+  const safeTarget = Number.isFinite(target) ? target : 0;
+  if (!Number.isFinite(state.value)) state.value = safeTarget;
+  if (!Number.isFinite(state.velocity)) state.velocity = 0;
+  if (!Number.isFinite(dt) || dt <= 0 || !Number.isFinite(omega) || omega <= 0) {
+    return state.value;
+  }
+  const x = omega * dt;
+  // Smoothly settle directly to target for huge timesteps (prevents Infinity * 0 = NaN)
+  if (x >= 32) {
+    state.value = safeTarget;
+    state.velocity = 0;
+    return safeTarget;
+  }
+  const exp = Math.exp(-x);
+  const delta = state.value - safeTarget;
   const temp = (state.velocity + omega * delta) * dt;
-  state.velocity = (state.velocity - omega * temp) * exp;
-  state.value = target + (delta + temp) * exp;
-  if (Math.abs(state.value - target) < 1e-6 && Math.abs(state.velocity) < 1e-6) {
-    state.value = target;
+  const nextVel = (state.velocity - omega * temp) * exp;
+  const nextVal = safeTarget + (delta + temp) * exp;
+  if (!Number.isFinite(nextVal) || !Number.isFinite(nextVel)) {
+    state.value = safeTarget;
+    state.velocity = 0;
+    return safeTarget;
+  }
+  state.velocity = nextVel;
+  state.value = nextVal;
+  if (Math.abs(state.value - safeTarget) < 1e-6 && Math.abs(state.velocity) < 1e-6) {
+    state.value = safeTarget;
     state.velocity = 0;
   }
   return state.value;
@@ -115,8 +148,13 @@ export function computeSpeedFovAdditiveDeg(
   feelMode: CameraFeelMode,
   speedFovEnabled: boolean,
 ): number {
-  const scale = CAMERA_FEEL_SCALES[feelMode];
-  if (!speedFovEnabled || scale <= 0 || speed2dUps <= SPEED_FOV_THRESHOLD_UPS) {
+  const scale = CAMERA_FEEL_SCALES[feelMode] ?? 0;
+  if (
+    !speedFovEnabled ||
+    scale <= 0 ||
+    !Number.isFinite(speed2dUps) ||
+    speed2dUps <= SPEED_FOV_THRESHOLD_UPS
+  ) {
     return 0;
   }
   const t = clamp(
@@ -133,7 +171,7 @@ export function computeSpeedFovAdditiveDeg(
  * Pure multi-tag streak tier classifier.
  */
 export function getStreakLabel(streakCount: number): StreakTierName {
-  if (streakCount < 2) return '';
+  if (!Number.isFinite(streakCount) || streakCount < 2) return '';
   if (streakCount === 2) return 'DOUBLE TAG';
   if (streakCount === 3) return 'TRIPLE TAG';
   if (streakCount === 4) return 'MEGA TAG';
@@ -183,9 +221,10 @@ export class CameraJuiceController {
   };
 
   constructor(config: CameraJuiceConfig = {}) {
-    this.feelMode = config.feelMode ?? 'esports_full';
+    this.feelMode =
+      config.feelMode && config.feelMode in CAMERA_FEEL_SCALES ? config.feelMode : 'esports_full';
     this.speedFovEnabled = config.speedFovEnabled ?? true;
-    this.baseFovDeg = clamp(config.baseFovDeg ?? 98, 75, 120);
+    this.baseFovDeg = clamp(finiteOr(config.baseFovDeg, 98), 75, 120);
     this.output.effectiveFovDeg = this.baseFovDeg;
   }
 
@@ -194,6 +233,7 @@ export class CameraJuiceController {
   }
 
   setFeelMode(mode: CameraFeelMode): void {
+    if (!(mode in CAMERA_FEEL_SCALES)) return;
     this.feelMode = mode;
     if (mode === 'pure_q2') {
       this.resetSprings();
@@ -219,30 +259,46 @@ export class CameraJuiceController {
   }
 
   setBaseFovDeg(fovDeg: number): void {
+    if (!Number.isFinite(fovDeg)) return;
     this.baseFovDeg = clamp(fovDeg, 75, 120);
     this.output.effectiveFovDeg = this.baseFovDeg + this.output.fovAdditiveDeg;
   }
 
   /**
    * Feeds raw pointer delta pixels from `pointerrawupdate`/`mousemove` without altering aim.
+   * Clamps accumulated bursts so alt-tab/high-Hz pointer batches never cause erratic sway whips.
    */
   pushMouseDelta(dx: number, dy: number): void {
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-    this.pendingMouseDx += dx;
-    this.pendingMouseDy += dy;
+    this.pendingMouseDx = clamp(
+      this.pendingMouseDx + dx,
+      -MAX_PENDING_MOUSE_DELTA,
+      MAX_PENDING_MOUSE_DELTA,
+    );
+    this.pendingMouseDy = clamp(
+      this.pendingMouseDy + dy,
+      -MAX_PENDING_MOUSE_DELTA,
+      MAX_PENDING_MOUSE_DELTA,
+    );
   }
 
   /**
    * Injects a translational-only downward eye dip impulse on landing (ZERO pitch perturbation).
+   * Scales consecutive mid-recovery impulses cleanly by remaining depth headroom so rapid
+   * bunny-hops or stair drops never flat-clip against `-MAX_LANDING_DIP_M`.
    * @param impactSpeedMps Downward impact speed in meters/second (1 m/s = 32 Q2 u/s).
    */
   notifyLanding(impactSpeedMps: number): void {
-    const scale = CAMERA_FEEL_SCALES[this.feelMode];
+    const scale = CAMERA_FEEL_SCALES[this.feelMode] ?? 0;
     if (scale <= 0 || !Number.isFinite(impactSpeedMps) || impactSpeedMps < 1.1) return;
+
+    if (!Number.isFinite(this.landDipSpring.value)) this.landDipSpring.value = 0;
+    if (!Number.isFinite(this.landDipSpring.velocity)) this.landDipSpring.velocity = 0;
 
     const intensity = clamp((impactSpeedMps - 1.1) / 10.5, 0, 1);
     const maxDip = MAX_LANDING_DIP_M * scale;
-    const desiredPeak = maxDip * intensity;
+    const headroom = clamp(1 + this.landDipSpring.value / Math.max(1e-4, maxDip), 0.25, 1);
+    const desiredPeak = maxDip * intensity * headroom;
     // Exact analytical velocity kick so critically-damped peak equals -desiredPeak at t = 1/omega
     const kickVel = -desiredPeak * Math.E * LAND_SPRING_OMEGA;
     const minVel = -maxDip * Math.E * LAND_SPRING_OMEGA;
@@ -281,33 +337,46 @@ export class CameraJuiceController {
   }
 
   update(input: CameraJuiceInput): CameraJuiceOutput {
-    const dt = clamp(input.dt, 0, 0.05);
-    const dx = this.pendingMouseDx + (input.mouseDx ?? 0);
-    const dy = this.pendingMouseDy + (input.mouseDy ?? 0);
+    const dt = clamp(finiteOr(input.dt, 0), 0, 0.05);
+    const yawRad = finiteOr(input.yawRad, 0);
+    const velX = clamp(finiteOr(input.velX, 0), -MAX_REASONABLE_VEL_UPS, MAX_REASONABLE_VEL_UPS);
+    const velY = clamp(finiteOr(input.velY, 0), -MAX_REASONABLE_VEL_UPS, MAX_REASONABLE_VEL_UPS);
+    const velZ = clamp(finiteOr(input.velZ, 0), -MAX_REASONABLE_VEL_UPS, MAX_REASONABLE_VEL_UPS);
+    const dx = clamp(
+      this.pendingMouseDx + finiteOr(input.mouseDx, 0),
+      -MAX_PENDING_MOUSE_DELTA,
+      MAX_PENDING_MOUSE_DELTA,
+    );
+    const dy = clamp(
+      this.pendingMouseDy + finiteOr(input.mouseDy, 0),
+      -MAX_PENDING_MOUSE_DELTA,
+      MAX_PENDING_MOUSE_DELTA,
+    );
     this.pendingMouseDx = 0;
     this.pendingMouseDy = 0;
 
-    const scale = CAMERA_FEEL_SCALES[this.feelMode];
+    const scale = CAMERA_FEEL_SCALES[this.feelMode] ?? 0;
 
     // Track ground transitions even in pure_q2 so toggling feel modes mid-air never false-triggers
-    if (typeof input.landingImpactMps === 'number' && input.landingImpactMps > 0) {
-      this.notifyLanding(input.landingImpactMps);
+    const explicitImpact = input.landingImpactMps;
+    if (typeof explicitImpact === 'number' && Number.isFinite(explicitImpact) && explicitImpact > 0) {
+      this.notifyLanding(explicitImpact);
     } else if (this.hasGroundSample) {
       if (!this.prevOnGround && input.onGround) {
-        const impactMps = Math.abs(Math.min(input.velZ, this.peakAirDownVz)) / 32;
+        const impactMps = Math.abs(Math.min(velZ, this.peakAirDownVz)) / 32;
         if (impactMps >= 1.1) {
           this.notifyLanding(impactMps);
         }
         this.peakAirDownVz = 0;
       } else if (!input.onGround) {
-        if (input.velZ < this.peakAirDownVz) {
-          this.peakAirDownVz = input.velZ;
+        if (velZ < this.peakAirDownVz) {
+          this.peakAirDownVz = velZ;
         }
       } else {
         this.peakAirDownVz = 0;
       }
     }
-    this.prevOnGround = input.onGround;
+    this.prevOnGround = Boolean(input.onGround);
     this.hasGroundSample = true;
 
     // Pure Quake 2 mode: strictly zero roll, zero FOV warp, zero viewmodel sway, zero dip
@@ -343,27 +412,34 @@ export class CameraJuiceController {
     const maxDip = MAX_LANDING_DIP_M * scale;
     const clampedDip = clamp(dipRaw, -maxDip, 0) + 0;
     this.landDipSpring.value = clampedDip;
+    if (clampedDip >= 0 && this.landDipSpring.velocity > 0) {
+      this.landDipSpring.velocity = 0;
+    }
     this.output.eyeOffsetY = clampedDip;
 
     // 2. Strafe roll (±0.85°) & directional crouch-slide tilt (±2.2°)
     // Q2 horizontal right vector is (sin(yaw), -cos(yaw), 0)
-    const sinY = Math.sin(input.yawRad);
-    const cosY = Math.cos(input.yawRad);
-    const velRight = input.velX * sinY - input.velY * cosY;
+    const sinY = Math.sin(yawRad);
+    const cosY = Math.cos(yawRad);
+    const velRight = velX * sinY - velY * cosY;
 
     let targetRollRad: number;
+    let rollOmega: number;
     if (input.crouchSliding) {
       const slideFrac = clamp(velRight / 200, -1, 1);
       targetRollRad = -slideFrac * SLIDE_ROLL_MAX_RAD * scale + 0;
+      rollOmega = SLIDE_ROLL_SPRING_OMEGA;
     } else {
       const strafeFrac = clamp(velRight / 320, -1, 1);
       targetRollRad = -strafeFrac * STRAFE_ROLL_MAX_RAD * scale + 0;
+      rollOmega = ROLL_SPRING_OMEGA;
     }
-    const rollVal = stepCriticallyDampedSpring(this.rollSpring, targetRollRad, ROLL_SPRING_OMEGA, dt);
-    this.output.cameraRollRad = clamp(rollVal, -SLIDE_ROLL_MAX_RAD * scale, SLIDE_ROLL_MAX_RAD * scale) + 0;
+    const maxRollRad = SLIDE_ROLL_MAX_RAD * scale;
+    const rollVal = stepCriticallyDampedSpring(this.rollSpring, targetRollRad, rollOmega, dt);
+    this.output.cameraRollRad = clamp(rollVal, -maxRollRad, maxRollRad) + 0;
 
     // 3. Optional Speed-FOV (>350 u/s -> +0..6° additive over base FOV)
-    const speed2d = Math.hypot(input.velX, input.velY);
+    const speed2d = Math.hypot(velX, velY);
     const targetFovAdd = computeSpeedFovAdditiveDeg(speed2d, this.feelMode, this.speedFovEnabled);
     const fovAdd = this.speedFovEnabled
       ? clamp(
@@ -376,14 +452,16 @@ export class CameraJuiceController {
     this.output.effectiveFovDeg = this.baseFovDeg + fovAdd;
 
     // 4. 2nd-Order Critically-Damped Spring Viewmodel Flick Sway + Strafe Tilt (ZERO aim interference!)
+    // Soft-saturated rational flick curve prevents hard-clipped jitter on 180-360Hz high-polling mice
     const safeDt = Math.max(dt, 1 / 360);
-    // Normalize flick rate (~1800 px/s reaches full crisp sway deflection)
-    const flickX = clamp(dx / (1800 * safeDt), -1, 1);
-    const flickY = clamp(dy / (1800 * safeDt), -1, 1);
+    const rawFlickX = dx / (1650 * safeDt);
+    const rawFlickY = dy / (1650 * safeDt);
+    const flickX = clamp(rawFlickX / (1 + 0.35 * Math.abs(rawFlickX)), -1, 1);
+    const flickY = clamp(rawFlickY / (1 + 0.35 * Math.abs(rawFlickY)), -1, 1);
     const strafeNorm = clamp(velRight / 320, -1, 1);
 
     const targetSwayX = (-flickX * 0.85 - strafeNorm * 0.35) * scale + 0;
-    const targetSwayY = (flickY * 0.75 + clamp(input.velZ / 550, -0.45, 0.45)) * scale + 0;
+    const targetSwayY = (flickY * 0.75 + clamp(velZ / 550, -0.45, 0.45)) * scale + 0;
     const targetSwayRoll = (-strafeNorm * 0.65 - flickX * 0.55) * scale + 0;
 
     const sx = stepCriticallyDampedSpring(this.swayXSpring, targetSwayX, SWAY_SPRING_OMEGA, dt);
@@ -414,20 +492,32 @@ export function applyCameraJuiceToCamera(
   forwardThree: THREE.Vector3,
   juice: CameraJuiceOutput,
 ): void {
-  camera.position.set(eyeThree.x, eyeThree.y + juice.eyeOffsetY, eyeThree.z);
-  TMP_LOOK.set(
-    camera.position.x + forwardThree.x,
-    camera.position.y + forwardThree.y,
-    camera.position.z + forwardThree.z,
-  );
-  camera.up.set(0, 1, 0);
-  camera.lookAt(TMP_LOOK);
-  if (juice.cameraRollRad !== 0) {
-    camera.rotateZ(juice.cameraRollRad);
+  const ex = Number.isFinite(eyeThree.x) ? eyeThree.x : 0;
+  const ey = (Number.isFinite(eyeThree.y) ? eyeThree.y : 0) + finiteOr(juice.eyeOffsetY, 0);
+  const ez = Number.isFinite(eyeThree.z) ? eyeThree.z : 0;
+  camera.position.set(ex, ey, ez);
+
+  const fx = Number.isFinite(forwardThree.x) ? forwardThree.x : 0;
+  const fy = Number.isFinite(forwardThree.y) ? forwardThree.y : 0;
+  const fz = Number.isFinite(forwardThree.z) ? forwardThree.z : -1;
+  const fwdLenSq = fx * fx + fy * fy + fz * fz;
+  if (fwdLenSq > 1e-10) {
+    TMP_LOOK.set(ex + fx, ey + fy, ez + fz);
+    camera.up.set(0, 1, 0);
+    camera.lookAt(TMP_LOOK);
   }
-  if (Math.abs(camera.fov - juice.effectiveFovDeg) > 0.02) {
-    camera.fov = juice.effectiveFovDeg;
-    camera.updateProjectionMatrix();
+
+  const rollRad = finiteOr(juice.cameraRollRad, 0);
+  if (rollRad !== 0) {
+    camera.rotateZ(rollRad);
+  }
+  const effFov = juice.effectiveFovDeg;
+  if (Number.isFinite(effFov)) {
+    const safeFov = clamp(effFov, 75, 130);
+    if (Math.abs(camera.fov - safeFov) > 0.02) {
+      camera.fov = safeFov;
+      camera.updateProjectionMatrix();
+    }
   }
 }
 
@@ -435,12 +525,12 @@ export function applyCameraJuiceToCamera(
  * Applies additive viewmodel spring sway offsets onto `fpRig.root` AFTER `fpRig.update()`.
  */
 export function applyViewmodelJuice(root: THREE.Object3D, juice: CameraJuiceOutput): void {
-  root.position.x += juice.viewmodelOffsetPos[0];
-  root.position.y += juice.viewmodelOffsetPos[1];
-  root.position.z += juice.viewmodelOffsetPos[2];
-  root.rotation.x += juice.viewmodelOffsetRot[0];
-  root.rotation.y += juice.viewmodelOffsetRot[1];
-  root.rotation.z += juice.viewmodelOffsetRot[2];
+  root.position.x += finiteOr(juice.viewmodelOffsetPos[0], 0);
+  root.position.y += finiteOr(juice.viewmodelOffsetPos[1], 0);
+  root.position.z += finiteOr(juice.viewmodelOffsetPos[2], 0);
+  root.rotation.x += finiteOr(juice.viewmodelOffsetRot[0], 0);
+  root.rotation.y += finiteOr(juice.viewmodelOffsetRot[1], 0);
+  root.rotation.z += finiteOr(juice.viewmodelOffsetRot[2], 0);
 }
 
 // ============================================================================
@@ -577,20 +667,21 @@ export class CombatFeedbackController {
   private streakCountEl: HTMLElement | null = null;
   private streakFloating = false;
 
-  // Dirty-check caches for 0 layout reflow / 0 redundant style writes at 180Hz
+  // Integer-quantized dirty-check caches for 0 layout reflow & 0 redundant string allocations at 180-360Hz
   private domHmVisible = false;
-  private domHmScaleKey = '';
-  private domHmOpacityKey = '';
+  private domHmScaleQ = -1;
+  private domHmOpacityQ = -1;
   private domHmColor = '';
   private domHmElim = false;
   private domFlashVisible = false;
-  private domFlashOpacityKey = '';
+  private domFlashOpacityQ = -1;
   private domFlashColor = '';
   private domStreakVisible = false;
   private domStreakText = '';
-  private domStreakCountText = '';
-  private domStreakOpacityKey = '';
-  private domStreakTransformKey = '';
+  private domStreakCount = -1;
+  private domStreakOpacityQ = -1;
+  private domStreakScaleQ = -1;
+  private domStreakFloating = false;
   private domStreakColor = '';
 
   mount(hudRoot: HTMLElement, existingHitmarkerEl?: HTMLElement | null): void {
@@ -655,18 +746,19 @@ export class CombatFeedbackController {
 
   private resetDomCaches(): void {
     this.domHmVisible = false;
-    this.domHmScaleKey = '';
-    this.domHmOpacityKey = '';
+    this.domHmScaleQ = -1;
+    this.domHmOpacityQ = -1;
     this.domHmColor = '';
     this.domHmElim = false;
     this.domFlashVisible = false;
-    this.domFlashOpacityKey = '';
+    this.domFlashOpacityQ = -1;
     this.domFlashColor = '';
     this.domStreakVisible = false;
     this.domStreakText = '';
-    this.domStreakCountText = '';
-    this.domStreakOpacityKey = '';
-    this.domStreakTransformKey = '';
+    this.domStreakCount = -1;
+    this.domStreakOpacityQ = -1;
+    this.domStreakScaleQ = -1;
+    this.domStreakFloating = false;
     this.domStreakColor = '';
   }
 
@@ -681,6 +773,11 @@ export class CombatFeedbackController {
     isElimination = true,
     nowMs: number = typeof performance !== 'undefined' ? performance.now() : Date.now(),
   ): StreakTierName {
+    const safeNowMs = Number.isFinite(nowMs)
+      ? nowMs
+      : typeof performance !== 'undefined'
+        ? performance.now()
+        : Date.now();
     const cssColor = TEAM_CSS[teamColor] ?? '#3ea6ff';
 
     // 1. Team-tinted overshoot hitmarker (1.38x -> 1.0x snappy critically-damped spring!)
@@ -698,14 +795,15 @@ export class CombatFeedbackController {
     this.state.cornerFlashOpacity = isElimination ? 0.52 : 0.36;
     this.state.cornerFlashColor = cssColor;
 
-    // 3. Multi-tag streak chain (5.5s window)
+    // 3. Multi-tag streak chain (5.5s window; handles non-monotonic jumps safely)
     if (isElimination) {
-      if (nowMs - this.lastTagMs <= STREAK_CHAIN_WINDOW_MS) {
+      const elapsedMs = safeNowMs - this.lastTagMs;
+      if (elapsedMs >= 0 && elapsedMs <= STREAK_CHAIN_WINDOW_MS) {
         this.state.streakCount++;
       } else {
         this.state.streakCount = 1;
       }
-      this.lastTagMs = nowMs;
+      this.lastTagMs = safeNowMs;
 
       const label = getStreakLabel(this.state.streakCount);
       this.state.streakLabel = label;
@@ -749,10 +847,13 @@ export class CombatFeedbackController {
   }
 
   update(dt: number): CombatFeedbackState {
-    const clampedDt = clamp(dt, 0, 0.05);
+    const clampedDt = clamp(finiteOr(dt, 0), 0, 0.05);
 
-    // Fast idle path: zero math and zero DOM writes when inactive
-    if (this.hitmarkerTimer <= 0 && this.cornerFlashTimer <= 0 && this.streakDisplayTimer <= 0) {
+    // Fast idle / zero-dt path: zero math, zero string allocs, and zero DOM writes
+    if (
+      clampedDt <= 0 ||
+      (this.hitmarkerTimer <= 0 && this.cornerFlashTimer <= 0 && this.streakDisplayTimer <= 0)
+    ) {
       return this.state;
     }
 
@@ -766,7 +867,7 @@ export class CombatFeedbackController {
       } else {
         const sc = stepCriticallyDampedSpring(this.hmScaleSpring, 1.0, 28, clampedDt);
         this.state.hitmarkerScale = clamp(sc, 1.0, 1.45);
-        const norm = this.hitmarkerTimer / this.hitmarkerDuration;
+        const norm = this.hitmarkerTimer / Math.max(1e-4, this.hitmarkerDuration);
         // Hold full opacity for first 45% of lifetime, then crisp smooth fade out
         this.state.hitmarkerOpacity = norm >= 0.55 ? 1 : clamp(norm / 0.55, 0, 1);
       }
@@ -777,7 +878,7 @@ export class CombatFeedbackController {
       if (this.cornerFlashTimer <= 0) {
         this.state.cornerFlashOpacity = 0;
       } else {
-        const norm = this.cornerFlashTimer / CORNER_FLASH_DURATION_SEC;
+        const norm = clamp(this.cornerFlashTimer / CORNER_FLASH_DURATION_SEC, 0, 1);
         const peak = this.state.hitmarkerElim ? 0.52 : 0.36;
         this.state.cornerFlashOpacity = peak * norm;
       }
@@ -794,7 +895,8 @@ export class CombatFeedbackController {
           0.95,
           1.35,
         );
-        this.state.streakOpacity = this.streakDisplayTimer < 0.35 ? this.streakDisplayTimer / 0.35 : 1;
+        this.state.streakOpacity =
+          this.streakDisplayTimer < 0.35 ? clamp(this.streakDisplayTimer / 0.35, 0, 1) : 1;
       }
     }
 
@@ -805,14 +907,14 @@ export class CombatFeedbackController {
   private syncDom(force: boolean): void {
     const s = this.state;
 
-    // 1. Hitmarker DOM
+    // 1. Hitmarker DOM (integer-quantized dirty checks -> zero string allocs when unchanged!)
     if (this.hitmarkerEl) {
       const visible = s.hitmarkerOpacity > 0.005;
       if (force || visible !== this.domHmVisible) {
         this.domHmVisible = visible;
         if (!visible) {
           this.hitmarkerEl.style.opacity = '0';
-          this.domHmOpacityKey = '0';
+          this.domHmOpacityQ = 0;
         }
       }
       if (visible) {
@@ -825,15 +927,15 @@ export class CombatFeedbackController {
           this.domHmElim = s.hitmarkerElim;
           this.hitmarkerEl.classList.toggle('dp3-hm-elim', s.hitmarkerElim);
         }
-        const opKey = s.hitmarkerOpacity.toFixed(2);
-        if (force || opKey !== this.domHmOpacityKey) {
-          this.domHmOpacityKey = opKey;
-          this.hitmarkerEl.style.opacity = opKey;
+        const opQ = Math.round(s.hitmarkerOpacity * 100);
+        if (force || opQ !== this.domHmOpacityQ) {
+          this.domHmOpacityQ = opQ;
+          this.hitmarkerEl.style.opacity = (opQ * 0.01).toFixed(2);
         }
-        const scKey = s.hitmarkerScale.toFixed(3);
-        if (force || scKey !== this.domHmScaleKey) {
-          this.domHmScaleKey = scKey;
-          this.hitmarkerEl.style.transform = `scale(${scKey})`;
+        const scQ = Math.round(s.hitmarkerScale * 1000);
+        if (force || scQ !== this.domHmScaleQ) {
+          this.domHmScaleQ = scQ;
+          this.hitmarkerEl.style.transform = `scale(${(scQ * 0.001).toFixed(3)})`;
         }
       }
     }
@@ -845,7 +947,7 @@ export class CombatFeedbackController {
         this.domFlashVisible = visible;
         if (!visible) {
           this.cornerFlashEl.style.opacity = '0';
-          this.domFlashOpacityKey = '0';
+          this.domFlashOpacityQ = 0;
         }
       }
       if (visible) {
@@ -853,10 +955,10 @@ export class CombatFeedbackController {
           this.domFlashColor = s.cornerFlashColor;
           this.cornerFlashEl.style.setProperty('--dp3-flash-color', s.cornerFlashColor);
         }
-        const opKey = s.cornerFlashOpacity.toFixed(2);
-        if (force || opKey !== this.domFlashOpacityKey) {
-          this.domFlashOpacityKey = opKey;
-          this.cornerFlashEl.style.opacity = opKey;
+        const opQ = Math.round(s.cornerFlashOpacity * 100);
+        if (force || opQ !== this.domFlashOpacityQ) {
+          this.domFlashOpacityQ = opQ;
+          this.cornerFlashEl.style.opacity = (opQ * 0.01).toFixed(2);
         }
       }
     }
@@ -873,28 +975,28 @@ export class CombatFeedbackController {
           this.domStreakText = s.streakLabel;
           this.streakTextEl.textContent = s.streakLabel;
         }
-        const countStr = `${s.streakCount}×`;
-        if (force || countStr !== this.domStreakCountText) {
-          this.domStreakCountText = countStr;
-          this.streakCountEl.textContent = countStr;
+        if (force || s.streakCount !== this.domStreakCount) {
+          this.domStreakCount = s.streakCount;
+          this.streakCountEl.textContent = `${s.streakCount}×`;
         }
         if (force || s.hitmarkerColor !== this.domStreakColor) {
           this.domStreakColor = s.hitmarkerColor;
           this.streakPillEl.style.borderColor = s.hitmarkerColor;
           this.streakCountEl.style.color = s.hitmarkerColor;
         }
-        const opKey = s.streakOpacity.toFixed(2);
-        if (force || opKey !== this.domStreakOpacityKey) {
-          this.domStreakOpacityKey = opKey;
-          this.streakPillEl.style.opacity = opKey;
+        const opQ = Math.round(s.streakOpacity * 100);
+        if (force || opQ !== this.domStreakOpacityQ) {
+          this.domStreakOpacityQ = opQ;
+          this.streakPillEl.style.opacity = (opQ * 0.01).toFixed(2);
         }
-        const scKey = s.streakScale.toFixed(3);
-        const tfKey = this.streakFloating
-          ? `translate3d(-50%,0,0) scale(${scKey})`
-          : `translate3d(0,0,0) scale(${scKey})`;
-        if (force || tfKey !== this.domStreakTransformKey) {
-          this.domStreakTransformKey = tfKey;
-          this.streakPillEl.style.transform = tfKey;
+        const scQ = Math.round(s.streakScale * 1000);
+        if (force || scQ !== this.domStreakScaleQ || this.streakFloating !== this.domStreakFloating) {
+          this.domStreakScaleQ = scQ;
+          this.domStreakFloating = this.streakFloating;
+          const scStr = (scQ * 0.001).toFixed(3);
+          this.streakPillEl.style.transform = this.streakFloating
+            ? `translate3d(-50%,0,0) scale(${scStr})`
+            : `translate3d(0,0,0) scale(${scStr})`;
         }
       }
     }

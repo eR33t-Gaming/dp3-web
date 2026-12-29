@@ -1,6 +1,7 @@
 import type { TeamId, Vec3 } from '@dp3/bsp';
 import type {
   FlagSnapshot,
+  GameMode,
   HitZone,
   MarkerId,
   PlatSnapshot,
@@ -57,6 +58,10 @@ export interface KillcamRecordGuard {
   isSpectator?: boolean;
   isPractice?: boolean;
   isReplay?: boolean;
+  /** Optional local player ID used to auto-detect team switches inside `recordFrame()`. */
+  localPlayerId?: string | null;
+  /** Optional explicit local player team (`0` = spectator, `1..4` = active team) for auto-flush on team switch. */
+  localTeam?: TeamId | 0 | null;
 }
 
 export interface KillcamTriggerOptions {
@@ -441,6 +446,12 @@ export class KillcamController {
   private ringCount = 0;
   private lastRecordedTs = -Infinity;
 
+  // Active context tracking so map/mode/round/team transitions auto-cancel killcam & flush stale buffer
+  private trackedMapName: string | null = null;
+  private trackedMode: GameMode | null = null;
+  private trackedRoundNumber: number | null = null;
+  private trackedLocalTeam: TeamId | 0 | null = null;
+
   // Active frozen killcam playback state
   private active = false;
   private readonly clipFrames: BufferedFrameSlot[] = [];
@@ -527,6 +538,76 @@ export class KillcamController {
     this.lastRecordedTs = -Infinity;
   }
 
+  private clearTrackedContext(): void {
+    this.trackedMapName = null;
+    this.trackedMode = null;
+    this.trackedRoundNumber = null;
+    this.trackedLocalTeam = null;
+  }
+
+  private resolveGuardLocalTeam(
+    snapshot: WorldSnapshot,
+    guard?: KillcamRecordGuard,
+  ): TeamId | 0 | null {
+    if (!guard) return null;
+    if (
+      guard.localTeam === 0 ||
+      guard.localTeam === 1 ||
+      guard.localTeam === 2 ||
+      guard.localTeam === 3 ||
+      guard.localTeam === 4
+    ) {
+      return guard.localTeam;
+    }
+    if (guard.localPlayerId && Array.isArray(snapshot.players)) {
+      for (let i = 0; i < snapshot.players.length; i++) {
+        const p = snapshot.players[i];
+        if (p && p.id === guard.localPlayerId) {
+          return p.isSpectator ? 0 : p.team;
+        }
+      }
+    }
+    return null;
+  }
+
+  private detectAndFlushContextTransition(
+    snapshot: WorldSnapshot,
+    guard?: KillcamRecordGuard,
+  ): boolean {
+    const nextMap = typeof snapshot.mapName === 'string' ? snapshot.mapName : null;
+    const nextMode = snapshot.mode ?? null;
+    const nextRound =
+      typeof snapshot.roundNumber === 'number' && Number.isFinite(snapshot.roundNumber)
+        ? snapshot.roundNumber
+        : null;
+    const nextTeam = this.resolveGuardLocalTeam(snapshot, guard);
+
+    const mapChanged =
+      this.trackedMapName !== null && nextMap !== null && nextMap !== this.trackedMapName;
+    const modeChanged =
+      this.trackedMode !== null && nextMode !== null && nextMode !== this.trackedMode;
+    const roundChanged =
+      this.trackedRoundNumber !== null && nextRound !== null && nextRound !== this.trackedRoundNumber;
+    const teamChanged =
+      this.trackedLocalTeam !== null && nextTeam !== null && nextTeam !== this.trackedLocalTeam;
+
+    if (mapChanged || modeChanged || roundChanged || teamChanged) {
+      this.exitPlayback();
+      this.clearRing();
+      this.trackedMapName = nextMap;
+      this.trackedMode = nextMode;
+      this.trackedRoundNumber = nextRound;
+      this.trackedLocalTeam = nextTeam;
+      return true;
+    }
+
+    if (this.trackedMapName === null && nextMap !== null) this.trackedMapName = nextMap;
+    if (this.trackedMode === null && nextMode !== null) this.trackedMode = nextMode;
+    if (this.trackedRoundNumber === null && nextRound !== null) this.trackedRoundNumber = nextRound;
+    if (this.trackedLocalTeam === null && nextTeam !== null) this.trackedLocalTeam = nextTeam;
+    return false;
+  }
+
   private exitPlayback(): void {
     this.active = false;
     this.clipFrames.length = 0;
@@ -540,6 +621,8 @@ export class KillcamController {
 
   /**
    * Records a live `WorldSnapshot` into the rolling `3.5 s` pooled ring buffer.
+   * Automatically detects map, mode, round, or local-team transitions (even mid-killcam!)
+   * and flushes stale pre-switch frames so footage never leaks across contexts.
    * Silently skips when disabled, during active killcam playback, or when guard flags indicate
    * dead / spectator / practice / replay state.
    */
@@ -548,6 +631,12 @@ export class KillcamController {
     nowMs?: number,
     guard?: KillcamRecordGuard,
   ): boolean {
+    if (!snapshot || !Array.isArray(snapshot.players)) return false;
+
+    // Always inspect context transitions even while a killcam is active so map/mode/round/team
+    // switches immediately cancel playback and flush stale pre-switch frames!
+    this.detectAndFlushContextTransition(snapshot, guard);
+
     if (!this.enabled || this.active) return false;
     if (guard) {
       if (guard.alive === false || guard.isSpectator || guard.isPractice || guard.isReplay) {
@@ -907,15 +996,45 @@ export class KillcamController {
     this.clearRing();
   }
 
+  /** Cancels active killcam and flushes rolling buffer on map change. */
+  notifyMapSwitch(): void {
+    this.exitPlayback();
+    this.clearRing();
+    this.clearTrackedContext();
+  }
+
+  /** Cancels active killcam and flushes rolling buffer on game mode change. */
+  notifyModeSwitch(): void {
+    this.exitPlayback();
+    this.clearRing();
+    this.clearTrackedContext();
+  }
+
+  /** Cancels active killcam and flushes rolling buffer on round reset / new round. */
+  notifyRoundReset(): void {
+    this.exitPlayback();
+    this.clearRing();
+    this.clearTrackedContext();
+  }
+
+  /** Cancels active killcam and flushes rolling buffer when local player switches teams. */
+  notifyTeamSwitch(): void {
+    this.exitPlayback();
+    this.clearRing();
+    this.clearTrackedContext();
+  }
+
   /** Auto-cancels killcam and resets buffer on match completion / map switch. */
   notifyMatchEnd(): void {
     this.exitPlayback();
     this.clearRing();
+    this.clearTrackedContext();
   }
 
   /** Full reset: cancels active playback and empties the rolling ring buffer. */
   reset(): void {
     this.exitPlayback();
     this.clearRing();
+    this.clearTrackedContext();
   }
 }

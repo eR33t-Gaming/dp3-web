@@ -785,3 +785,244 @@ export function updateBunkerPeekAndSnapInto(
     out.wantCrouch = false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 7 Feature-Freeze Polish: Human-Paced Aim Fairness, Bursts & Anti-Clump
+// ---------------------------------------------------------------------------
+
+export const HUMAN_REACTION_MIN_MS = 150;
+export const HUMAN_REACTION_MAX_MS = 240;
+export const FRIENDLY_MIN_SEP_U = 68;
+
+export interface HumanAimSpreadOutput {
+  yawAmplitude: number;
+  pitchAmplitude: number;
+  leadJitterScale: number;
+}
+
+export interface OpenBurstState {
+  shotsRemaining: number;
+  pauseUntilMs: number;
+  burstsCompleted: number;
+}
+
+export interface FriendlySeparationOutput {
+  sepForward: number;
+  sepRight: number;
+  active: boolean;
+  neighborCount: number;
+}
+
+/**
+ * Computes authentic human target-acquisition reaction delay strictly in `[150..240] ms`
+ * so bots NEVER 0ms frame-1 insta-laser a peeking player, while preserving natural per-bot
+ * reflex variance across modes and ranges.
+ */
+export function computeHumanReactionMs(
+  slot: number,
+  mode: GameMode,
+  isClutch: boolean,
+  dist: number,
+): number {
+  const modeBase =
+    mode === 'instagib'
+      ? 152
+      : mode === 'duel'
+        ? 156
+        : isClutch
+          ? 162
+          : 174;
+  // Deterministic per-bot reflex personality (+0..36ms) + subtle far-range visual scan (+0..28ms)
+  const slotJitter = ((Math.abs(slot) * 19) % 5) * 9;
+  const distExtra = dist > 650 ? Math.min(28, Math.round((dist - 650) * 0.032)) : 0;
+  const raw = modeBase + slotJitter + distExtra;
+  return raw < HUMAN_REACTION_MIN_MS
+    ? HUMAN_REACTION_MIN_MS
+    : raw > HUMAN_REACTION_MAX_MS
+      ? HUMAN_REACTION_MAX_MS
+      : raw;
+}
+
+/**
+ * Computes distance-scaled, movement-aware human aim spread & acquisition settle factor (zero-GC!).
+ * - First 320ms after reaction starts wider (`1.35x -> 1.0x`), rewarding crisp human peeks.
+ * - Punishes standing still in the open (`0.72x` tight) while rewarding fast strafe-jumping (`1.22x`).
+ * - Gently widens at long range (`> 680u`) to prevent robotic cross-map laser beams.
+ */
+export function computeHumanAimSpreadInto(
+  dist: number,
+  targetSpeed2d: number,
+  msSinceFirstSeen: number,
+  reactionMs: number,
+  botDucked: boolean,
+  mode: GameMode,
+  isClutch: boolean,
+  out: HumanAimSpreadOutput,
+): void {
+  const duckTight = botDucked ? 0.78 : 1.0;
+  const modeTight =
+    mode === 'instagib' ? 0.62 : mode === 'duel' || isClutch ? 0.78 : 1.0;
+
+  // Distance scaling: crisp up close, natural human spread at long distance
+  const distFactor =
+    dist < 240
+      ? 0.80
+      : dist <= 680
+        ? 0.80 + ((dist - 240) / 440) * 0.24
+        : Math.min(1.36, 1.04 + ((dist - 680) / 900) * 0.32);
+
+  // Punish standing still (< 45 u/s) and reward fast strafe-jumping / sliding (> 260 u/s)
+  const moveFactor =
+    targetSpeed2d < 45
+      ? 0.72
+      : targetSpeed2d > 260
+        ? 1.22
+        : 0.72 + ((targetSpeed2d - 45) / 215) * 0.50;
+
+  // Smooth post-reaction acquire ramp (1.35x -> 1.0x over 320ms)
+  const postReactMs = Math.max(0, msSinceFirstSeen - reactionMs);
+  const settleT = postReactMs >= 320 ? 1 : postReactMs / 320;
+  const acquireFactor = 1.35 - 0.35 * settleT;
+
+  const combined = duckTight * modeTight * distFactor * moveFactor * acquireFactor;
+  out.yawAmplitude = 0.048 * combined;
+  out.pitchAmplitude = 0.032 * combined;
+  out.leadJitterScale = Math.min(1.35, distFactor * moveFactor * acquireFactor);
+}
+
+/**
+ * Computes human-style 3–6 ball open-lane burst cadence with brief `140–240 ms` re-aim breaths
+ * so bots fire natural speedball ropes instead of continuous robotic laser beams.
+ * Returns `true` if firing is permitted on this tick.
+ */
+export function updateOpenBurstCadenceInto(
+  now: number,
+  slot: number,
+  mode: GameMode,
+  markerId: SimPlayer['marker'],
+  targetDistSq: number,
+  targetSpeed2d: number,
+  shotsFiredSinceLastTick: number,
+  state: OpenBurstState,
+): boolean {
+  const computeQuota = (): number => {
+    if (mode === 'instagib') return 3;
+    const prof = MARKER_PROFILES[markerId];
+    const rof = prof?.fireIntervalMs ?? 110;
+    if (rof >= 220) return 3; // Pump / slow markers fire disciplined 3-ball bursts
+    // Standing still or close brawl -> punchier 5-6 ball rope; mid/long moving duel -> 3-5 balls
+    if (targetDistSq < 280 * 280 || targetSpeed2d < 45) {
+      return 5 + ((slot + state.burstsCompleted) & 1); // 5..6 balls
+    }
+    if (mode === 'elim') {
+      return 3 + ((slot + state.burstsCompleted) & 1); // 3..4 balls
+    }
+    return 3 + ((slot + state.burstsCompleted) % 4); // 3..6 balls
+  };
+
+  if (state.pauseUntilMs > 0) {
+    if (now < state.pauseUntilMs) {
+      return false;
+    }
+    state.pauseUntilMs = 0;
+    state.shotsRemaining = computeQuota();
+  }
+
+  if (state.shotsRemaining <= 0) {
+    state.shotsRemaining = computeQuota();
+  }
+
+  if (shotsFiredSinceLastTick > 0) {
+    state.shotsRemaining = Math.max(0, state.shotsRemaining - shotsFiredSinceLastTick);
+    if (state.shotsRemaining <= 0) {
+      state.burstsCompleted++;
+      // Natural human breath / re-center window: 140..235 ms
+      const breathMs =
+        mode === 'instagib' || mode === 'duel'
+          ? 140 + ((slot + state.burstsCompleted) % 3) * 24
+          : 160 + ((slot + state.burstsCompleted) % 4) * 24;
+      state.pauseUntilMs = now + breathMs;
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Lightweight zero-GC friendly separation steering (`minSep = 68u`) so teammates fan out
+ * cleanly across lanes, doorways, and bunkers instead of stacking on top of one another
+ * (and automatically yield right-of-way to a friendly flag carrier!).
+ */
+export function computeFriendlySeparationInto(
+  bot: SimPlayer,
+  players: readonly SimPlayer[],
+  lookYaw: number,
+  out: FriendlySeparationOutput,
+  minSep = FRIENDLY_MIN_SEP_U,
+): void {
+  out.sepForward = 0;
+  out.sepRight = 0;
+  out.active = false;
+  out.neighborCount = 0;
+
+  const bx = bot.pmove.origin[0];
+  const by = bot.pmove.origin[1];
+  const bz = bot.pmove.origin[2];
+  const team = bot.team;
+  const minSepSq = minSep * minSep;
+
+  let pushX = 0;
+  let pushY = 0;
+  let neighbors = 0;
+
+  for (let i = 0; i < players.length; i++) {
+    const mate = players[i];
+    if (mate.id === bot.id || !mate.alive || mate.isSpectator || mate.team !== team) continue;
+    const dz = mate.pmove.origin[2] - bz;
+    if (dz > 64 || dz < -64) continue;
+
+    const dx = bx - mate.pmove.origin[0];
+    const dy = by - mate.pmove.origin[1];
+    const dSq = dx * dx + dy * dy;
+    if (dSq >= minSepSq) continue;
+
+    neighbors++;
+    // Yield extra cleanly to friendly flag carriers or human teammates!
+    const yieldWeight = mate.carryingFlagId ? 1.25 : !mate.isBot ? 1.15 : 1.0;
+
+    if (dSq < 1.0) {
+      // Exact overlap tie-breaker: peel cleanly perpendicular using deterministic slot ordering
+      const angle = ((bot.slot * 1.73) % (Math.PI * 2));
+      pushX += Math.cos(angle) * yieldWeight;
+      pushY += Math.sin(angle) * yieldWeight;
+    } else {
+      const dist = Math.sqrt(dSq);
+      const strength = ((minSep - dist) / minSep) * yieldWeight;
+      const nx = dx / dist;
+      const ny = dy / dist;
+      pushX += nx * strength;
+      pushY += ny * strength;
+
+      // In very close doorway encounters (< 38u), add subtle deterministic lateral peel so pair doesn't stall
+      if (dist < 38) {
+        const peelSign = bot.slot < mate.slot ? 1 : -1;
+        pushX += -ny * 0.35 * peelSign * strength;
+        pushY += nx * 0.35 * peelSign * strength;
+      }
+    }
+  }
+
+  if (neighbors === 0) return;
+
+  const mag = Math.hypot(pushX, pushY);
+  if (mag < 0.01) return;
+
+  const cappedMag = mag > 0.85 ? 0.85 : mag;
+  const pushYaw = Math.atan2(pushY, pushX);
+  const rel = pushYaw - lookYaw;
+  out.sepForward = Math.cos(rel) * cappedMag;
+  out.sepRight = -Math.sin(rel) * cappedMag;
+  out.active = true;
+  out.neighborCount = neighbors;
+}

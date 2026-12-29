@@ -143,6 +143,28 @@ export const SCOREBOARD_TEAM_CSS: Readonly<Record<TeamColor, string>> = Object.f
   yellow: '#ffd24c',
 });
 
+export const SCOREBOARD_MODE_LABELS: Readonly<Record<GameMode, string>> = Object.freeze({
+  ctf: 'CTF',
+  elim: 'ELIM',
+  duel: 'DUEL',
+  instagib: 'INSTAGIB',
+  koth: 'KOTH',
+  tdm: 'TDM',
+  siege: 'SIEGE',
+  pong: 'PONG',
+});
+
+/** Formats a clean uppercase mode badge label for all 8 DP3 game modes. */
+export function formatScoreboardModeLabel(mode?: GameMode | string | null): string {
+  if (typeof mode !== 'string') return '';
+  const key = mode.trim().toLowerCase();
+  if (!key) return '';
+  if (key in SCOREBOARD_MODE_LABELS) {
+    return SCOREBOARD_MODE_LABELS[key as GameMode];
+  }
+  return key.toUpperCase().slice(0, 12);
+}
+
 export const MVP_WEIGHTS = Object.freeze({
   capture: 5,
   return: 3,
@@ -156,10 +178,29 @@ const TWO_TEAM_IDS: readonly TeamId[] = [1, 2];
 const SCOREBOARD_STYLE_ID = 'dp3-scoreboard-hud-styles';
 
 const SCOREBOARD_FALLBACK_CSS = `
+.scoreboard {
+  max-height: min(88vh, 680px);
+  overflow-y: auto;
+}
 .scoreboard.scoreboard-four-team {
   width: min(960px, 95vw);
-  max-height: 90vh;
+  max-height: min(90vh, 720px);
   overflow-y: auto;
+}
+.sb-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(57, 211, 83, 0.52);
+  background: rgba(57, 211, 83, 0.14);
+  color: #b8ffc9;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  vertical-align: middle;
 }
 .sb-columns.sb-four-team {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -415,6 +456,16 @@ const SCOREBOARD_FALLBACK_CSS = `
   color: #cbd5e1;
   font-variant-numeric: tabular-nums;
 }
+@media (max-width: 1280px) {
+  .scoreboard.scoreboard-four-team {
+    width: min(940px, 96vw);
+  }
+  .sb-row.sb-player-row,
+  .sb-row.sb-col-head {
+    grid-template-columns: minmax(96px, 1fr) 28px 28px 34px 34px 36px 46px;
+    gap: 3px;
+  }
+}
 @media (max-width: 720px) {
   .sb-columns.sb-four-team {
     grid-template-columns: 1fr;
@@ -483,7 +534,11 @@ export function isPlayerSpectator(player: ScoreboardPlayerRow): boolean {
   if (player.isSpectator === true) return true;
   if (player.isSpectator === false) return false;
   if (player.team === 0) return true;
-  return player.spectateMode === 'chase' || player.spectateMode === 'free';
+  return (
+    player.spectateMode === 'chase' ||
+    player.spectateMode === 'free' ||
+    player.spectateMode === 'auto'
+  );
 }
 
 export function resolveScoreboardTeamColor(
@@ -1223,17 +1278,32 @@ export class ScoreboardHudController {
 
     const roster = partitionScoreboardPlayers(input);
 
+    const modeBadgeLabel = formatScoreboardModeLabel(input.mode);
+
     if (this.refs.title) {
-      this.refs.title.textContent = input.mapTitle
+      const baseTitle = input.mapTitle
         ? `${input.mapTitle} (${input.mapName})`
         : input.mapName;
+      clearElement(this.refs.title);
+      const titleText = document.createElement('span');
+      titleText.textContent = baseTitle;
+      this.refs.title.appendChild(titleText);
+      if (modeBadgeLabel) {
+        const modePill = document.createElement('span');
+        modePill.className = 'sb-mode-badge';
+        modePill.dataset.modeBadge = modeBadgeLabel.toLowerCase();
+        modePill.textContent = modeBadgeLabel;
+        this.refs.title.appendChild(modePill);
+      }
     }
 
     if (this.refs.meta) {
       if (input.metaText) {
         this.refs.meta.textContent = input.metaText;
       } else {
-        const parts = [`${roster.humanCount} Humans`, `${roster.botCount} Bots`];
+        const parts: string[] = [];
+        if (modeBadgeLabel) parts.push(modeBadgeLabel);
+        parts.push(`${roster.humanCount} Humans`, `${roster.botCount} Bots`);
         if (input.backendLabel) parts.push(input.backendLabel);
         if (input.netModeLabel) parts.push(input.netModeLabel);
         this.refs.meta.textContent = parts.join(' · ');
@@ -1265,17 +1335,18 @@ export class ScoreboardHudController {
       const colorCss = resolveScoreboardTeamCss(color);
       const score = finiteOrZero(input.scores[team]);
       let aliveCount = 0;
+      let teamKills = 0;
+      for (let j = 0; j < members.length; j++) {
+        teamKills += finiteOrZero(members[j].kills);
+        if (members[j].alive !== false) aliveCount++;
+      }
       if (typeof input.aliveCounts?.[team] === 'number') {
         aliveCount = input.aliveCounts[team]!;
-      } else {
-        for (let j = 0; j < members.length; j++) {
-          if (members[j].alive !== false) aliveCount++;
-        }
       }
 
       const head = this.refs.teamHeads[team];
       if (head) {
-        head.textContent = `${color.toUpperCase()} — SCORE ${score} (${aliveCount}/${members.length})`;
+        head.textContent = `${color.toUpperCase()} — SCORE ${score} (${aliveCount}/${members.length}) · ${teamKills}K`;
         head.style.color = colorCss;
       }
 

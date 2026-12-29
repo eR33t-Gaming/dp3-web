@@ -215,6 +215,7 @@ export class LobbyMenuController {
   private demosRefreshedOnce = false;
 
   private readonly cleanups: (() => void)[] = [];
+  private readonly copyResetTimers = new Set<number>();
 
   constructor(callbacks: LobbyMenuCallbacks = {}) {
     this.callbacks = { ...callbacks };
@@ -281,11 +282,25 @@ export class LobbyMenuController {
         }
       };
       const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+        if (
+          ev.key !== 'ArrowRight' &&
+          ev.key !== 'ArrowLeft' &&
+          ev.key !== 'Home' &&
+          ev.key !== 'End'
+        ) {
+          return;
+        }
         ev.preventDefault();
-        const curIdx = LOBBY_TABS.indexOf(this.activeTab);
-        const dir = ev.key === 'ArrowRight' ? 1 : -1;
-        const nextTab = LOBBY_TABS[(curIdx + dir + LOBBY_TABS.length) % LOBBY_TABS.length];
+        let nextTab: LobbyTabId;
+        if (ev.key === 'Home') {
+          nextTab = LOBBY_TABS[0];
+        } else if (ev.key === 'End') {
+          nextTab = LOBBY_TABS[LOBBY_TABS.length - 1];
+        } else {
+          const curIdx = LOBBY_TABS.indexOf(this.activeTab);
+          const dir = ev.key === 'ArrowRight' ? 1 : -1;
+          nextTab = LOBBY_TABS[(curIdx + dir + LOBBY_TABS.length) % LOBBY_TABS.length];
+        }
         this.setActiveTab(nextTab);
         const targetBtn = this.tabButtons.find((b) => b.dataset.lobbyTab === nextTab);
         targetBtn?.focus();
@@ -316,7 +331,8 @@ export class LobbyMenuController {
       this.cleanups.push(() => btn.removeEventListener('click', onJump));
     }
 
-    // Bind Settings & Replays segmented sub-toggles
+    // Bind Settings & Replays segmented sub-toggles (click + arrow-key accessibility)
+    const settingsSubOrder: readonly SettingsSubTab[] = ['display', 'controls'];
     for (let i = 0; i < this.settingsSubBtns.length; i++) {
       const btn = this.settingsSubBtns[i];
       const onSubClick = () => {
@@ -325,9 +341,22 @@ export class LobbyMenuController {
           this.setSettingsSubTab(raw);
         }
       };
+      const onSubKey = (ev: KeyboardEvent) => {
+        if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+        ev.preventDefault();
+        const curIdx = settingsSubOrder.indexOf(this.activeSettingsSub);
+        const next = settingsSubOrder[(curIdx + (ev.key === 'ArrowRight' ? 1 : -1) + 2) % 2];
+        this.setSettingsSubTab(next);
+        this.settingsSubBtns.find((b) => b.dataset.settingsSub === next)?.focus();
+      };
       btn.addEventListener('click', onSubClick);
-      this.cleanups.push(() => btn.removeEventListener('click', onSubClick));
+      btn.addEventListener('keydown', onSubKey);
+      this.cleanups.push(() => {
+        btn.removeEventListener('click', onSubClick);
+        btn.removeEventListener('keydown', onSubKey);
+      });
     }
+    const replaysSubOrder: readonly ReplaysSubTab[] = ['demos', 'matches'];
     for (let i = 0; i < this.replaysSubBtns.length; i++) {
       const btn = this.replaysSubBtns[i];
       const onSubClick = () => {
@@ -336,8 +365,20 @@ export class LobbyMenuController {
           this.setReplaysSubTab(raw);
         }
       };
+      const onSubKey = (ev: KeyboardEvent) => {
+        if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+        ev.preventDefault();
+        const curIdx = replaysSubOrder.indexOf(this.activeReplaysSub);
+        const next = replaysSubOrder[(curIdx + (ev.key === 'ArrowRight' ? 1 : -1) + 2) % 2];
+        this.setReplaysSubTab(next);
+        this.replaysSubBtns.find((b) => b.dataset.replaysSub === next)?.focus();
+      };
       btn.addEventListener('click', onSubClick);
-      this.cleanups.push(() => btn.removeEventListener('click', onSubClick));
+      btn.addEventListener('keydown', onSubKey);
+      this.cleanups.push(() => {
+        btn.removeEventListener('click', onSubClick);
+        btn.removeEventListener('keydown', onSubKey);
+      });
     }
 
     if (this.pauseResumeBtnEl) {
@@ -455,17 +496,27 @@ export class LobbyMenuController {
         this.fileInputEl.value = '';
         this.fileInputEl.click();
       };
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        if (ev.target === this.browseBtnEl) return;
+        ev.preventDefault();
+        if (!this.fileInputEl) return;
+        this.fileInputEl.value = '';
+        this.fileInputEl.click();
+      };
       dz.addEventListener('dragenter', onDragOver);
       dz.addEventListener('dragover', onDragOver);
       dz.addEventListener('dragleave', onDragLeave);
       dz.addEventListener('drop', onDrop);
       dz.addEventListener('click', onClick);
+      dz.addEventListener('keydown', onKeyDown);
       this.cleanups.push(() => {
         dz.removeEventListener('dragenter', onDragOver);
         dz.removeEventListener('dragover', onDragOver);
         dz.removeEventListener('dragleave', onDragLeave);
         dz.removeEventListener('drop', onDrop);
         dz.removeEventListener('click', onClick);
+        dz.removeEventListener('keydown', onKeyDown);
       });
     }
 
@@ -614,6 +665,7 @@ export class LobbyMenuController {
       const active = btn.dataset.settingsSub === this.activeSettingsSub;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
     }
     for (const [id, panel] of this.settingsSubPanels.entries()) {
       panel.classList.toggle('hidden', id !== this.activeSettingsSub);
@@ -624,6 +676,7 @@ export class LobbyMenuController {
       const active = btn.dataset.replaysSub === this.activeReplaysSub;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
     }
     for (const [id, panel] of this.replaysSubPanels.entries()) {
       panel.classList.toggle('hidden', id !== this.activeReplaysSub);
@@ -658,6 +711,7 @@ export class LobbyMenuController {
     }
     if (!force && digest === this.lastDemosDigest) return;
     this.lastDemosDigest = digest;
+    this.clearCopyResetTimers();
 
     this.demoListEl.textContent = '';
 
@@ -736,10 +790,12 @@ export class LobbyMenuController {
         copyBtn.classList.add('copied');
         this.setReplaysStatus(`Copied direct replay link: ${shareUrl}`, 'ok');
         if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
-          window.setTimeout(() => {
+          const tid = window.setTimeout(() => {
+            this.copyResetTimers.delete(tid);
             copyBtn.textContent = 'Copy Link';
             copyBtn.classList.remove('copied');
           }, 1800);
+          this.copyResetTimers.add(tid);
         }
       });
 
@@ -767,7 +823,17 @@ export class LobbyMenuController {
     );
   }
 
+  private clearCopyResetTimers(): void {
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      for (const tid of this.copyResetTimers) {
+        window.clearTimeout(tid);
+      }
+    }
+    this.copyResetTimers.clear();
+  }
+
   dispose(): void {
+    this.clearCopyResetTimers();
     for (let i = 0; i < this.cleanups.length; i++) {
       this.cleanups[i]();
     }
