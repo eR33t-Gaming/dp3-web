@@ -212,6 +212,7 @@
           <div id="vote-countdown" class="vote-countdown">NEXT MAP IN 15s</div>
         </div>
         <div id="postmatch-boxscore" class="postmatch-boxscore hidden"></div>
+        <div id="postmatch-heatmap-mount" class="postmatch-heatmap-mount hidden"></div>
         <div id="vote-candidates" class="vote-candidates"></div>
         <div class="vote-footer">
           <span>Press <kbd>1</kbd>–<kbd>4</kbd> or click a map card to vote</span>
@@ -239,6 +240,15 @@
               <div class="pause-jump-links">
                 <button type="button" class="btn-ghost" data-jump-tab="maps">Maps &amp; Match</button>
                 <button type="button" class="btn-ghost" data-jump-tab="replays">Replays</button>
+                <button
+                  type="button"
+                  id="pause-controls-btn"
+                  class="btn-ghost"
+                  data-jump-tab="settings"
+                  data-jump-settings-sub="controls"
+                >
+                  Controls
+                </button>
                 <button type="button" class="btn-ghost" data-jump-tab="settings">Settings</button>
               </div>
             </div>
@@ -325,9 +335,14 @@
               <button type="button" id="play-btn" class="btn-primary btn-play-hero">PLAY NOW</button>
 
               <div class="play-secondary-row">
-                <button type="button" id="armory-open-bench-btn" class="btn-secondary btn-armory-hero">
-                  ARMORY · 3D GUN BENCH
-                </button>
+                <div class="play-hero-actions">
+                  <button type="button" id="armory-open-bench-btn" class="btn-secondary btn-armory-hero">
+                    ARMORY · 3D GUN BENCH
+                  </button>
+                  <button type="button" id="solo-practice-btn" class="btn-secondary btn-practice-hero">
+                    SOLO PRACTICE
+                  </button>
+                </div>
                 <button type="button" id="new-room-btn" class="btn-secondary">+ New Room</button>
                 <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">Copy Link</button>
                 <button type="button" id="spectate-btn" class="btn-secondary hidden">Spectate</button>
@@ -420,7 +435,7 @@
           </div>
         </section>
 
-        <!-- TAB 3: REPLAYS (.dm2 / .dp3demo) -->
+        <!-- TAB 3: REPLAYS (.dm2 / .dp3demo & Recent Match Heatmaps) -->
         <section
           id="replays-tab-panel"
           class="lobby-panel hidden"
@@ -429,23 +444,52 @@
           aria-hidden="true"
         >
           <div class="panel-stack">
-            <div id="replays-dropzone" class="replays-dropzone" tabindex="0">
-              <div class="dropzone-title">Drop a classic <code>.dm2</code> or <code>.dp3demo</code> replay here</div>
-              <div class="dropzone-sub">Watch matches in 3D with free-cam, chase-cam, and kill markers</div>
-              <button type="button" id="replays-browse-btn" class="btn-secondary dropzone-btn">
-                Choose Demo File
+            <div class="menu-subtabs" role="tablist" aria-label="Replays Sections">
+              <button
+                type="button"
+                id="replays-subtab-demos"
+                class="menu-subtab active"
+                role="tab"
+                aria-selected="true"
+                data-replays-sub="demos"
+              >
+                Classic Demos (.dm2)
               </button>
-              <input id="replays-file-input" class="hidden" type="file" accept=".dm2,.dp3demo" />
+              <button
+                type="button"
+                id="replays-subtab-matches"
+                class="menu-subtab"
+                role="tab"
+                aria-selected="false"
+                data-replays-sub="matches"
+              >
+                Recent Matches &amp; Heatmaps
+              </button>
             </div>
 
-            <div class="replays-lib-head">
-              <span class="field-label">SERVER DEMO LIBRARY</span>
-              <button type="button" id="replays-refresh-btn" class="btn-ghost btn-xs">Refresh</button>
+            <div id="replays-sub-demos" class="panel-stack">
+              <div id="replays-dropzone" class="replays-dropzone" tabindex="0">
+                <div class="dropzone-title">Drop a classic <code>.dm2</code> or <code>.dp3demo</code> replay here</div>
+                <div class="dropzone-sub">Watch matches in 3D with free-cam, chase-cam, and kill markers</div>
+                <button type="button" id="replays-browse-btn" class="btn-secondary dropzone-btn">
+                  Choose Demo File
+                </button>
+                <input id="replays-file-input" class="hidden" type="file" accept=".dm2,.dp3demo" />
+              </div>
+
+              <div class="replays-lib-head">
+                <span class="field-label">SERVER DEMO LIBRARY</span>
+                <button type="button" id="replays-refresh-btn" class="btn-ghost btn-xs">Refresh</button>
+              </div>
+              <div id="replays-demo-list" class="replays-demo-list">
+                <div class="room-empty">Open this tab or click Refresh to browse server demos.</div>
+              </div>
+              <div id="replays-status" class="status-line replays-status"></div>
             </div>
-            <div id="replays-demo-list" class="replays-demo-list">
-              <div class="room-empty">Open this tab or click Refresh to browse server demos.</div>
+
+            <div id="replays-sub-matches" class="panel-stack hidden">
+              <div id="match-heatmap-browser-mount" class="match-heatmap-mount"></div>
             </div>
-            <div id="replays-status" class="status-line replays-status"></div>
           </div>
         </section>
 
@@ -458,133 +502,162 @@
           aria-hidden="true"
         >
           <div class="panel-stack">
-            <div class="settings-box">
-              <div class="settings-section">
-                <div class="field-label">GRAPHICS PRESET <span class="hint-inline">[F2 IN-GAME]</span></div>
-                <div id="preset-group" class="preset-group" role="group" aria-label="Quality Preset">
-                  <button type="button" class="preset-btn" data-preset="raw">Low (Max FPS)</button>
-                  <button type="button" class="preset-btn active" data-preset="esports">Balanced (Esports)</button>
-                  <button type="button" class="preset-btn" data-preset="ultra">Ultra</button>
+            <div class="menu-subtabs" role="tablist" aria-label="Settings Sections">
+              <button
+                type="button"
+                id="settings-subtab-display"
+                class="menu-subtab active"
+                role="tab"
+                aria-selected="true"
+                data-settings-sub="display"
+              >
+                Display &amp; Audio
+              </button>
+              <button
+                type="button"
+                id="settings-subtab-controls"
+                class="menu-subtab"
+                role="tab"
+                aria-selected="false"
+                data-settings-sub="controls"
+              >
+                Controls &amp; Crosshair
+              </button>
+            </div>
+
+            <div id="settings-sub-display" class="panel-stack">
+              <div class="settings-box">
+                <div class="settings-section">
+                  <div class="field-label">GRAPHICS PRESET <span class="hint-inline">[F2 IN-GAME]</span></div>
+                  <div id="preset-group" class="preset-group" role="group" aria-label="Quality Preset">
+                    <button type="button" class="preset-btn" data-preset="raw">Low (Max FPS)</button>
+                    <button type="button" class="preset-btn active" data-preset="esports">Balanced (Esports)</button>
+                    <button type="button" class="preset-btn" data-preset="ultra">Ultra</button>
+                  </div>
+                </div>
+
+                <div class="sliders-row">
+                  <div class="slider-field">
+                    <div class="slider-head">
+                      <label for="sens-slider">SENSITIVITY</label>
+                      <span id="sens-val" class="slider-val">1.00×</span>
+                    </div>
+                    <input id="sens-slider" class="range-input" type="range" min="0.25" max="3.00" step="0.05" value="1.00" />
+                  </div>
+
+                  <div class="slider-field">
+                    <div class="slider-head">
+                      <label for="fov-slider">FOV</label>
+                      <span id="fov-val" class="slider-val">98°</span>
+                    </div>
+                    <input id="fov-slider" class="range-input" type="range" min="80" max="115" step="1" value="98" />
+                  </div>
+
+                  <div class="slider-field">
+                    <div class="slider-head">
+                      <label for="vol-slider">VOLUME</label>
+                      <span id="vol-val" class="slider-val">85%</span>
+                    </div>
+                    <input id="vol-slider" class="range-input" type="range" min="0" max="100" step="5" value="85" />
+                  </div>
                 </div>
               </div>
 
-              <div class="sliders-row">
-                <div class="slider-field">
-                  <div class="slider-head">
-                    <label for="sens-slider">SENSITIVITY</label>
-                    <span id="sens-val" class="slider-val">1.00×</span>
-                  </div>
-                  <input id="sens-slider" class="range-input" type="range" min="0.25" max="3.00" step="0.05" value="1.00" />
+              <div class="armory-settings-card">
+                <div class="armory-settings-head">
+                  <span class="field-label">ARMORY &amp; WEAPON STYLE</span>
+                  <button type="button" class="btn-ghost btn-xs armory-settings-launch" data-open-armory>
+                    3D Gun Bench →
+                  </button>
                 </div>
+                <div class="armory-settings-grid">
+                  <div>
+                    <label class="field-label" for="armory-finish-select">ANODIZED FINISH</label>
+                    <select id="armory-finish-select" class="select-input compact-select">
+                      <option value="factory_classic" selected>Factory Classic (1998–2002)</option>
+                      <option value="cobalt_fade">Cobalt Fade</option>
+                      <option value="er33t_gold">eR33t 24K Gold</option>
+                      <option value="acid_splash">Acid Splash</option>
+                      <option value="stealth_carbon">Stealth Carbon</option>
+                      <option value="team_kit">Team Kit (Live Squad)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="armory-style-select">VIEWMODEL STYLE</label>
+                    <select id="armory-style-select" class="select-input compact-select">
+                      <option value="hero_sota" selected>Hero SoTA Armory</option>
+                      <option value="classic_md3">Classic 1999 MD3</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
 
-                <div class="slider-field">
-                  <div class="slider-head">
-                    <label for="fov-slider">FOV</label>
-                    <span id="fov-val" class="slider-val">98°</span>
+              <details id="advanced-camera-accordion" class="advanced-accordion">
+                <summary class="advanced-summary">
+                  Camera, Crosshair &amp; HUD <span class="hint-inline">· Feel, Flag Waypoints &amp; Crosshair</span>
+                </summary>
+                <div class="advanced-body">
+                  <div class="camera-feel-row">
+                    <div class="camera-feel-field">
+                      <label class="field-label" for="camera-feel-select">CAMERA FEEL</label>
+                      <select id="camera-feel-select" class="select-input compact-select">
+                        <option value="esports_full" selected>Esports Full</option>
+                        <option value="subtle">Subtle (45%)</option>
+                        <option value="pure_q2">Pure Q2 (Static)</option>
+                      </select>
+                    </div>
+                    <div class="camera-toggles">
+                      <label class="toggle-row" for="speed-fov-toggle">
+                        <input id="speed-fov-toggle" class="toggle-check" type="checkbox" checked />
+                        <span>Speed-FOV</span>
+                        <span class="hint-inline">(&gt;350 u/s)</span>
+                      </label>
+                      <label class="toggle-row" for="dynamic-ch-toggle">
+                        <input id="dynamic-ch-toggle" class="toggle-check" type="checkbox" />
+                        <span>Dynamic Crosshair</span>
+                        <span class="hint-inline">(Off = Q2)</span>
+                      </label>
+                    </div>
                   </div>
-                  <input id="fov-slider" class="range-input" type="range" min="80" max="115" step="1" value="98" />
+                  <div class="hud-waypoints-row">
+                    <label class="field-label" for="hud-waypoints-select">
+                      FLAG WAYPOINTS <span class="hint-inline">· Floating 3D Overlays</span>
+                    </label>
+                    <select id="hud-waypoints-select" class="select-input compact-select">
+                      <option value="off" selected>Off (Classic DP2)</option>
+                      <option value="minimal">Minimal (Icon Only)</option>
+                      <option value="full">Full (Labels &amp; Distance)</option>
+                    </select>
+                  </div>
+                  <div class="team-palette-row">
+                    <div class="team-palette-field">
+                      <label class="field-label" for="team-palette-select">
+                        TEAM COLORS <span class="hint-inline">· Visibility &amp; Colorblind</span>
+                      </label>
+                      <select id="team-palette-select" class="select-input compact-select">
+                        <option value="classic_map" selected>Classic Map Colors</option>
+                        <option value="forced_high_contrast">High Contrast (Esports)</option>
+                        <option value="colorblind_deutan">Deuteranopia / Protanopia Safe</option>
+                        <option value="colorblind_tritan">Tritanopia Safe</option>
+                      </select>
+                    </div>
+                    <label class="toggle-row clarity-rim-toggle" for="clarity-rim-toggle">
+                      <input id="clarity-rim-toggle" class="toggle-check" type="checkbox" />
+                      <span>Silhouette Clarity Rim</span>
+                      <span class="hint-inline">(Visible Only)</span>
+                    </label>
+                  </div>
                 </div>
+              </details>
 
-                <div class="slider-field">
-                  <div class="slider-head">
-                    <label for="vol-slider">VOLUME</label>
-                    <span id="vol-val" class="slider-val">85%</span>
-                  </div>
-                  <input id="vol-slider" class="range-input" type="range" min="0" max="100" step="5" value="85" />
-                </div>
+              <div class="settings-footer">
+                <span id="gpu-pill" class="gpu-pill-quiet">Detecting WebGPU...</span>
+                <span class="settings-foot-note">F2 Preset · F4 Graph · ~ Console · Y/U Chat</span>
               </div>
             </div>
 
-            <div class="armory-settings-card">
-              <div class="armory-settings-head">
-                <span class="field-label">ARMORY &amp; WEAPON STYLE</span>
-                <button type="button" class="btn-ghost btn-xs armory-settings-launch" data-open-armory>
-                  3D Gun Bench →
-                </button>
-              </div>
-              <div class="armory-settings-grid">
-                <div>
-                  <label class="field-label" for="armory-finish-select">ANODIZED FINISH</label>
-                  <select id="armory-finish-select" class="select-input compact-select">
-                    <option value="factory_classic" selected>Factory Classic (1998–2002)</option>
-                    <option value="cobalt_fade">Cobalt Fade</option>
-                    <option value="er33t_gold">eR33t 24K Gold</option>
-                    <option value="acid_splash">Acid Splash</option>
-                    <option value="stealth_carbon">Stealth Carbon</option>
-                    <option value="team_kit">Team Kit (Live Squad)</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="field-label" for="armory-style-select">VIEWMODEL STYLE</label>
-                  <select id="armory-style-select" class="select-input compact-select">
-                    <option value="hero_sota" selected>Hero SoTA Armory</option>
-                    <option value="classic_md3">Classic 1999 MD3</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <details id="advanced-camera-accordion" class="advanced-accordion">
-              <summary class="advanced-summary">
-                Camera, Crosshair &amp; HUD <span class="hint-inline">· Feel, Flag Waypoints &amp; Crosshair</span>
-              </summary>
-              <div class="advanced-body">
-                <div class="camera-feel-row">
-                  <div class="camera-feel-field">
-                    <label class="field-label" for="camera-feel-select">CAMERA FEEL</label>
-                    <select id="camera-feel-select" class="select-input compact-select">
-                      <option value="esports_full" selected>Esports Full</option>
-                      <option value="subtle">Subtle (45%)</option>
-                      <option value="pure_q2">Pure Q2 (Static)</option>
-                    </select>
-                  </div>
-                  <div class="camera-toggles">
-                    <label class="toggle-row" for="speed-fov-toggle">
-                      <input id="speed-fov-toggle" class="toggle-check" type="checkbox" checked />
-                      <span>Speed-FOV</span>
-                      <span class="hint-inline">(&gt;350 u/s)</span>
-                    </label>
-                    <label class="toggle-row" for="dynamic-ch-toggle">
-                      <input id="dynamic-ch-toggle" class="toggle-check" type="checkbox" />
-                      <span>Dynamic Crosshair</span>
-                      <span class="hint-inline">(Off = Q2)</span>
-                    </label>
-                  </div>
-                </div>
-                <div class="hud-waypoints-row">
-                  <label class="field-label" for="hud-waypoints-select">
-                    FLAG WAYPOINTS <span class="hint-inline">· Floating 3D Overlays</span>
-                  </label>
-                  <select id="hud-waypoints-select" class="select-input compact-select">
-                    <option value="off" selected>Off (Classic DP2)</option>
-                    <option value="minimal">Minimal (Icon Only)</option>
-                    <option value="full">Full (Labels &amp; Distance)</option>
-                  </select>
-                </div>
-                <div class="team-palette-row">
-                  <div class="team-palette-field">
-                    <label class="field-label" for="team-palette-select">
-                      TEAM COLORS <span class="hint-inline">· Visibility &amp; Colorblind</span>
-                    </label>
-                    <select id="team-palette-select" class="select-input compact-select">
-                      <option value="classic_map" selected>Classic Map Colors</option>
-                      <option value="forced_high_contrast">High Contrast (Esports)</option>
-                      <option value="colorblind_deutan">Deuteranopia / Protanopia Safe</option>
-                      <option value="colorblind_tritan">Tritanopia Safe</option>
-                    </select>
-                  </div>
-                  <label class="toggle-row clarity-rim-toggle" for="clarity-rim-toggle">
-                    <input id="clarity-rim-toggle" class="toggle-check" type="checkbox" />
-                    <span>Silhouette Clarity Rim</span>
-                    <span class="hint-inline">(Visible Only)</span>
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <div class="settings-footer">
-              <span id="gpu-pill" class="gpu-pill-quiet">Detecting WebGPU...</span>
-              <span class="settings-foot-note">F2 Preset · F4 Graph · ~ Console · Y/U Chat</span>
+            <div id="settings-sub-controls" class="panel-stack hidden">
+              <div id="controls-panel-mount" class="controls-panel-mount"></div>
             </div>
           </div>
         </section>

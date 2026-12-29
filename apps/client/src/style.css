@@ -2308,18 +2308,25 @@ body.hud-clean-mode #dp3-chat-hud {
  * Zero backdrop-filter on studio panels so WebGPU 180 FPS stays locked!
  * ============================================================================ */
 
+.play-hero-actions {
+  flex: 1 1 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
 #armory-open-bench-btn,
 .btn-armory-hero {
-  flex: 1 1 100%;
+  width: 100%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 9px 14px;
+  padding: 9px 12px;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 800;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   color: #dff6ff;
   border-color: rgba(56, 189, 248, 0.56);
   background: linear-gradient(95deg, rgba(16, 42, 74, 0.92), rgba(14, 48, 36, 0.88));
@@ -2334,6 +2341,89 @@ body.hud-clean-mode #dp3-chat-hud {
   border-color: rgba(125, 211, 252, 0.88);
   background: linear-gradient(95deg, rgba(22, 58, 102, 0.96), rgba(18, 66, 46, 0.92));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 22px rgba(56, 189, 248, 0.3);
+}
+
+#solo-practice-btn,
+.btn-practice-hero {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #dcffe6;
+  border-color: rgba(57, 211, 83, 0.56);
+  background: linear-gradient(95deg, rgba(14, 50, 32, 0.92), rgba(14, 38, 52, 0.88));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 0 16px rgba(57, 211, 83, 0.16);
+  transition: transform 0.08s ease, border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
+}
+
+#solo-practice-btn:hover,
+.btn-practice-hero:hover {
+  transform: translateY(-1px);
+  color: #ffffff;
+  border-color: rgba(110, 245, 136, 0.88);
+  background: linear-gradient(95deg, rgba(18, 68, 42, 0.96), rgba(18, 52, 68, 0.92));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 22px rgba(57, 211, 83, 0.28);
+}
+
+/* Wave 5 Segmented Sub-Toggles (Settings & Replays), Controls & Match Heatmaps */
+.menu-subtabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
+
+.menu-subtab {
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 7px 10px;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.menu-subtab:hover {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.menu-subtab.active {
+  color: #d6ffe0;
+  background: rgba(57, 211, 83, 0.16);
+  border-color: rgba(57, 211, 83, 0.54);
+}
+
+.controls-panel-mount,
+.match-heatmap-mount {
+  width: 100%;
+}
+
+.match-heatmap-mount {
+  max-height: 410px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.postmatch-heatmap-mount {
+  margin-top: 8px;
+  max-height: 290px;
+  overflow-y: auto;
+  border-radius: 10px;
 }
 
 .armory-settings-card {
@@ -2757,6 +2847,7 @@ body.dp3-armory-open #hud {
 @media (max-width: 780px) {
   .lobby-grid,
   .play-tab-grid,
+  .play-hero-actions,
   .armory-settings-grid,
   .sb-columns,
   .sb-columns.four-team,

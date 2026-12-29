@@ -1230,4 +1230,116 @@ describe('Wave 2 Phase 1: Public Open-Source Hygiene, XSS & WebGPU Safety Guardr
     expect(bareThreeViolations).toEqual([]);
     expect(xssSinkViolations).toEqual([]);
   });
+
+  it('verifies Wave 5 Phase 2 DOM hooks, sub-tab switching, barrel exports, and zero audio regressions', () => {
+    const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+    const mainSrc = fs.readFileSync(path.join(CLIENT_DIR, 'src', 'main.ts'), 'utf8');
+
+    const wave5Tokens = [
+      'id="solo-practice-btn"',
+      'id="pause-controls-btn"',
+      'data-jump-settings-sub="controls"',
+      'id="settings-subtab-display"',
+      'id="settings-subtab-controls"',
+      'id="controls-panel-mount"',
+      'id="replays-subtab-demos"',
+      'id="replays-subtab-matches"',
+      'id="match-heatmap-browser-mount"',
+      'id="postmatch-heatmap-mount"',
+    ];
+    for (const token of wave5Tokens) {
+      expect(html, `index.html must contain Wave 5 hook ${token}`).toContain(token);
+    }
+
+    // Verify all 4 Wave 5 integrations & Codex audio wiring live cleanly in main.ts
+    expect(mainSrc).toContain('ControlsPanelController');
+    expect(mainSrc).toContain('MatchHeatmapCardController');
+    expect(mainSrc).toContain('PracticeSessionController');
+    expect(mainSrc).toContain('PracticeHudController');
+    expect(mainSrc).toContain('PracticeOverlayVfx');
+    expect(mainSrc).toContain('computePaintballBallistics');
+    expect(mainSrc).toContain('computePaintballLaunchVelocity');
+    expect(mainSrc).toContain('stepPaintballInPlace');
+    expect(mainSrc).toContain('pressedQ2Keys');
+    expect(mainSrc).toContain('isCommandActive');
+    expect(mainSrc).toContain('playBallistics');
+    expect(mainSrc).toContain('sp.surface');
+
+    // Verify LobbyMenuController sub-tab toggling + Pause Controls 1-click jump
+    withFakeDocument(({ body }) => {
+      const overlay = new FakeElement('div');
+      overlay.id = 'lobby-overlay';
+      body.appendChild(overlay);
+
+      const settingsPanel = new FakeElement('section');
+      settingsPanel.id = 'tab-panel-settings';
+      const sDispBtn = new FakeElement('button');
+      sDispBtn.dataset.settingsSub = 'display';
+      sDispBtn.setAttribute('data-settings-sub', 'display');
+      const sCtrlBtn = new FakeElement('button');
+      sCtrlBtn.dataset.settingsSub = 'controls';
+      sCtrlBtn.setAttribute('data-settings-sub', 'controls');
+      const sDispPane = new FakeElement('div');
+      sDispPane.id = 'settings-sub-display';
+      const sCtrlPane = new FakeElement('div');
+      sCtrlPane.id = 'settings-sub-controls';
+      settingsPanel.appendChild(sDispBtn);
+      settingsPanel.appendChild(sCtrlBtn);
+      settingsPanel.appendChild(sDispPane);
+      settingsPanel.appendChild(sCtrlPane);
+
+      const replaysPanel = new FakeElement('section');
+      replaysPanel.id = 'replays-tab-panel';
+      const rDemosBtn = new FakeElement('button');
+      rDemosBtn.dataset.replaysSub = 'demos';
+      rDemosBtn.setAttribute('data-replays-sub', 'demos');
+      const rMatchesBtn = new FakeElement('button');
+      rMatchesBtn.dataset.replaysSub = 'matches';
+      rMatchesBtn.setAttribute('data-replays-sub', 'matches');
+      const rDemosPane = new FakeElement('div');
+      rDemosPane.id = 'replays-sub-demos';
+      const rMatchesPane = new FakeElement('div');
+      rMatchesPane.id = 'replays-sub-matches';
+      replaysPanel.appendChild(rDemosBtn);
+      replaysPanel.appendChild(rMatchesBtn);
+      replaysPanel.appendChild(rDemosPane);
+      replaysPanel.appendChild(rMatchesPane);
+
+      const jumpControlsBtn = new FakeElement('button');
+      jumpControlsBtn.dataset.jumpTab = 'settings';
+      jumpControlsBtn.dataset.jumpSettingsSub = 'controls';
+      jumpControlsBtn.setAttribute('data-jump-tab', 'settings');
+      jumpControlsBtn.setAttribute('data-jump-settings-sub', 'controls');
+
+      overlay.appendChild(settingsPanel);
+      overlay.appendChild(replaysPanel);
+      overlay.appendChild(jumpControlsBtn);
+
+      const onSettingsSub = vi.fn();
+      const onReplaysSub = vi.fn();
+      const menu = new LobbyMenuController({
+        onSettingsSubTabChange: onSettingsSub,
+        onReplaysSubTabChange: onReplaysSub,
+      });
+      menu.mount(overlay as unknown as HTMLElement);
+
+      expect(menu.getSettingsSubTab()).toBe('display');
+      expect(menu.getReplaysSubTab()).toBe('demos');
+
+      jumpControlsBtn.click();
+      expect(menu.getActiveTab()).toBe('settings');
+      expect(menu.getSettingsSubTab()).toBe('controls');
+      expect(sDispPane.classList.contains('hidden')).toBe(true);
+      expect(sCtrlPane.classList.contains('hidden')).toBe(false);
+      expect(onSettingsSub).toHaveBeenLastCalledWith('controls');
+
+      rMatchesBtn.click();
+      expect(menu.getReplaysSubTab()).toBe('matches');
+      expect(rDemosPane.classList.contains('hidden')).toBe(true);
+      expect(rMatchesPane.classList.contains('hidden')).toBe(false);
+      expect(onReplaysSub).toHaveBeenLastCalledWith('matches');
+
+      menu.dispose();
+    });
+  });
 });

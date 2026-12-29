@@ -1,0 +1,1561 @@
+import {
+  DEFAULT_TEAM_COLORS,
+  getTeamColor,
+  type TeamColor,
+  type TeamColorsMap,
+  type TeamId,
+  type TeamScoresMap,
+  type Vec3,
+} from '@dp3/bsp';
+import {
+  MARKER_PROFILES,
+  getTeamScore,
+  type GameMode,
+  type MarkerId,
+} from '@dp3/sim';
+
+export type HeatmapLayerId = 'eliminations' | 'flagPaths' | 'shotHotZones';
+
+export const HEATMAP_LAYERS: readonly HeatmapLayerId[] = Object.freeze([
+  'eliminations',
+  'flagPaths',
+  'shotHotZones',
+]);
+
+export const HEATMAP_LAYER_LABELS: Readonly<Record<HeatmapLayerId, string>> = Object.freeze({
+  eliminations: 'Eliminations',
+  flagPaths: 'Flag Paths',
+  shotHotZones: 'Shot Hot Zones',
+});
+
+export const MHC_STYLE_ELEMENT_ID = 'dp3-mhc-styles';
+
+export interface HeatmapRgba {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+export interface HitZonePercentages {
+  head: number;
+  torso: number;
+  arm: number;
+  leg: number;
+  total: number;
+}
+
+export interface ClientHitZoneBreakdown {
+  head: number;
+  torso: number;
+  arm: number;
+  leg: number;
+}
+
+export interface ClientHeatmapBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+export interface ClientMatchHeatmapData {
+  width: number;
+  height: number;
+  bounds: ClientHeatmapBounds;
+  layers: {
+    eliminations: number[];
+    flagPaths: number[];
+    shotHotZones: number[];
+  };
+  peakValues: {
+    eliminations: number;
+    flagPaths: number;
+    shotHotZones: number;
+  };
+}
+
+export type ClientMatchHighlightKind = 'multi_kill' | 'clutch_round' | 'decisive_capture';
+
+export interface ClientMatchHighlight {
+  id: number;
+  kind: ClientMatchHighlightKind;
+  timestampMs: number;
+  playerId?: string;
+  playerName?: string;
+  team: TeamId;
+  label: string;
+  description: string;
+  origin?: Vec3;
+  count?: number;
+  roundNumber?: number;
+}
+
+export interface ClientPlayerAnalyticsSummary {
+  id: string;
+  name: string;
+  team: TeamId;
+  isBot: boolean;
+  shotsFired: number;
+  directHits: number;
+  accuracyPct: number;
+  hitZones: ClientHitZoneBreakdown;
+  kills: number;
+  deaths: number;
+  captures: number;
+  returns: number;
+  assists: number;
+  bestStreak: number;
+  favoriteMarker: MarkerId | null;
+  mvpScore: number;
+}
+
+export interface ClientMatchMvpSummary {
+  playerId: string;
+  name: string;
+  team: TeamId;
+  mvpScore: number;
+  kills: number;
+  captures: number;
+  accuracyPct: number;
+  bestStreak: number;
+}
+
+export interface ClientMatchAnalyticsTotals {
+  shotsFired: number;
+  directHits: number;
+  accuracyPct: number;
+  kills: number;
+  captures: number;
+  returns: number;
+  flagGrabs: number;
+  positionSamples: number;
+}
+
+export interface ClientDiscordMatchRecapField {
+  name: string;
+  value: string;
+  inline?: boolean;
+}
+
+export interface ClientDiscordMatchRecap {
+  title: string;
+  subtitle: string;
+  summaryLine: string;
+  colorHex: number;
+  fields: ClientDiscordMatchRecapField[];
+  highlights: string[];
+  footer: string;
+  markdown: string;
+}
+
+export interface ClientRecentMatchRecord {
+  matchId: string;
+  roomId: string;
+  scrimSlug?: string;
+  mapName: string;
+  mapTitle: string;
+  mode: GameMode;
+  startedAtMs: number;
+  endedAtMs: number;
+  durationMs: number;
+  activeTeamCount: 2 | 4;
+  scores: TeamScoresMap;
+  teamColors: TeamColorsMap;
+  winningTeam: TeamId | null;
+  roundsPlayed: number;
+  finalized: boolean;
+  mvp: ClientMatchMvpSummary | null;
+  totals: ClientMatchAnalyticsTotals;
+  players: ClientPlayerAnalyticsSummary[];
+  heatmap: ClientMatchHeatmapData;
+  highlights: ClientMatchHighlight[];
+  discordRecap?: ClientDiscordMatchRecap;
+}
+
+export interface RecentMatchesApiResponse {
+  ok: boolean;
+  matches: ClientRecentMatchRecord[];
+  count: number;
+}
+
+export type MatchHeatmapCardMode = 'browser' | 'compact';
+
+export interface CanvasContext2DLike {
+  fillStyle: string;
+  strokeStyle: string;
+  lineWidth: number;
+  font?: string;
+  textAlign?: string;
+  clearRect(x: number, y: number, w: number, h: number): void;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  stroke(): void;
+  fillText?(text: string, x: number, y: number): void;
+}
+
+export interface CanvasLike {
+  width: number;
+  height: number;
+  getContext(contextId: '2d'): CanvasContext2DLike | null;
+}
+
+export interface RenderHeatmapOptions {
+  smooth?: boolean;
+  showGrid?: boolean;
+  backgroundColor?: string;
+  gridColor?: string;
+}
+
+export interface RenderHeatmapResult {
+  renderedCells: number;
+  nonZeroCells: number;
+  peak: number;
+}
+
+export interface MatchHeatmapCardOptions {
+  mode?: MatchHeatmapCardMode;
+  initialLayer?: HeatmapLayerId;
+  smooth?: boolean;
+  endpoint?: string;
+  injectStyles?: boolean;
+  maxPlayersShown?: number;
+  fetchImpl?: typeof fetch;
+  clipboardWrite?: (text: string) => Promise<void> | void;
+  onSelectMatch?: (match: ClientRecentMatchRecord) => void;
+  onLayerChange?: (layer: HeatmapLayerId) => void;
+  onCopyRecap?: (match: ClientRecentMatchRecord, text: string) => void;
+}
+
+export interface MatchHeatmapCardState {
+  mode: MatchHeatmapCardMode;
+  layer: HeatmapLayerId;
+  smooth: boolean;
+  loading: boolean;
+  error: string | null;
+  matchesCount: number;
+  selectedIndex: number;
+  selectedMatchId: string | null;
+}
+
+const TEAM_CSS_HEX: Readonly<Record<TeamColor, string>> = Object.freeze({
+  red: '#ff4f5e',
+  blue: '#3ea6ff',
+  yellow: '#facc15',
+  purple: '#c084fc',
+});
+
+interface PaletteStop {
+  t: number;
+  r: number;
+  g: number;
+  b: number;
+}
+
+const LAYER_PALETTES: Readonly<Record<HeatmapLayerId, readonly PaletteStop[]>> = Object.freeze({
+  // Dark ember -> amber -> crimson -> white-hot
+  eliminations: [
+    { t: 0.0, r: 62, g: 16, b: 12 },
+    { t: 0.35, r: 245, g: 158, b: 11 },
+    { t: 0.72, r: 239, g: 43, b: 62 },
+    { t: 1.0, r: 255, g: 250, b: 236 },
+  ],
+  // Deep navy -> cyan -> electric blue -> bright aqua
+  flagPaths: [
+    { t: 0.0, r: 12, g: 34, b: 66 },
+    { t: 0.35, r: 6, g: 182, b: 212 },
+    { t: 0.72, r: 59, g: 130, b: 246 },
+    { t: 1.0, r: 196, g: 252, b: 255 },
+  ],
+  // Deep pine -> emerald -> lime -> bright gold
+  shotHotZones: [
+    { t: 0.0, r: 14, g: 52, b: 32 },
+    { t: 0.35, r: 16, g: 185, b: 129 },
+    { t: 0.72, r: 132, g: 235, b: 52 },
+    { t: 1.0, r: 255, g: 224, b: 92 },
+  ],
+});
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function sampleThermalStop(t: number, stops: readonly PaletteStop[]): [number, number, number] {
+  const clamped = clamp(t, 0, 1);
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (clamped <= b.t || i === stops.length - 2) {
+      const span = Math.max(1e-6, b.t - a.t);
+      const u = clamp((clamped - a.t) / span, 0, 1);
+      return [
+        Math.round(a.r + (b.r - a.r) * u),
+        Math.round(a.g + (b.g - a.g) * u),
+        Math.round(a.b + (b.b - a.b) * u),
+      ];
+    }
+  }
+  const last = stops[stops.length - 1];
+  return [last.r, last.g, last.b];
+}
+
+/**
+ * Evaluates a single `0..255` quantized heatmap cell against the high-contrast thermal palette
+ * for the active layer. Zero/empty cells remain strictly transparent (`a = 0`).
+ */
+export function sampleHeatmapPalette(value: number, layer: HeatmapLayerId): HeatmapRgba {
+  if (!Number.isFinite(value) || value <= 0) {
+    return { r: 0, g: 0, b: 0, a: 0 };
+  }
+  const t = clamp(value / 255, 0, 1);
+  const stops = LAYER_PALETTES[layer] ?? LAYER_PALETTES.eliminations;
+  const [r, g, b] = sampleThermalStop(t, stops);
+  const a = Math.round((0.26 + 0.74 * Math.pow(t, 0.65)) * 255);
+  return { r, g, b, a: clamp(a, 1, 255) };
+}
+
+/**
+ * Converts a flat heatmap cell array (`0..255`) into packed RGBA bytes (`values.length * 4`).
+ * Pure & zero-DOM so palette fidelity can be unit-tested deterministically.
+ */
+export function computeHeatmapCellColors(
+  values: readonly number[] | Float32Array,
+  layer: HeatmapLayerId,
+): Uint8ClampedArray {
+  const len = values.length;
+  const out = new Uint8ClampedArray(len * 4);
+  const stops = LAYER_PALETTES[layer] ?? LAYER_PALETTES.eliminations;
+
+  for (let i = 0; i < len; i++) {
+    const raw = values[i];
+    if (!Number.isFinite(raw) || raw <= 0) continue;
+    const t = clamp(raw / 255, 0, 1);
+    const [r, g, b] = sampleThermalStop(t, stops);
+    const a = clamp(Math.round((0.26 + 0.74 * Math.pow(t, 0.65)) * 255), 1, 255);
+    const o = i * 4;
+    out[o] = r;
+    out[o + 1] = g;
+    out[o + 2] = b;
+    out[o + 3] = a;
+  }
+  return out;
+}
+
+/**
+ * Applies a gentle 3×3 Gaussian-weighted spatial filter (`[1,2,1; 2,4,2; 1,2,1]`)
+ * for smooth thermal visualization without smearing empty regions beyond 1 cell.
+ */
+export function smoothHeatmapGrid(
+  values: readonly number[],
+  width: number,
+  height: number,
+): Float32Array {
+  const w = Math.max(1, Math.floor(width));
+  const h = Math.max(1, Math.floor(height));
+  const out = new Float32Array(w * h);
+
+  for (let gy = 0; gy < h; gy++) {
+    for (let gx = 0; gx < w; gx++) {
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = gy + dy;
+        if (ny < 0 || ny >= h) continue;
+        const wy = dy === 0 ? 2 : 1;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = gx + dx;
+          if (nx < 0 || nx >= w) continue;
+          const weight = wy * (dx === 0 ? 2 : 1);
+          const v = values[ny * w + nx] ?? 0;
+          if (Number.isFinite(v) && v > 0) {
+            weightedSum += v * weight;
+          }
+          weightTotal += weight;
+        }
+      }
+      out[gy * w + gx] = weightTotal > 0 ? clamp(weightedSum / weightTotal, 0, 255) : 0;
+    }
+  }
+  return out;
+}
+
+/**
+ * Renders a `32×32` overhead match heatmap onto any browser or mock `Canvas2D` surface.
+ * Uses top-down Q2 world orientation: `minX..maxX` left-to-right, `maxY..minY` top-to-bottom.
+ */
+export function renderHeatmapToCanvas(
+  canvas: HTMLCanvasElement | CanvasLike,
+  heatmap: ClientMatchHeatmapData,
+  layer: HeatmapLayerId,
+  options?: RenderHeatmapOptions,
+): RenderHeatmapResult {
+  const ctx = canvas.getContext('2d') as CanvasContext2DLike | null;
+  if (!ctx) {
+    return { renderedCells: 0, nonZeroCells: 0, peak: 0 };
+  }
+
+  const gridW = Math.max(1, Math.floor(heatmap.width || 32));
+  const gridH = Math.max(1, Math.floor(heatmap.height || 32));
+  const cw = Math.max(1, canvas.width || 256);
+  const ch = Math.max(1, canvas.height || 256);
+
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.fillStyle = options?.backgroundColor ?? '#0a1019';
+  ctx.fillRect(0, 0, cw, ch);
+
+  const rawValues = heatmap.layers?.[layer] ?? [];
+  const peak = Math.max(0, Number(heatmap.peakValues?.[layer] ?? 0) || 0);
+  const cellValues: readonly number[] | Float32Array = options?.smooth
+    ? smoothHeatmapGrid(rawValues, gridW, gridH)
+    : rawValues;
+  const rgba = computeHeatmapCellColors(cellValues, layer);
+
+  const cellW = cw / gridW;
+  const cellH = ch / gridH;
+  const drawW = Math.ceil(cellW);
+  const drawH = Math.ceil(cellH);
+  let nonZeroCells = 0;
+
+  for (let gy = 0; gy < gridH; gy++) {
+    // Top-down Q2 world orientation: maxY at top (screenRow 0), minY at bottom (screenRow gridH-1)
+    const screenRow = gridH - 1 - gy;
+    const py = Math.floor(screenRow * cellH);
+    for (let gx = 0; gx < gridW; gx++) {
+      const idx = gy * gridW + gx;
+      const o = idx * 4;
+      const a = rgba[o + 3];
+      if (!a) continue;
+      nonZeroCells += 1;
+      const r = rgba[o];
+      const g = rgba[o + 1];
+      const b = rgba[o + 2];
+      const px = Math.floor(gx * cellW);
+      ctx.fillStyle = `rgba(${r},${g},${b},${(a / 255).toFixed(3)})`;
+      ctx.fillRect(px, py, drawW, drawH);
+    }
+  }
+
+  // Subtle tactical gridlines & center axis ticks
+  if (options?.showGrid !== false) {
+    const stepX = Math.max(1, Math.round(gridW / 8));
+    const stepY = Math.max(1, Math.round(gridH / 8));
+    ctx.strokeStyle = options?.gridColor ?? 'rgba(148, 163, 184, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let gx = stepX; gx < gridW; gx += stepX) {
+      const x = Math.round(gx * cellW) + 0.5;
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, ch);
+    }
+    for (let gy = stepY; gy < gridH; gy += stepY) {
+      const y = Math.round(gy * cellH) + 0.5;
+      ctx.moveTo(0, y);
+      ctx.lineTo(cw, y);
+    }
+    ctx.stroke();
+
+    // Subtle mid-field center crosshair lines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    const midX = Math.round(cw * 0.5) + 0.5;
+    const midY = Math.round(ch * 0.5) + 0.5;
+    ctx.moveTo(midX, 0);
+    ctx.lineTo(midX, ch);
+    ctx.moveTo(0, midY);
+    ctx.lineTo(cw, midY);
+    ctx.stroke();
+  }
+
+  return {
+    renderedCells: gridW * gridH,
+    nonZeroCells,
+    peak,
+  };
+}
+
+/**
+ * Computes exact integer hit-zone percentages (`head`, `torso`, `arm`, `leg`) summing to `100`
+ * when `total > 0` via largest-remainder rounding, or all `0` when `total === 0`.
+ */
+export function computeHitZonePercentages(
+  hitZones: ClientHitZoneBreakdown,
+): HitZonePercentages {
+  const head = Number.isFinite(hitZones.head) && hitZones.head > 0 ? Math.floor(hitZones.head) : 0;
+  const torso = Number.isFinite(hitZones.torso) && hitZones.torso > 0 ? Math.floor(hitZones.torso) : 0;
+  const arm = Number.isFinite(hitZones.arm) && hitZones.arm > 0 ? Math.floor(hitZones.arm) : 0;
+  const leg = Number.isFinite(hitZones.leg) && hitZones.leg > 0 ? Math.floor(hitZones.leg) : 0;
+  const total = head + torso + arm + leg;
+  if (total === 0) {
+    return { head: 0, torso: 0, arm: 0, leg: 0, total: 0 };
+  }
+
+  const counts = [head, torso, arm, leg];
+  const exact = counts.map((c) => (c / total) * 100);
+  const floors = exact.map((v) => Math.floor(v));
+  let remainder = 100 - (floors[0] + floors[1] + floors[2] + floors[3]);
+
+  const order = [0, 1, 2, 3].sort((a, b) => {
+    const fracDiff = (exact[b] - floors[b]) - (exact[a] - floors[a]);
+    if (Math.abs(fracDiff) > 1e-9) return fracDiff;
+    if (counts[b] !== counts[a]) return counts[b] - counts[a];
+    return a - b;
+  });
+
+  for (let i = 0; i < remainder && i < order.length; i++) {
+    floors[order[i]] += 1;
+  }
+
+  return {
+    head: floors[0],
+    torso: floors[1],
+    arm: floors[2],
+    leg: floors[3],
+    total,
+  };
+}
+
+/**
+ * Formats a match duration in milliseconds as `M:SS` or `H:MM:SS`.
+ */
+export function formatMatchDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return '0:00';
+  const totalSec = Math.round(durationMs / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+/**
+ * Formats a relative elapsed timestamp (e.g. `just now`, `42s ago`, `5m ago`, `2h ago`, `3d ago`).
+ */
+export function formatTimeAgo(timestampMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || !Number.isFinite(nowMs)) return 'just now';
+  const diffSec = Math.max(0, Math.round((nowMs - timestampMs) / 1000));
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function getActiveTeams(match: ClientRecentMatchRecord): readonly TeamId[] {
+  return match.activeTeamCount === 4 ? [1, 2, 3, 4] : [1, 2];
+}
+
+function resolveTeamColorSafe(match: ClientRecentMatchRecord, team: TeamId): TeamColor {
+  return getTeamColor(match.teamColors ?? DEFAULT_TEAM_COLORS, team);
+}
+
+function formatScoreline(match: ClientRecentMatchRecord): string {
+  const teams = getActiveTeams(match);
+  const parts: string[] = [];
+  for (let i = 0; i < teams.length; i++) {
+    const tid = teams[i];
+    const col = resolveTeamColorSafe(match, tid).toUpperCase();
+    parts.push(`${col} ${getTeamScore(match.scores, tid)}`);
+  }
+  return match.activeTeamCount === 4 ? parts.join(' · ') : parts.join(' – ');
+}
+
+function formatShortScore(match: ClientRecentMatchRecord): string {
+  const teams = getActiveTeams(match);
+  const vals: number[] = [];
+  for (let i = 0; i < teams.length; i++) {
+    vals.push(getTeamScore(match.scores, teams[i]));
+  }
+  return vals.join('-');
+}
+
+/**
+ * Builds the Discord-ready Markdown recap copied by the "Copy Discord Recap" button.
+ * Prefers server-supplied `match.discordRecap.markdown` with a clean factual fallback.
+ */
+export function buildClipboardRecapText(match: ClientRecentMatchRecord): string {
+  const serverMd = match.discordRecap?.markdown?.trim();
+  if (serverMd) return serverMd;
+
+  const title = `DP3 Match Recap — ${match.mapTitle || match.mapName}`;
+  const scoreline = formatScoreline(match);
+  const winnerLabel =
+    match.winningTeam !== null
+      ? `${resolveTeamColorSafe(match, match.winningTeam).toUpperCase()} WINS`
+      : 'DRAW';
+  const duration = formatMatchDuration(match.durationMs);
+  const lines: string[] = [
+    `**${title}**`,
+    `${match.mode.toUpperCase()} · ${duration} · ${match.activeTeamCount}-Team | ${winnerLabel} (${scoreline})`,
+  ];
+
+  if (match.mvp) {
+    const mvpTeam = resolveTeamColorSafe(match, match.mvp.team).toUpperCase();
+    lines.push(
+      `\n**Match MVP**\n${match.mvp.name} (${mvpTeam}) — ${match.mvp.kills}K · ${match.mvp.captures}C · ${match.mvp.accuracyPct.toFixed(1)}% acc · ${match.mvp.bestStreak} streak`,
+    );
+  }
+
+  lines.push(
+    `\n**Match Totals**\n${match.totals.kills} elims · ${match.totals.captures} caps · ${match.totals.returns} returns · ${match.totals.shotsFired} shots (${match.totals.accuracyPct.toFixed(1)}% acc)`,
+  );
+
+  if (match.players.length > 0) {
+    const topLines: string[] = [];
+    const cap = Math.min(5, match.players.length);
+    for (let i = 0; i < cap; i++) {
+      const p = match.players[i];
+      const teamLabel = resolveTeamColorSafe(match, p.team).toUpperCase();
+      const fav = p.favoriteMarker
+        ? MARKER_PROFILES[p.favoriteMarker]?.name ?? p.favoriteMarker
+        : '—';
+      topLines.push(
+        `${i + 1}. **${p.name}** [${teamLabel}] — ${p.kills}/${p.deaths} K/D · ${p.captures}C · ${p.accuracyPct.toFixed(1)}% · ${fav}`,
+      );
+    }
+    lines.push(`\n**Top Performers**\n${topLines.join('\n')}`);
+  }
+
+  if (match.highlights.length > 0) {
+    const hlLines: string[] = [];
+    const cap = Math.min(6, match.highlights.length);
+    for (let i = 0; i < cap; i++) {
+      const h = match.highlights[i];
+      const tStr = formatMatchDuration(Math.max(0, h.timestampMs - match.startedAtMs));
+      hlLines.push(`[${tStr}] ${h.label}: ${h.description}`);
+    }
+    lines.push(`\n**Highlights**\n${hlLines.join('\n')}`);
+  }
+
+  const scrimPart = match.scrimSlug ? ` · Scrim /${match.scrimSlug}` : '';
+  lines.push(
+    `\n_Match ${match.matchId}${scrimPart} · ${match.mapName} · ${match.roundsPlayed} rounds · 32x32 heatmap_`,
+  );
+  return lines.join('\n');
+}
+
+const MHC_DEFAULT_CSS = `
+.mhc-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(10, 15, 24, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #e6edf3;
+  font-family: var(--font-sans, 'Inter', system-ui, sans-serif);
+}
+.mhc-mode-compact {
+  padding: 12px 14px;
+  gap: 10px;
+}
+.mhc-browser-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mhc-match-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  flex: 1 1 auto;
+  padding-bottom: 2px;
+}
+.mhc-match-pill,
+.mhc-refresh-btn,
+.mhc-layer-tab,
+.mhc-smooth-btn,
+.mhc-copy-btn {
+  cursor: pointer;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(255, 255, 255, 0.045);
+  color: #cbd5e1;
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+.mhc-match-pill.active,
+.mhc-layer-tab.active,
+.mhc-smooth-btn.active {
+  border-color: #39d353;
+  background: rgba(57, 211, 83, 0.16);
+  color: #d6ffe0;
+}
+.mhc-copy-btn {
+  border-color: rgba(56, 189, 248, 0.48);
+  color: #bae6fd;
+}
+.mhc-copy-btn.copied {
+  border-color: #39d353;
+  background: rgba(57, 211, 83, 0.22);
+  color: #d6ffe0;
+}
+.mhc-status {
+  padding: 18px 14px;
+  border-radius: 10px;
+  border: 1px dashed rgba(148, 163, 184, 0.25);
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
+}
+.mhc-status-error {
+  border-color: rgba(255, 79, 94, 0.5);
+  color: #fda4af;
+}
+.mhc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+.mhc-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mhc-map-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+.mhc-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10.5px;
+}
+.mhc-mode-badge,
+.mhc-scrim-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 800;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+  color: #bae6fd;
+}
+.mhc-scrim-badge {
+  border-color: rgba(250, 204, 21, 0.5);
+  background: rgba(250, 204, 21, 0.14);
+  color: #fef08a;
+}
+.mhc-duration {
+  color: #94a3b8;
+}
+.mhc-header-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mhc-score-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.mhc-score-pill {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.mhc-body {
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.mhc-heatmap-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mhc-layer-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.mhc-layer-tab {
+  padding: 5px 4px;
+  font-size: 10px;
+  text-align: center;
+}
+.mhc-canvas-wrap {
+  width: 256px;
+  height: 256px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: #0a1019;
+}
+.mhc-canvas {
+  display: block;
+  width: 256px;
+  height: 256px;
+}
+.mhc-heatmap-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10px;
+  color: #94a3b8;
+}
+.mhc-bounds-legend {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10px;
+  color: #64748b;
+}
+.mhc-stats-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.mhc-section-label {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #94a3b8;
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+.mhc-mvp-card {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(57, 211, 83, 0.08);
+  border: 1px solid rgba(57, 211, 83, 0.34);
+}
+.mhc-mvp-name {
+  font-size: 14px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+.mhc-mvp-stats {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+  color: #bbf7d0;
+  margin-top: 2px;
+}
+.mhc-player-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mhc-player-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 1.2fr) 54px 52px minmax(72px, 1fr) 74px;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.035);
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+}
+.mhc-player-head {
+  background: transparent;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+}
+.mhc-player-name {
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mhc-hitzone-bar {
+  display: flex;
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.09);
+}
+.mhc-hz-head { background: #ff4f5e; height: 100%; }
+.mhc-hz-torso { background: #38bdf8; height: 100%; }
+.mhc-hz-arm { background: #facc15; height: 100%; }
+.mhc-hz-leg { background: #4ade80; height: 100%; }
+.mhc-marker-badge {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mhc-highlights-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mhc-highlight-item {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 11.5px;
+}
+.mhc-hl-time {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10.5px;
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+.mhc-hl-kind {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10px;
+  font-weight: 800;
+  color: #fde047;
+  flex-shrink: 0;
+}
+.mhc-hl-text {
+  color: #cbd5e1;
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  .mhc-body {
+    grid-template-columns: 1fr;
+  }
+}
+`;
+
+function injectDefaultMhcStyles(): void {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (typeof document.getElementById === 'function' && document.getElementById(MHC_STYLE_ELEMENT_ID)) {
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = MHC_STYLE_ELEMENT_ID;
+  style.textContent = MHC_DEFAULT_CSS;
+  document.head.appendChild(style);
+}
+
+/**
+ * In-Browser Post-Match `32×32` Overhead Heatmap & Accuracy Breakdown Card Controller.
+ *
+ * - Supports `'browser'` mode (Recent Matches Browser with horizontal pills, refresh, loading/error states)
+ *   and `'compact'` mode (Post-Match Intermission Card rendering a single `ClientRecentMatchRecord` directly).
+ * - 100% XSS-safe (strictly `document.createElement` + `textContent`), zero GPU blur filters,
+ *   zero server imports, and full Node/headless safety.
+ */
+export class MatchHeatmapCardController {
+  private readonly host: HTMLElement | null;
+  private readonly options: MatchHeatmapCardOptions;
+  private readonly mode: MatchHeatmapCardMode;
+  private readonly endpoint: string;
+  private readonly maxPlayersShown: number;
+
+  private layer: HeatmapLayerId;
+  private smooth: boolean;
+  private loading = false;
+  private error: string | null = null;
+  private matches: ClientRecentMatchRecord[] = [];
+  private selectedIndex = 0;
+  private destroyed = false;
+
+  private rootEl: HTMLElement | null = null;
+  private copyBtnEl: HTMLButtonElement | null = null;
+  private copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly cleanups: (() => void)[] = [];
+
+  constructor(host: HTMLElement | null, options: MatchHeatmapCardOptions = {}) {
+    this.host = host;
+    this.options = options;
+    this.mode = options.mode ?? 'browser';
+    this.layer = options.initialLayer ?? 'eliminations';
+    this.smooth = Boolean(options.smooth);
+    this.endpoint = options.endpoint ?? '/api/matches/recent';
+    this.maxPlayersShown = Math.max(1, Math.min(16, Math.round(options.maxPlayersShown ?? 8)));
+
+    if (options.injectStyles !== false) {
+      injectDefaultMhcStyles();
+    }
+
+    if (this.host && typeof document !== 'undefined') {
+      this.rootEl = document.createElement('div');
+      this.rootEl.className = `mhc-root mhc-mode-${this.mode}`;
+      this.host.textContent = '';
+      this.host.appendChild(this.rootEl);
+      this.renderDom();
+    }
+  }
+
+  private clearListeners(): void {
+    for (let i = 0; i < this.cleanups.length; i++) {
+      this.cleanups[i]();
+    }
+    this.cleanups.length = 0;
+  }
+
+  private listen(
+    el: { addEventListener: (t: string, fn: (ev: unknown) => void) => void; removeEventListener: (t: string, fn: (ev: unknown) => void) => void },
+    type: string,
+    fn: (ev: unknown) => void,
+  ): void {
+    el.addEventListener(type, fn);
+    this.cleanups.push(() => el.removeEventListener(type, fn));
+  }
+
+  getState(): MatchHeatmapCardState {
+    const selected = this.getSelectedMatch();
+    return {
+      mode: this.mode,
+      layer: this.layer,
+      smooth: this.smooth,
+      loading: this.loading,
+      error: this.error,
+      matchesCount: this.matches.length,
+      selectedIndex: this.matches.length > 0 ? this.selectedIndex : -1,
+      selectedMatchId: selected ? selected.matchId : null,
+    };
+  }
+
+  getSelectedMatch(): ClientRecentMatchRecord | null {
+    if (this.matches.length === 0) return null;
+    const idx = clamp(this.selectedIndex, 0, this.matches.length - 1);
+    return this.matches[idx] ?? null;
+  }
+
+  setLayer(layer: HeatmapLayerId): void {
+    if (this.destroyed) return;
+    if (!HEATMAP_LAYERS.includes(layer)) return;
+    if (this.layer === layer) return;
+    this.layer = layer;
+    this.options.onLayerChange?.(layer);
+    this.renderDom();
+  }
+
+  setSmooth(smooth: boolean): void {
+    if (this.destroyed) return;
+    const next = Boolean(smooth);
+    if (this.smooth === next) return;
+    this.smooth = next;
+    this.renderDom();
+  }
+
+  setMatches(records: readonly ClientRecentMatchRecord[]): void {
+    if (this.destroyed) return;
+    this.loading = false;
+    this.error = null;
+    this.matches = Array.isArray(records) ? records.slice() : [];
+    this.selectedIndex = 0;
+    this.renderDom();
+  }
+
+  renderMatch(record: ClientRecentMatchRecord | null): void {
+    if (this.destroyed) return;
+    this.loading = false;
+    this.error = null;
+    this.matches = record ? [record] : [];
+    this.selectedIndex = 0;
+    this.renderDom();
+  }
+
+  selectMatch(indexOrId: number | string): boolean {
+    if (this.destroyed || this.matches.length === 0) return false;
+    let nextIdx = -1;
+    if (typeof indexOrId === 'number') {
+      if (Number.isInteger(indexOrId) && indexOrId >= 0 && indexOrId < this.matches.length) {
+        nextIdx = indexOrId;
+      }
+    } else if (typeof indexOrId === 'string') {
+      for (let i = 0; i < this.matches.length; i++) {
+        if (this.matches[i].matchId === indexOrId) {
+          nextIdx = i;
+          break;
+        }
+      }
+    }
+    if (nextIdx < 0) return false;
+    this.selectedIndex = nextIdx;
+    const match = this.matches[nextIdx];
+    this.options.onSelectMatch?.(match);
+    this.renderDom();
+    return true;
+  }
+
+  async fetchRecentMatches(
+    endpoint = this.endpoint,
+    fetchImpl?: typeof fetch,
+  ): Promise<ClientRecentMatchRecord[]> {
+    if (this.destroyed) return [];
+    const fn = fetchImpl ?? this.options.fetchImpl ?? globalThis.fetch;
+    if (typeof fn !== 'function') {
+      this.loading = false;
+      this.error = 'Fetch API unavailable in this environment.';
+      this.renderDom();
+      return [];
+    }
+
+    this.loading = true;
+    this.error = null;
+    this.renderDom();
+
+    try {
+      const resp = await fn(endpoint, { headers: { Accept: 'application/json' } });
+      if (this.destroyed) return [];
+      if (!resp || !resp.ok) {
+        const statusCode = resp ? resp.status : 0;
+        this.loading = false;
+        this.error = `Unable to load recent matches (HTTP ${statusCode}).`;
+        this.matches = [];
+        this.renderDom();
+        return [];
+      }
+      const data = (await resp.json()) as Partial<RecentMatchesApiResponse>;
+      if (this.destroyed) return [];
+      const list = Array.isArray(data?.matches) ? data.matches : [];
+      this.loading = false;
+      this.error = null;
+      this.matches = list.slice();
+      this.selectedIndex = 0;
+      this.renderDom();
+      return this.matches.slice();
+    } catch (err) {
+      if (this.destroyed) return [];
+      this.loading = false;
+      this.error = err instanceof Error ? err.message : 'Failed to load recent matches.';
+      this.matches = [];
+      this.renderDom();
+      return [];
+    }
+  }
+
+  async copyCurrentRecap(): Promise<{ ok: boolean; text: string }> {
+    const match = this.getSelectedMatch();
+    if (!match || this.destroyed) return { ok: false, text: '' };
+    const text = buildClipboardRecapText(match);
+    let ok = false;
+
+    try {
+      if (this.options.clipboardWrite) {
+        await this.options.clipboardWrite(text);
+        ok = true;
+      } else if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === 'function'
+      ) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+
+    this.options.onCopyRecap?.(match, text);
+
+    if (this.copyBtnEl && !this.destroyed) {
+      this.copyBtnEl.textContent = ok ? 'Copied!' : 'Recap Ready';
+      this.copyBtnEl.classList.add('copied');
+      if (this.copyResetTimer !== null) {
+        clearTimeout(this.copyResetTimer);
+      }
+      this.copyResetTimer = setTimeout(() => {
+        this.copyResetTimer = null;
+        if (this.copyBtnEl && !this.destroyed) {
+          this.copyBtnEl.textContent = 'Copy Discord Recap';
+          this.copyBtnEl.classList.remove('copied');
+        }
+      }, 1800);
+    }
+
+    return { ok, text };
+  }
+
+  private renderDom(): void {
+    if (!this.rootEl || typeof document === 'undefined' || this.destroyed) return;
+    this.clearListeners();
+    this.copyBtnEl = null;
+    this.rootEl.textContent = '';
+
+    // 1. Optional Recent Matches Browser Strip
+    if (this.mode === 'browser') {
+      const bar = document.createElement('div');
+      bar.className = 'mhc-browser-bar';
+
+      const strip = document.createElement('div');
+      strip.className = 'mhc-match-strip';
+      for (let i = 0; i < this.matches.length; i++) {
+        const m = this.matches[i];
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = i === this.selectedIndex ? 'mhc-match-pill active' : 'mhc-match-pill';
+        pill.dataset.matchId = m.matchId;
+        pill.textContent = `${m.mapName} · ${m.mode.toUpperCase()} · ${formatShortScore(m)} · ${formatTimeAgo(m.endedAtMs)}`;
+        const idx = i;
+        this.listen(pill, 'click', () => {
+          this.selectMatch(idx);
+        });
+        strip.appendChild(pill);
+      }
+
+      const refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.className = 'mhc-refresh-btn';
+      refreshBtn.textContent = this.loading ? 'Loading...' : 'Refresh';
+      refreshBtn.disabled = this.loading;
+      this.listen(refreshBtn, 'click', () => {
+        void this.fetchRecentMatches();
+      });
+
+      bar.appendChild(strip);
+      bar.appendChild(refreshBtn);
+      this.rootEl.appendChild(bar);
+    }
+
+    // 2. Graceful Loading / Error / Empty States
+    if (this.loading) {
+      const st = document.createElement('div');
+      st.className = 'mhc-status mhc-status-loading';
+      st.textContent = 'Loading recent match analytics...';
+      this.rootEl.appendChild(st);
+      return;
+    }
+
+    if (this.error) {
+      const st = document.createElement('div');
+      st.className = 'mhc-status mhc-status-error';
+      st.textContent = this.error;
+      this.rootEl.appendChild(st);
+      return;
+    }
+
+    const match = this.getSelectedMatch();
+    if (!match) {
+      const st = document.createElement('div');
+      st.className = 'mhc-status mhc-status-empty';
+      st.textContent = 'No completed matches recorded yet. Finish a match to inspect its 32×32 overhead heatmap and accuracy breakdown.';
+      this.rootEl.appendChild(st);
+      return;
+    }
+
+    // 3. Header: Map Title, Mode/Scrim Badges, 2/4-Team Score Pills, Copy Discord Recap
+    const header = document.createElement('div');
+    header.className = 'mhc-header';
+
+    const titleBlock = document.createElement('div');
+    titleBlock.className = 'mhc-title-block';
+
+    const mapTitle = document.createElement('h3');
+    mapTitle.className = 'mhc-map-title';
+    mapTitle.textContent = match.mapTitle || match.mapName;
+    titleBlock.appendChild(mapTitle);
+
+    const badges = document.createElement('div');
+    badges.className = 'mhc-badges';
+
+    const modeBadge = document.createElement('span');
+    modeBadge.className = 'mhc-mode-badge';
+    modeBadge.textContent = match.mode.toUpperCase();
+    badges.appendChild(modeBadge);
+
+    if (match.scrimSlug) {
+      const scrimBadge = document.createElement('span');
+      scrimBadge.className = 'mhc-scrim-badge';
+      scrimBadge.textContent = `SCRIM /${match.scrimSlug}`;
+      badges.appendChild(scrimBadge);
+    }
+
+    const durEl = document.createElement('span');
+    durEl.className = 'mhc-duration';
+    durEl.textContent = `${formatMatchDuration(match.durationMs)} · ${match.activeTeamCount}-Team · ${match.roundsPlayed}R`;
+    badges.appendChild(durEl);
+
+    titleBlock.appendChild(badges);
+
+    const headerRight = document.createElement('div');
+    headerRight.className = 'mhc-header-right';
+
+    const scoreStrip = document.createElement('div');
+    scoreStrip.className = 'mhc-score-strip';
+    const teams = getActiveTeams(match);
+    for (let i = 0; i < teams.length; i++) {
+      const tid = teams[i];
+      const tColor = resolveTeamColorSafe(match, tid);
+      const pill = document.createElement('span');
+      pill.className = 'mhc-score-pill';
+      pill.style.color = TEAM_CSS_HEX[tColor] ?? '#e6edf3';
+      pill.textContent = `${tColor.toUpperCase()} ${getTeamScore(match.scores, tid)}`;
+      scoreStrip.appendChild(pill);
+    }
+    headerRight.appendChild(scoreStrip);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'mhc-copy-btn';
+    copyBtn.textContent = 'Copy Discord Recap';
+    this.listen(copyBtn, 'click', () => {
+      void this.copyCurrentRecap();
+    });
+    this.copyBtnEl = copyBtn;
+    headerRight.appendChild(copyBtn);
+
+    header.appendChild(titleBlock);
+    header.appendChild(headerRight);
+    this.rootEl.appendChild(header);
+
+    // 4. Body Grid: Left 32×32 Overhead Heatmap, Right MVP + Player Table + Highlights
+    const body = document.createElement('div');
+    body.className = 'mhc-body';
+
+    // --- Left Column: Canvas2D Overhead Heatmap ---
+    const heatmapCol = document.createElement('div');
+    heatmapCol.className = 'mhc-heatmap-col';
+
+    const layerTabs = document.createElement('div');
+    layerTabs.className = 'mhc-layer-tabs';
+    for (let i = 0; i < HEATMAP_LAYERS.length; i++) {
+      const lid = HEATMAP_LAYERS[i];
+      const tabBtn = document.createElement('button');
+      tabBtn.type = 'button';
+      tabBtn.className = lid === this.layer ? 'mhc-layer-tab active' : 'mhc-layer-tab';
+      tabBtn.dataset.layer = lid;
+      tabBtn.textContent = HEATMAP_LAYER_LABELS[lid];
+      this.listen(tabBtn, 'click', () => {
+        this.setLayer(lid);
+      });
+      layerTabs.appendChild(tabBtn);
+    }
+    heatmapCol.appendChild(layerTabs);
+
+    const canvasWrap = document.createElement('div');
+    canvasWrap.className = 'mhc-canvas-wrap';
+    const canvas = document.createElement('canvas') as HTMLCanvasElement;
+    canvas.className = 'mhc-canvas';
+    canvas.width = 256;
+    canvas.height = 256;
+    canvasWrap.appendChild(canvas);
+    heatmapCol.appendChild(canvasWrap);
+
+    const renderRes = renderHeatmapToCanvas(canvas, match.heatmap, this.layer, {
+      smooth: this.smooth,
+      showGrid: true,
+    });
+
+    const controls = document.createElement('div');
+    controls.className = 'mhc-heatmap-controls';
+
+    const smoothBtn = document.createElement('button');
+    smoothBtn.type = 'button';
+    smoothBtn.className = this.smooth ? 'mhc-smooth-btn active' : 'mhc-smooth-btn';
+    smoothBtn.textContent = this.smooth ? 'Smooth: ON' : 'Smooth: OFF';
+    this.listen(smoothBtn, 'click', () => {
+      this.setSmooth(!this.smooth);
+    });
+
+    const peakEl = document.createElement('span');
+    peakEl.className = 'mhc-peak-readout';
+    peakEl.textContent = `Peak: ${renderRes.peak} · Cells: ${renderRes.nonZeroCells}`;
+
+    controls.appendChild(smoothBtn);
+    controls.appendChild(peakEl);
+    heatmapCol.appendChild(controls);
+
+    const bounds = match.heatmap.bounds;
+    const legend = document.createElement('div');
+    legend.className = 'mhc-bounds-legend';
+    legend.textContent = `XY: ${Math.round(bounds.minX)}..${Math.round(bounds.maxX)} × ${Math.round(bounds.minY)}..${Math.round(bounds.maxY)} u`;
+    heatmapCol.appendChild(legend);
+
+    // --- Right Column: MVP Spotlight, Accuracy & Hit-Zone Breakdown Table, Highlights ---
+    const statsCol = document.createElement('div');
+    statsCol.className = 'mhc-stats-col';
+
+    // MVP Card
+    if (match.mvp) {
+      const mvpCard = document.createElement('div');
+      mvpCard.className = 'mhc-mvp-card';
+
+      const mvpLabel = document.createElement('div');
+      mvpLabel.className = 'mhc-section-label';
+      mvpLabel.textContent = 'Match MVP';
+
+      const mvpName = document.createElement('div');
+      mvpName.className = 'mhc-mvp-name';
+      const mvpTeamColor = resolveTeamColorSafe(match, match.mvp.team);
+      mvpName.style.color = TEAM_CSS_HEX[mvpTeamColor] ?? '#f8fafc';
+      mvpName.textContent = `${match.mvp.name} [${mvpTeamColor.toUpperCase()}]`;
+
+      const mvpStats = document.createElement('div');
+      mvpStats.className = 'mhc-mvp-stats';
+      mvpStats.textContent = `${match.mvp.kills} K · ${match.mvp.captures} Caps · ${match.mvp.accuracyPct.toFixed(1)}% Acc · ${match.mvp.bestStreak} Best Streak`;
+
+      mvpCard.appendChild(mvpLabel);
+      mvpCard.appendChild(mvpName);
+      mvpCard.appendChild(mvpStats);
+      statsCol.appendChild(mvpCard);
+    }
+
+    // Player Accuracy & Hit-Zone Breakdown Table
+    const playersSection = document.createElement('div');
+    playersSection.className = 'mhc-players-section';
+
+    const pLabel = document.createElement('div');
+    pLabel.className = 'mhc-section-label';
+    pLabel.textContent = 'Accuracy & Hit-Zone Breakdown (Head / Torso / Arm / Leg)';
+    playersSection.appendChild(pLabel);
+
+    const table = document.createElement('div');
+    table.className = 'mhc-player-table';
+
+    const headRow = document.createElement('div');
+    headRow.className = 'mhc-player-row mhc-player-head';
+    const headers = ['PLAYER', 'K/D', 'ACC', 'HIT ZONES', 'MARKER'];
+    for (let i = 0; i < headers.length; i++) {
+      const cell = document.createElement('span');
+      cell.textContent = headers[i];
+      headRow.appendChild(cell);
+    }
+    table.appendChild(headRow);
+
+    const shownCount = Math.min(this.maxPlayersShown, match.players.length);
+    for (let i = 0; i < shownCount; i++) {
+      const p = match.players[i];
+      const row = document.createElement('div');
+      row.className = 'mhc-player-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'mhc-player-name';
+      const pColor = resolveTeamColorSafe(match, p.team);
+      nameEl.style.color = TEAM_CSS_HEX[pColor] ?? '#e6edf3';
+      nameEl.textContent = p.name;
+
+      const kdEl = document.createElement('span');
+      kdEl.className = 'mhc-player-kd';
+      kdEl.textContent = `${p.kills}/${p.deaths}`;
+
+      const accEl = document.createElement('span');
+      accEl.className = 'mhc-player-acc';
+      accEl.textContent = `${p.accuracyPct.toFixed(0)}%`;
+
+      const hzPct = computeHitZonePercentages(p.hitZones);
+      const bar = document.createElement('div');
+      bar.className = 'mhc-hitzone-bar';
+      bar.title = `Head ${hzPct.head}% · Torso ${hzPct.torso}% · Arm ${hzPct.arm}% · Leg ${hzPct.leg}%`;
+      if (hzPct.total > 0) {
+        const segs: [string, number][] = [
+          ['mhc-hz-head', hzPct.head],
+          ['mhc-hz-torso', hzPct.torso],
+          ['mhc-hz-arm', hzPct.arm],
+          ['mhc-hz-leg', hzPct.leg],
+        ];
+        for (let s = 0; s < segs.length; s++) {
+          if (segs[s][1] <= 0) continue;
+          const seg = document.createElement('span');
+          seg.className = segs[s][0];
+          seg.style.width = `${segs[s][1]}%`;
+          bar.appendChild(seg);
+        }
+      }
+
+      const markerEl = document.createElement('span');
+      markerEl.className = 'mhc-marker-badge';
+      markerEl.textContent = p.favoriteMarker
+        ? MARKER_PROFILES[p.favoriteMarker]?.name ?? p.favoriteMarker
+        : '—';
+
+      row.appendChild(nameEl);
+      row.appendChild(kdEl);
+      row.appendChild(accEl);
+      row.appendChild(bar);
+      row.appendChild(markerEl);
+      table.appendChild(row);
+    }
+
+    playersSection.appendChild(table);
+    statsCol.appendChild(playersSection);
+
+    // Chronological Highlights Feed
+    if (match.highlights.length > 0) {
+      const hlSection = document.createElement('div');
+      hlSection.className = 'mhc-highlights-section';
+
+      const hlLabel = document.createElement('div');
+      hlLabel.className = 'mhc-section-label';
+      hlLabel.textContent = 'Match Highlights';
+      hlSection.appendChild(hlLabel);
+
+      const hlList = document.createElement('div');
+      hlList.className = 'mhc-highlights-list';
+      const maxHl = Math.min(8, match.highlights.length);
+      for (let i = 0; i < maxHl; i++) {
+        const h = match.highlights[i];
+        const item = document.createElement('div');
+        item.className = 'mhc-highlight-item';
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'mhc-hl-time';
+        timeEl.textContent = formatMatchDuration(Math.max(0, h.timestampMs - match.startedAtMs));
+
+        const kindEl = document.createElement('span');
+        kindEl.className = 'mhc-hl-kind';
+        kindEl.textContent = h.label;
+
+        const textEl = document.createElement('span');
+        textEl.className = 'mhc-hl-text';
+        textEl.textContent = h.description;
+
+        item.appendChild(timeEl);
+        item.appendChild(kindEl);
+        item.appendChild(textEl);
+        hlList.appendChild(item);
+      }
+
+      hlSection.appendChild(hlList);
+      statsCol.appendChild(hlSection);
+    }
+
+    body.appendChild(heatmapCol);
+    body.appendChild(statsCol);
+    this.rootEl.appendChild(body);
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.clearListeners();
+    if (this.copyResetTimer !== null) {
+      clearTimeout(this.copyResetTimer);
+      this.copyResetTimer = null;
+    }
+    this.copyBtnEl = null;
+    if (this.host) {
+      this.host.textContent = '';
+    }
+    this.rootEl = null;
+    this.matches = [];
+  }
+}

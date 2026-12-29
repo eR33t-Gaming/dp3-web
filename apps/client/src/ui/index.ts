@@ -8,3 +8,5 @@ export * from './chatHud.js';
 export * from './scoreboardHud.js';
 export * from './scrimPanel.js';
 export * from './mapBrowser.js';
+export * from './controlsPanel.js';
+export * from './matchHeatmapCard.js';

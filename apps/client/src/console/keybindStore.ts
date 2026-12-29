@@ -23,6 +23,14 @@ export interface KeybindChangeEvent {
   readonly previousCommand?: string | null;
 }
 
+export interface BindActionSlotResult {
+  readonly ok: boolean;
+  readonly key: string | null;
+  readonly swappedFromCommand: string | null;
+  readonly previousSlotKey: string | null;
+  readonly protectedKey?: boolean;
+}
+
 export type KeybindChangeListener = (event: KeybindChangeEvent) => void;
 
 export const KEYBIND_STORAGE_KEY = 'dp3_q2_binds_v1';
@@ -43,15 +51,29 @@ export const DEFAULT_KEYBINDS: Readonly<Record<string, string>> = Object.freeze(
   ctrl: '+movedown',
   c: '+movedown',
 
-  // Combat, visor wipe, grenades & marker quick slots
+  // Combat, visor wipe, inspect, grenades & marker quick slots (1-8)
   mouse1: '+attack',
   r: 'wipevisor',
+  f: 'inspect',
   g: '+grenade',
   h: 'smoke',
   '1': 'slot1',
   '2': 'slot2',
   '3': 'slot3',
   '4': 'slot4',
+  '5': 'slot5',
+  '6': 'slot6',
+  '7': 'slot7',
+  '8': 'slot8',
+
+  // Gear drops & CO2 tank swap (matching consoleEngine.ts commands)
+  j: 'dropflag',
+  b: 'dropgun',
+  n: 'emptyco2',
+
+  // Solo Practice Jump Checkpoints
+  k: 'practice_save',
+  l: 'practice_load',
 
   // Quality presets, voting & Discord Capture Studio
   f2: 'toggle r_preset raw esports ultra',
@@ -334,6 +356,70 @@ export function normalizeQ2Key(raw: string): string | null {
   return null;
 }
 
+const KEY_DISPLAY_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  mouse1: 'LMB',
+  mouse2: 'RMB',
+  mouse3: 'MMB',
+  mouse4: 'Mouse 4',
+  mouse5: 'Mouse 5',
+  mwheelup: 'Wheel Up',
+  mwheeldown: 'Wheel Down',
+  space: 'Space',
+  tab: 'Tab',
+  enter: 'Enter',
+  escape: 'Esc',
+  backspace: 'Backspace',
+  ctrl: 'Ctrl',
+  rctrl: 'RCtrl',
+  shift: 'Shift',
+  rshift: 'RShift',
+  alt: 'Alt',
+  ralt: 'RAlt',
+  capslock: 'Caps Lock',
+  uparrow: '↑',
+  downarrow: '↓',
+  leftarrow: '←',
+  rightarrow: '→',
+  ins: 'Ins',
+  del: 'Del',
+  home: 'Home',
+  end: 'End',
+  pgup: 'PgUp',
+  pgdn: 'PgDn',
+  pause: 'Pause',
+  '~': '~',
+  kp_0: 'Num 0',
+  kp_1: 'Num 1',
+  kp_2: 'Num 2',
+  kp_3: 'Num 3',
+  kp_4: 'Num 4',
+  kp_5: 'Num 5',
+  kp_6: 'Num 6',
+  kp_7: 'Num 7',
+  kp_8: 'Num 8',
+  kp_9: 'Num 9',
+  kp_enter: 'Num Enter',
+  kp_plus: 'Num +',
+  kp_minus: 'Num -',
+  kp_star: 'Num *',
+  kp_slash: 'Num /',
+  kp_del: 'Num .',
+});
+
+/**
+ * Formats any canonical Q2/DP2 key (or alias / DOM code) into a crisp human-readable keycap badge label
+ * (e.g. `'mouse1' -> 'LMB'`, `'mouse2' -> 'RMB'`, `'mwheeldown' -> 'Wheel Down'`, `'space' -> 'Space'`).
+ */
+export function formatKeyLabel(canonicalKey: string): string {
+  if (typeof canonicalKey !== 'string' || canonicalKey.trim().length === 0) return '—';
+  const norm = normalizeQ2Key(canonicalKey) ?? canonicalKey.trim().toLowerCase();
+  const mapped = KEY_DISPLAY_LABELS[norm];
+  if (mapped) return mapped;
+  if (norm.length === 1) return norm.toUpperCase();
+  if (/^f\d{1,2}$/.test(norm)) return norm.toUpperCase();
+  return norm.toUpperCase();
+}
+
 function escapeQ2Quoted(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
@@ -369,6 +455,9 @@ interface PersistedKeybindsV1 {
 
 export class KeybindStore {
   private readonly bindings = new Map<string, string>();
+  /** Exact lowercase command -> ordered canonical keys (zero-allocation hot-path index + stable Primary/Secondary order). */
+  private readonly commandKeyIndex = new Map<string, string[]>();
+  private readonly defaultKeyOrder = new Map<string, number>();
   private readonly listeners = new Set<KeybindChangeListener>();
   private readonly storage: StorageLike | null;
   private readonly storageKey: string;
@@ -379,6 +468,14 @@ export class KeybindStore {
     this.storageKey = options?.storageKey ?? KEYBIND_STORAGE_KEY;
     this.defaults = options?.defaults ?? DEFAULT_KEYBINDS;
 
+    let orderIdx = 0;
+    for (const rawKey of Object.keys(this.defaults)) {
+      const k = normalizeQ2Key(rawKey);
+      if (k && !this.defaultKeyOrder.has(k)) {
+        this.defaultKeyOrder.set(k, orderIdx++);
+      }
+    }
+
     this.applyDefaultsInternal();
     if (options?.autoLoad !== false) {
       this.load();
@@ -387,12 +484,66 @@ export class KeybindStore {
 
   private applyDefaultsInternal(): void {
     this.bindings.clear();
+    this.commandKeyIndex.clear();
     for (const [rawKey, rawCmd] of Object.entries(this.defaults)) {
       const k = normalizeQ2Key(rawKey);
       const cmd = typeof rawCmd === 'string' ? rawCmd.trim() : '';
       if (k && cmd.length > 0) {
         this.bindings.set(k, cmd);
+        this.appendIndexKey(cmd, k);
       }
+    }
+  }
+
+  private appendIndexKey(command: string, key: string): void {
+    const cmdKey = command.trim().toLowerCase();
+    let list = this.commandKeyIndex.get(cmdKey);
+    if (!list) {
+      list = [key];
+      this.commandKeyIndex.set(cmdKey, list);
+      return;
+    }
+    if (!list.includes(key)) {
+      list.push(key);
+    }
+  }
+
+  private removeIndexKey(command: string, key: string): void {
+    const cmdKey = command.trim().toLowerCase();
+    const list = this.commandKeyIndex.get(cmdKey);
+    if (!list) return;
+    const idx = list.indexOf(key);
+    if (idx !== -1) {
+      list.splice(idx, 1);
+      if (list.length === 0) {
+        this.commandKeyIndex.delete(cmdKey);
+      }
+    }
+  }
+
+  private rebuildCommandIndex(): void {
+    this.commandKeyIndex.clear();
+    const byCmd = new Map<string, string[]>();
+    for (const [k, cmd] of this.bindings.entries()) {
+      const cmdKey = cmd.trim().toLowerCase();
+      let list = byCmd.get(cmdKey);
+      if (!list) {
+        list = [];
+        byCmd.set(cmdKey, list);
+      }
+      list.push(k);
+    }
+    for (const [cmdKey, keys] of byCmd.entries()) {
+      // Preserve authentic DP2 default slot order (e.g. Space before RMB, Ctrl before C), then canonical order
+      keys.sort((a, b) => {
+        const da = this.defaultKeyOrder.get(a);
+        const db = this.defaultKeyOrder.get(b);
+        if (da !== undefined && db !== undefined) return da - db;
+        if (da !== undefined) return -1;
+        if (db !== undefined) return 1;
+        return (KEY_ORDER_INDEX.get(a) ?? 999) - (KEY_ORDER_INDEX.get(b) ?? 999) || a.localeCompare(b);
+      });
+      this.commandKeyIndex.set(cmdKey, keys);
     }
   }
 
@@ -413,7 +564,11 @@ export class KeybindStore {
     if (cleanedCmd.length === 0) return false;
 
     const prev = this.bindings.get(canonical) ?? null;
+    if (prev && prev.trim().toLowerCase() !== cleanedCmd.toLowerCase()) {
+      this.removeIndexKey(prev, canonical);
+    }
     this.bindings.set(canonical, cleanedCmd);
+    this.appendIndexKey(cleanedCmd, canonical);
     this.save();
     this.emit({ action: 'bind', key: canonical, command: cleanedCmd, previousCommand: prev });
     return true;
@@ -427,6 +582,7 @@ export class KeybindStore {
     if (prev === undefined) return false;
 
     this.bindings.delete(canonical);
+    this.removeIndexKey(prev, canonical);
     this.save();
     this.emit({ action: 'unbind', key: canonical, command: null, previousCommand: prev });
     return true;
@@ -442,6 +598,7 @@ export class KeybindStore {
       this.bindings.set('~', this.defaults['~'] ?? 'toggleconsole');
       this.bindings.set('escape', this.defaults.escape ?? 'togglemenu');
     }
+    this.rebuildCommandIndex();
     this.save();
     this.emit({ action: 'unbindall' });
   }
@@ -472,6 +629,148 @@ export class KeybindStore {
     }
     matched.sort((a, b) => (KEY_ORDER_INDEX.get(a) ?? 999) - (KEY_ORDER_INDEX.get(b) ?? 999) || a.localeCompare(b));
     return matched;
+  }
+
+  /**
+   * Exact case-insensitive command lookup (so `+moveup` never collides with substrings),
+   * returning ordered `[Primary, Secondary, ...]` canonical Q2 keys!
+   */
+  getKeysForExactCommand(command: string): string[] {
+    const cmdKey = typeof command === 'string' ? command.trim().toLowerCase() : '';
+    if (cmdKey.length === 0) return [];
+    const list = this.commandKeyIndex.get(cmdKey);
+    return list ? list.slice() : [];
+  }
+
+  /**
+   * Binds `newKey` to `command` in Primary (`slotIndex = 0`) or Secondary (`slotIndex = 1`) slot.
+   * Protects `'~'` and `'escape'` from lockout, clears the prior key in that slot cleanly,
+   * and reports `swappedFromCommand` when `newKey` was reassigned from another action!
+   */
+  bindActionSlot(command: string, slotIndex: 0 | 1, newKey: string): BindActionSlotResult {
+    const cleanedCmd = typeof command === 'string' ? command.trim() : '';
+    const cmdKey = cleanedCmd.toLowerCase();
+    const canonical = normalizeQ2Key(newKey);
+    if (!canonical || cleanedCmd.length === 0) {
+      return { ok: false, key: null, swappedFromCommand: null, previousSlotKey: null };
+    }
+
+    // Lockout protection: never allow reassigning '~' away from toggleconsole or 'escape' away from togglemenu!
+    if (
+      (canonical === '~' && cmdKey !== 'toggleconsole') ||
+      (canonical === 'escape' && cmdKey !== 'togglemenu')
+    ) {
+      return {
+        ok: false,
+        key: canonical,
+        swappedFromCommand: null,
+        previousSlotKey: null,
+        protectedKey: true,
+      };
+    }
+
+    const existingList = this.commandKeyIndex.get(cmdKey)?.slice() ?? [];
+    const previousSlotKey = existingList[slotIndex] ?? null;
+
+    // Protect sole console/menu safe key from being overwritten in-place
+    if (
+      previousSlotKey &&
+      previousSlotKey !== canonical &&
+      ((previousSlotKey === '~' && cmdKey === 'toggleconsole') ||
+        (previousSlotKey === 'escape' && cmdKey === 'togglemenu')) &&
+      existingList.length <= 1
+    ) {
+      return {
+        ok: false,
+        key: canonical,
+        swappedFromCommand: null,
+        previousSlotKey,
+        protectedKey: true,
+      };
+    }
+
+    // No-op if exact key is already sitting in this exact slot
+    if (previousSlotKey === canonical) {
+      return { ok: true, key: canonical, swappedFromCommand: null, previousSlotKey };
+    }
+
+    const priorBindingOnNewKey = this.bindings.get(canonical) ?? null;
+    const swappedFromCommand =
+      priorBindingOnNewKey && priorBindingOnNewKey.trim().toLowerCase() !== cmdKey
+        ? priorBindingOnNewKey
+        : null;
+
+    // Remove newKey from its previous command's reverse index if reassigned
+    if (swappedFromCommand) {
+      this.removeIndexKey(swappedFromCommand, canonical);
+    }
+
+    // Remove the old key currently occupying `slotIndex` (if any, and not the same key)
+    if (previousSlotKey && previousSlotKey !== canonical) {
+      this.bindings.delete(previousSlotKey);
+      this.removeIndexKey(cleanedCmd, previousSlotKey);
+    }
+
+    // Build updated ordered slot array for this command (avoid duplicates if moving between slots 0 <-> 1)
+    const nextSlots = (this.commandKeyIndex.get(cmdKey) ?? []).filter((k) => k !== canonical);
+    const insertAt = Math.min(slotIndex, nextSlots.length);
+    nextSlots.splice(insertAt, 0, canonical);
+    this.commandKeyIndex.set(cmdKey, nextSlots);
+
+    this.bindings.set(canonical, cleanedCmd);
+    this.save();
+    this.emit({
+      action: 'bind',
+      key: canonical,
+      command: cleanedCmd,
+      previousCommand: priorBindingOnNewKey,
+    });
+
+    return {
+      ok: true,
+      key: canonical,
+      swappedFromCommand,
+      previousSlotKey,
+    };
+  }
+
+  /** Unbinds the key currently occupying Primary (`0`) or Secondary (`1`) slot for `command`. */
+  unbindActionSlot(command: string, slotIndex: 0 | 1): boolean {
+    const cmdKey = typeof command === 'string' ? command.trim().toLowerCase() : '';
+    if (cmdKey.length === 0) return false;
+    const keys = this.commandKeyIndex.get(cmdKey);
+    if (!keys || slotIndex >= keys.length) return false;
+
+    const targetKey = keys[slotIndex];
+    // Protect sole safe key ('~' for toggleconsole, 'escape' for togglemenu) from UI lockout
+    if (
+      ((targetKey === '~' && cmdKey === 'toggleconsole') ||
+        (targetKey === 'escape' && cmdKey === 'togglemenu')) &&
+      keys.length <= 1
+    ) {
+      return false;
+    }
+
+    return this.unbind(targetKey);
+  }
+
+  /** Human-friendly keycap badge label (`mouse1` -> `LMB`, `mwheeldown` -> `Wheel Down`, `space` -> `Space`). */
+  formatKeyLabel(canonicalKey: string): string {
+    return formatKeyLabel(canonicalKey);
+  }
+
+  /**
+   * Zero-allocation hot-path predicate checking whether ANY key bound to exact `command`
+   * is currently held inside `pressedQ2Keys` (used by 180Hz-360Hz input loops!).
+   */
+  isCommandActive(command: string, pressedQ2Keys: ReadonlySet<string>): boolean {
+    if (pressedQ2Keys.size === 0) return false;
+    const keys = this.commandKeyIndex.get(command.trim().toLowerCase());
+    if (!keys) return false;
+    for (let i = 0; i < keys.length; i++) {
+      if (pressedQ2Keys.has(keys[i])) return true;
+    }
+    return false;
   }
 
   /** Returns all active keybindings in deterministic canonical Q2 key order. */
@@ -558,6 +857,7 @@ export class KeybindStore {
       for (const [k, cmd] of next.entries()) {
         this.bindings.set(k, cmd);
       }
+      this.rebuildCommandIndex();
       this.emit({ action: 'load' });
       return true;
     } catch {

@@ -39,9 +39,13 @@ export interface DemoDeepLink {
 }
 
 export type WeaponVisualStyle = 'hero_sota' | 'classic_md3';
+export type SettingsSubTab = 'display' | 'controls';
+export type ReplaysSubTab = 'demos' | 'matches';
 
 export interface LobbyMenuCallbacks {
   onTabChange?: (tab: LobbyTabId) => void;
+  onSettingsSubTabChange?: (sub: SettingsSubTab) => void;
+  onReplaysSubTabChange?: (sub: ReplaysSubTab) => void;
   onResumeMatch?: () => void;
   onOpenArmory?: () => void;
   onArmoryFinishChange?: (finishId: string) => void;
@@ -192,8 +196,14 @@ export class LobbyMenuController {
   private armoryOpenBtnEl: HTMLButtonElement | null = null;
   private armoryFinishSelectEl: HTMLSelectElement | null = null;
   private armoryStyleSelectEl: HTMLSelectElement | null = null;
+  private settingsSubBtns: HTMLButtonElement[] = [];
+  private settingsSubPanels = new Map<SettingsSubTab, HTMLElement>();
+  private replaysSubBtns: HTMLButtonElement[] = [];
+  private replaysSubPanels = new Map<ReplaysSubTab, HTMLElement>();
 
   private activeTab: LobbyTabId = 'play';
+  private activeSettingsSub: SettingsSubTab = 'display';
+  private activeReplaysSub: ReplaysSubTab = 'demos';
   private inMatch = false;
   private armoryFinish = 'factory_classic';
   private weaponStyle: WeaponVisualStyle = 'hero_sota';
@@ -247,6 +257,19 @@ export class LobbyMenuController {
     this.armoryOpenBtnEl = container.querySelector<HTMLButtonElement>('#armory-open-bench-btn');
     this.armoryFinishSelectEl = container.querySelector<HTMLSelectElement>('#armory-finish-select');
     this.armoryStyleSelectEl = container.querySelector<HTMLSelectElement>('#armory-style-select');
+    this.settingsSubBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-settings-sub]'));
+    this.settingsSubPanels.clear();
+    const sDisp = container.querySelector<HTMLElement>('#settings-sub-display');
+    const sCtrl = container.querySelector<HTMLElement>('#settings-sub-controls');
+    if (sDisp) this.settingsSubPanels.set('display', sDisp);
+    if (sCtrl) this.settingsSubPanels.set('controls', sCtrl);
+
+    this.replaysSubBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-replays-sub]'));
+    this.replaysSubPanels.clear();
+    const rDemos = container.querySelector<HTMLElement>('#replays-sub-demos');
+    const rMatches = container.querySelector<HTMLElement>('#replays-sub-matches');
+    if (rDemos) this.replaysSubPanels.set('demos', rDemos);
+    if (rMatches) this.replaysSubPanels.set('matches', rMatches);
 
     // Bind tab bar buttons + keyboard arrow navigation
     for (let i = 0; i < this.tabButtons.length; i++) {
@@ -275,16 +298,46 @@ export class LobbyMenuController {
       });
     }
 
-    // Bind pause quick-bar shortcuts (e.g. data-jump-tab="maps")
+    // Bind pause quick-bar shortcuts (e.g. data-jump-tab="maps", optional data-jump-settings-sub="controls")
     const jumpBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-jump-tab]'));
     for (let i = 0; i < jumpBtns.length; i++) {
       const btn = jumpBtns[i];
       const onJump = () => {
         const raw = btn.dataset.jumpTab;
-        if (isLobbyTabId(raw)) this.setActiveTab(raw);
+        if (isLobbyTabId(raw)) {
+          this.setActiveTab(raw);
+          const sub = btn.dataset.jumpSettingsSub;
+          if (raw === 'settings' && (sub === 'display' || sub === 'controls')) {
+            this.setSettingsSubTab(sub);
+          }
+        }
       };
       btn.addEventListener('click', onJump);
       this.cleanups.push(() => btn.removeEventListener('click', onJump));
+    }
+
+    // Bind Settings & Replays segmented sub-toggles
+    for (let i = 0; i < this.settingsSubBtns.length; i++) {
+      const btn = this.settingsSubBtns[i];
+      const onSubClick = () => {
+        const raw = btn.dataset.settingsSub;
+        if (raw === 'display' || raw === 'controls') {
+          this.setSettingsSubTab(raw);
+        }
+      };
+      btn.addEventListener('click', onSubClick);
+      this.cleanups.push(() => btn.removeEventListener('click', onSubClick));
+    }
+    for (let i = 0; i < this.replaysSubBtns.length; i++) {
+      const btn = this.replaysSubBtns[i];
+      const onSubClick = () => {
+        const raw = btn.dataset.replaysSub;
+        if (raw === 'demos' || raw === 'matches') {
+          this.setReplaysSubTab(raw);
+        }
+      };
+      btn.addEventListener('click', onSubClick);
+      this.cleanups.push(() => btn.removeEventListener('click', onSubClick));
     }
 
     if (this.pauseResumeBtnEl) {
@@ -302,6 +355,7 @@ export class LobbyMenuController {
     this.bindReplaysEvents();
     this.bindArmoryEvents(container);
     this.syncTabDom();
+    this.syncSubTabsDom();
     this.syncInMatchDom();
     this.syncArmoryDom();
     this.renderServerDemos(true);
@@ -445,6 +499,34 @@ export class LobbyMenuController {
     }
   }
 
+  getSettingsSubTab(): SettingsSubTab {
+    return this.activeSettingsSub;
+  }
+
+  setSettingsSubTab(sub: SettingsSubTab): void {
+    if (sub !== 'display' && sub !== 'controls') return;
+    const changed = this.activeSettingsSub !== sub;
+    this.activeSettingsSub = sub;
+    this.syncSubTabsDom();
+    if (changed) {
+      this.callbacks.onSettingsSubTabChange?.(sub);
+    }
+  }
+
+  getReplaysSubTab(): ReplaysSubTab {
+    return this.activeReplaysSub;
+  }
+
+  setReplaysSubTab(sub: ReplaysSubTab): void {
+    if (sub !== 'demos' && sub !== 'matches') return;
+    const changed = this.activeReplaysSub !== sub;
+    this.activeReplaysSub = sub;
+    this.syncSubTabsDom();
+    if (changed) {
+      this.callbacks.onReplaysSubTabChange?.(sub);
+    }
+  }
+
   isInMatch(): boolean {
     return this.inMatch;
   }
@@ -523,6 +605,28 @@ export class LobbyMenuController {
       const active = id === this.activeTab;
       panel.classList.toggle('hidden', !active);
       panel.setAttribute('aria-hidden', active ? 'false' : 'true');
+    }
+  }
+
+  private syncSubTabsDom(): void {
+    for (let i = 0; i < this.settingsSubBtns.length; i++) {
+      const btn = this.settingsSubBtns[i];
+      const active = btn.dataset.settingsSub === this.activeSettingsSub;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    for (const [id, panel] of this.settingsSubPanels.entries()) {
+      panel.classList.toggle('hidden', id !== this.activeSettingsSub);
+    }
+
+    for (let i = 0; i < this.replaysSubBtns.length; i++) {
+      const btn = this.replaysSubBtns[i];
+      const active = btn.dataset.replaysSub === this.activeReplaysSub;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    for (const [id, panel] of this.replaysSubPanels.entries()) {
+      panel.classList.toggle('hidden', id !== this.activeReplaysSub);
     }
   }
 
@@ -685,6 +789,10 @@ export class LobbyMenuController {
     this.armoryOpenBtnEl = null;
     this.armoryFinishSelectEl = null;
     this.armoryStyleSelectEl = null;
+    this.settingsSubBtns = [];
+    this.settingsSubPanels.clear();
+    this.replaysSubBtns = [];
+    this.replaysSubPanels.clear();
     this.lastDemosDigest = '';
   }
 }

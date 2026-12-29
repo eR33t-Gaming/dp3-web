@@ -335,14 +335,17 @@ describe('Round 6 Lane J: KeybindStore (Q2/DP2 keybinds & safe defaults)', () =>
     expect(store.getBinding('~')).toBe('toggleconsole');
 
     // Persistence round-trip + resetDefaults
-    store.bind('k', 'callvote map pbcup; echo voted');
+    store.bind('p', 'callvote map pbcup; echo voted');
     const reloaded = createDefaultKeybindStore(storage);
-    expect(reloaded.getBinding('k')).toBe('callvote map pbcup; echo voted');
+    expect(reloaded.getBinding('p')).toBe('callvote map pbcup; echo voted');
     expect(reloaded.getBinding('~')).toBe('toggleconsole');
 
     reloaded.resetDefaults();
     expect(reloaded.getBinding('w')).toBe('+forward');
-    expect(reloaded.getBinding('k')).toBeNull();
+    expect(reloaded.getBinding('k')).toBe('practice_save');
+    expect(reloaded.getBinding('l')).toBe('practice_load');
+    expect(reloaded.getBinding('f')).toBe('inspect');
+    expect(reloaded.getBinding('p')).toBeNull();
   });
 });
 

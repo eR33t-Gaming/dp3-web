@@ -15,6 +15,14 @@ import {
   isTeamId,
 } from '@dp3/bsp';
 import {
+  BASE_ORTHOGONAL_CURVE_AMP,
+  INSTAGIB_GRAVITY,
+  INSTAGIB_SPEED,
+  computePaintballBallistics,
+  computePaintballLaunchVelocity,
+  stepPaintballInto,
+} from './ballistics.js';
+import {
   DynamicPlayerRef,
   MapDynamicsController,
   MapSurfaceIndex,
@@ -31,7 +39,6 @@ import {
   MarkerId,
   QUICK_SLOTS,
   co2SizeToSpareKey,
-  computeLowCo2VelocityMult,
   createDefaultCo2Spares,
   normalizeAmmoAmount,
   normalizeBarrelId,
@@ -116,7 +123,7 @@ export const SIM_DT = 1 / SIM_TICK_RATE;
 const LAG_HISTORY_MS = 500;
 const HIST_CAP = 36; // 36 ticks @ 64Hz = 562ms lag-comp window with zero GC churn
 const REWIND_DECAY_MS = 80;
-const BASE_ORTHOGONAL_CURVE_AMP = 240; // u/s^2 at full museum curve; scaled by ruleset.barrelCurveMult * barrel.curveMult
+export { BASE_ORTHOGONAL_CURVE_AMP, INSTAGIB_GRAVITY, INSTAGIB_SPEED };
 
 export const GRENADE_FUSE_MS = 1500;
 export const GRENADE_MAX_COOK_MS = 1450;
@@ -130,8 +137,6 @@ export const SMOKE_CLOUD_MAX_RADIUS = 150;
 export const SMOKE_CLOUD_EXPAND_MS = 1000;
 export const SMOKE_CLOUD_DURATION_MS = 9000;
 export const DUEL_INTERMISSION_MS = 1500;
-export const INSTAGIB_SPEED = 3200;
-export const INSTAGIB_GRAVITY = 120;
 export const INSTAGIB_RESPAWN_MS = 1000;
 export const INSTAGIB_AMMO = 999;
 export const INTERMISSION_VOTE_MS = 15_000;
@@ -390,10 +395,12 @@ interface SimProjectile {
   dragPerSec: number;
   spawnTimeMs: number;
   expiresAtMs: number;
+  ageSec: number;
   curvePhase: number;
   curveAmp: number;
-  curveDirH: number;
-  curveDirV: number;
+  curveAccelMag: number;
+  curveDirH: 1 | -1;
+  curveDirV: 1 | -1;
   ownerLagMs: number;
 }
 
@@ -2272,7 +2279,6 @@ export class MatchWorld {
     const isInstagib = this.mode === 'instagib';
     const ruleset = this.getRuleset();
     const prof = MARKER_PROFILES[isInstagib ? 'pgp' : p.marker];
-    const barrel = BARREL_PROFILES[p.barrel];
 
     // Optional DP2 v1.80-b48 gun overheat/freeze (dp2_b48_museum ONLY; disabled in instagib)
     if (!isInstagib && ruleset.gunOverheat && p.gunHeat > 100) {
@@ -2280,7 +2286,8 @@ export class MatchWorld {
       return;
     }
 
-    let co2VelMult = 1.0;
+    const preShotCo2 = p.co2;
+    const preShotCo2Max = p.co2Max;
 
     if (isInstagib) {
       p.marker = 'pgp';
@@ -2303,9 +2310,6 @@ export class MatchWorld {
         p.nextFireMs = this.serverTimeMs + 950;
         return;
       }
-
-      const co2Pct = (p.co2 / Math.max(1, p.co2Max)) * 100;
-      co2VelMult = computeLowCo2VelocityMult(co2Pct);
 
       p.ammo = Math.max(0, p.ammo - 1);
       p.co2 = Math.max(0, p.co2 - prof.co2PerShot);
@@ -2392,22 +2396,31 @@ export class MatchWorld {
     }
 
     // Emit explicit marker fire event ONLY on actual marker shots (NEVER inside grenade bursts!)
+    const shotDir: Vec3 = [dx, dy, dz];
     tickShotEvents.push({
       id: this.nextShotId++,
       shooterId: p.id,
       marker: p.marker,
       origin: [mx, my, mz],
-      dir: [dx, dy, dz],
+      dir: shotDir,
     });
 
-    const speed = isInstagib
-      ? INSTAGIB_SPEED
-      : prof.baseSpeed * barrel.speedMult * ruleset.ballSpeedMult * co2VelMult;
-    const pVz = p.pmove.onGround && p.pmove.velocity[2] < 0 ? 0 : p.pmove.velocity[2];
-    const addVel = isInstagib ? 0 : ruleset.ballAddPlayerSpeed;
-    const curveAmp = isInstagib
-      ? 0
-      : BASE_ORTHOGONAL_CURVE_AMP * ruleset.barrelCurveMult * barrel.curveMult;
+    const ballistics = computePaintballBallistics({
+      marker: p.marker,
+      barrel: p.barrel,
+      ruleset,
+      mode: this.mode,
+      co2: preShotCo2,
+      co2Max: preShotCo2Max,
+      shotSeq: p.shotSeq,
+    });
+    const launchVelocity = computePaintballLaunchVelocity(
+      shotDir,
+      p.pmove.velocity,
+      ballistics.speed,
+      ballistics.addPlayerSpeed,
+      p.pmove.onGround,
+    );
     const lagCompMode = this.settings.lagCompMode;
     const cappedHalfRttMs = clamp(p.pingMs * 0.5, 0, this.settings.lagCompMaxMs);
 
@@ -2419,19 +2432,17 @@ export class MatchWorld {
       marker: p.marker,
       fromGrenade: false,
       origin: [mx, my, mz],
-      velocity: [
-        dx * speed + p.pmove.velocity[0] * addVel,
-        dy * speed + p.pmove.velocity[1] * addVel,
-        dz * speed + pVz * addVel,
-      ],
-      gravity: isInstagib ? INSTAGIB_GRAVITY : ruleset.ballGravity * barrel.gravityMult,
-      dragPerSec: isInstagib ? 0 : ruleset.ballDragPerSec,
+      velocity: launchVelocity,
+      gravity: ballistics.gravity,
+      dragPerSec: ballistics.dragPerSec,
       spawnTimeMs: this.serverTimeMs,
       expiresAtMs: this.serverTimeMs + 2200,
-      curvePhase: (p.shotSeq % 7) * 0.9,
-      curveAmp,
-      curveDirH: (p.shotSeq & 1) === 0 ? 1 : -1,
-      curveDirV: (p.shotSeq & 2) === 0 ? 1 : -1,
+      ageSec: 0,
+      curvePhase: ballistics.curvePhase,
+      curveAmp: ballistics.curveAccelMag,
+      curveAccelMag: ballistics.curveAccelMag,
+      curveDirH: ballistics.curveDirH,
+      curveDirV: ballistics.curveDirV,
       ownerLagMs: lagCompMode === 'rewind' ? cappedHalfRttMs : 0,
     };
 
@@ -2704,8 +2715,10 @@ export class MatchWorld {
         dragPerSec: 0,
         spawnTimeMs: this.serverTimeMs,
         expiresAtMs: this.serverTimeMs + 1600,
+        ageSec: 0,
         curvePhase: 0,
         curveAmp: 0,
+        curveAccelMag: 0,
         curveDirH: 1,
         curveDirV: 1,
         ownerLagMs: 0,
@@ -2738,8 +2751,10 @@ export class MatchWorld {
         dragPerSec: 0,
         spawnTimeMs: this.serverTimeMs,
         expiresAtMs: this.serverTimeMs + 1600,
+        ageSec: 0,
         curvePhase: 0,
         curveAmp: 0,
+        curveAccelMag: 0,
         curveDirH: 1,
         curveDirV: 1,
         ownerLagMs: 0,
@@ -2894,8 +2909,10 @@ export class MatchWorld {
         dragPerSec: 0,
         spawnTimeMs: this.serverTimeMs,
         expiresAtMs: this.serverTimeMs + 1600,
+        ageSec: 0,
         curvePhase: 0,
         curveAmp: 0,
+        curveAccelMag: 0,
         curveDirH: 1,
         curveDirV: 1,
         ownerLagMs: 0,
@@ -3505,55 +3522,8 @@ export class MatchWorld {
     tickShatterEvents: BreakableShatterEvent[],
     allowRewind: boolean,
   ): boolean {
-    b.velocity[2] -= b.gravity * dt;
-
-    if (b.dragPerSec > 0) {
-      const dragScale = Math.exp(-b.dragPerSec * dt);
-      b.velocity[0] *= dragScale;
-      b.velocity[1] *= dragScale;
-      b.velocity[2] *= dragScale;
-    }
-
-    // True velocity-orthogonal curve (zero world-X axis bias!)
-    if (b.curveAmp > 0) {
-      const vx = b.velocity[0];
-      const vy = b.velocity[1];
-      const vz = b.velocity[2];
-      const vLen = Math.hypot(vx, vy, vz);
-      if (vLen > 1) {
-        const invV = 1 / vLen;
-        const fx = vx * invV;
-        const fy = vy * invV;
-        const fz = vz * invV;
-        const hLen = Math.hypot(fx, fy);
-        let rx: number, ry: number, ux: number, uy: number, uz: number;
-        if (hLen > 1e-4) {
-          const invH = 1 / hLen;
-          rx = fy * invH;
-          ry = -fx * invH;
-          ux = -fx * fz * invH;
-          uy = -fy * fz * invH;
-          uz = hLen;
-        } else {
-          rx = 1;
-          ry = 0;
-          ux = 0;
-          uy = 1;
-          uz = 0;
-        }
-        const ageSec = Math.max(0, (this.serverTimeMs - b.spawnTimeMs) * 0.001);
-        const phase = b.curvePhase + ageSec * 7.5;
-        const latAcc = Math.cos(phase) * b.curveAmp * b.curveDirH * dt;
-        const vertAcc = Math.sin(phase) * b.curveAmp * 0.45 * b.curveDirV * dt;
-        b.velocity[0] += rx * latAcc + ux * vertAcc;
-        b.velocity[1] += ry * latAcc + uy * vertAcc;
-        b.velocity[2] += uz * vertAcc;
-      }
-    }
-
-    SCRATCH_NEXT_ORIGIN[0] = b.origin[0] + b.velocity[0] * dt;
-    SCRATCH_NEXT_ORIGIN[1] = b.origin[1] + b.velocity[1] * dt;
-    SCRATCH_NEXT_ORIGIN[2] = b.origin[2] + b.velocity[2] * dt;
+    stepPaintballInto(b.origin, b.velocity, b, dt, b.ageSec, SCRATCH_NEXT_ORIGIN, b.velocity);
+    b.ageSec += dt;
 
     const worldTr = this.collider.traceRayInto(b.origin, SCRATCH_NEXT_ORIGIN, MASK_SHOT, SCRATCH_WORLD_TR);
     let bestFrac = worldTr.fraction;
