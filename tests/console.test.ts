@@ -611,9 +611,9 @@ describe('Round 6 Lane J: ConsoleEngine (Q2/DP2 parser, commands, scrollback, hi
 
   it('provides smart Tab-autocomplete across commands, cvars, enum values, keys, modes, callvote, and all 10 featured DP2 maps', () => {
     expect(FEATURED_DP2_MAPS.length).toBe(10);
-    expect(VALID_GAME_MODES).toEqual(['ctf', 'elim', 'duel', 'instagib']);
+    expect(VALID_GAME_MODES).toEqual(['ctf', 'elim', 'duel', 'instagib', 'koth', 'tdm', 'siege', 'pong']);
     expect(VALID_CALLVOTE_KINDS).toEqual(['map', 'mode', 'preset']);
-    expect(VALID_SPECTATE_MODES).toEqual(['chase', 'free', 'none']);
+    expect(VALID_SPECTATE_MODES).toEqual(['chase', 'free', 'auto', 'none']);
     expect(CALLVOTE_PRESET_VALUES.length).toBeGreaterThanOrEqual(6);
 
     const engine = new ConsoleEngine({
