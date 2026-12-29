@@ -1335,19 +1335,6 @@ export function createWorldFlagMesh(colorHexOrTeam: number | TeamFlagColor): THR
   proceduralWrap.add(cloth);
   group.add(proceduralWrap);
 
-  // Subtle vertical beacon ring for clear competitive sightlines
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: colorHex,
-    transparent: true,
-    opacity: 0.42,
-    side: THREE.DoubleSide,
-  });
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.64, 24), ringMat);
-  ring.rotation.x = -Math.PI / 2;
-  ring.position.y = 0.06;
-  ring.userData.dp3NoDynamicShadow = true;
-  group.add(ring);
-
   // Real 6-frame MD2 wave animation handle hooked cleanly into `flagMaterial.update`!
   let md2Parsed: ParsedMd2 | null = null;
   let md2Geom: THREE.BufferGeometry | null = null;
@@ -1376,10 +1363,9 @@ export function createWorldFlagMesh(colorHexOrTeam: number | TeamFlagColor): THR
     },
     setColor(nextHex: number) {
       reactiveFlag.setColor(nextHex);
-      ringMat.color.setHex(nextHex);
       if (md2MatRef) {
         if (md2HasSkinTex) {
-          md2MatRef.color.setHex(0xffffff).lerp(new THREE.Color(nextHex), 0.25);
+          md2MatRef.color.setHex(0xffffff);
         } else {
           md2MatRef.color.setHex(nextHex);
         }
@@ -1404,11 +1390,12 @@ export function createWorldFlagMesh(colorHexOrTeam: number | TeamFlagColor): THR
         const targetScale = 2.35 / rawHeight;
 
         const md2Mat = new THREE.MeshStandardMaterial({
-          color: skinTex ? new THREE.Color(0xffffff).lerp(new THREE.Color(colorHex), 0.25) : new THREE.Color(colorHex),
+          color: skinTex ? 0xffffff : new THREE.Color(colorHex),
           emissive: new THREE.Color(colorHex),
-          emissiveIntensity: 0.22,
+          emissiveIntensity: 0.14,
           roughness: 0.56,
           metalness: 0.08,
+          transparent: false,
           side: THREE.DoubleSide,
         });
         if (skinTex) md2Mat.map = skinTex;

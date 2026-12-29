@@ -679,7 +679,7 @@ export class PaintVfxSystem {
     this.group.add(splatMesh);
 
     // --- 2. GPU-Driven Ballistic Paint Burst Droplets ---
-    const baseDrop = new THREE.IcosahedronGeometry(0.046, 0);
+    const baseDrop = new THREE.IcosahedronGeometry(0.016, 1);
     this.burstGeom = toInstancedGeometry(baseDrop);
     this.dropBirthAttr = new THREE.InstancedBufferAttribute(this.dropBirth, 4);
     this.dropBirthAttr.setUsage(THREE.DynamicDrawUsage);
@@ -791,7 +791,7 @@ export class PaintVfxSystem {
     this.group.add(mistMesh);
 
     // --- 4. Flying Glossy Paintballs ---
-    const baseBall = new THREE.SphereGeometry(0.072, 10, 8);
+    const baseBall = new THREE.SphereGeometry(0.030, 10, 8);
     this.ballGeom = toInstancedGeometry(baseBall);
     this.ballPosScaleAttr = new THREE.InstancedBufferAttribute(this.ballPosScale, 4);
     this.ballPosScaleAttr.setUsage(THREE.DynamicDrawUsage);
@@ -811,7 +811,7 @@ export class PaintVfxSystem {
       return positionLocal.mul(ps.w).add(ps.xyz);
     })();
     ballMat.colorNode = attribute('aBallColor', 'vec3');
-    ballMat.emissiveNode = attribute('aBallColor', 'vec3').mul(0.65);
+    ballMat.emissiveNode = attribute('aBallColor', 'vec3').mul(0.38);
 
     const ballMesh = new THREE.Mesh(this.ballGeom, ballMat);
     ballMesh.frustumCulled = false;
@@ -1432,7 +1432,7 @@ export class PaintVfxSystem {
         cr,
         cg,
         cb,
-        0.65 + Math.random() * 1.15,
+        0.45 + Math.random() * 0.75,
       );
     }
     this.burstGeom.instanceCount = this.dropHighWater;
@@ -1763,7 +1763,7 @@ export class PaintVfxSystem {
         this.recentBallPosVel[ro + 4] = vy;
         this.recentBallPosVel[ro + 5] = vz;
       }
-      const trailSec = 0.036;
+      const trailSec = 0.020;
       const o4 = outIdx << 2;
       const o3 = outIdx * 3;
       this.ballPosScale[o4] = hx;
@@ -1782,11 +1782,11 @@ export class PaintVfxSystem {
         this.trailHead[t4] = hx;
         this.trailHead[t4 + 1] = hy;
         this.trailHead[t4 + 2] = hz;
-        this.trailHead[t4 + 3] = 0.095;
+        this.trailHead[t4 + 3] = 0.032;
         this.trailVec[t4] = -vx * trailSec;
         this.trailVec[t4 + 1] = -vy * trailSec;
         this.trailVec[t4 + 2] = -vz * trailSec;
-        this.trailVec[t4 + 3] = 0.72;
+        this.trailVec[t4 + 3] = 0.48;
         this.trailColor[t3] = this.tmpColor.r;
         this.trailColor[t3 + 1] = this.tmpColor.g;
         this.trailColor[t3 + 2] = this.tmpColor.b;
@@ -1809,7 +1809,7 @@ export class PaintVfxSystem {
       const vx = pb.vx * Q2_TO_M;
       const vy = (pb.vz - 310 * t) * Q2_TO_M;
       const vz = -pb.vy * Q2_TO_M;
-      const trailSec = Math.min(0.034, Math.max(0.008, t));
+      const trailSec = Math.min(0.018, Math.max(0.006, t));
 
       const o4 = outIdx << 2;
       const o3 = outIdx * 3;
@@ -1830,11 +1830,11 @@ export class PaintVfxSystem {
         this.trailHead[t4] = hx;
         this.trailHead[t4 + 1] = hy;
         this.trailHead[t4 + 2] = hz;
-        this.trailHead[t4 + 3] = 0.088;
+        this.trailHead[t4 + 3] = 0.030;
         this.trailVec[t4] = -vx * trailSec;
         this.trailVec[t4 + 1] = -vy * trailSec;
         this.trailVec[t4 + 2] = -vz * trailSec;
-        this.trailVec[t4 + 3] = 0.68;
+        this.trailVec[t4 + 3] = 0.44;
         this.trailColor[t3] = this.tmpColor.r;
         this.trailColor[t3 + 1] = this.tmpColor.g;
         this.trailColor[t3 + 2] = this.tmpColor.b;

@@ -1033,11 +1033,10 @@ export class DroppedGearVfxSystem {
 
     const ringRgba = Fn(() => {
       const col = attribute('aDropRingColor', 'vec3');
-      const st = attribute('aDropRingState', 'vec4'); // x = mode (0 ring, 1 elim splat), y = alpha, z = phase, w = pulseRate
+      const st = attribute('aDropRingState', 'vec4'); // x = mode (1 = elim paint splatter; mode 0 hovering rings disabled!), y = alpha, z = phase, w = unused
       const isSplat = smoothstep(float(0.35), float(0.65), st.x);
       const fade = clamp(st.y, float(0.0), float(1.0));
       const phase = st.z;
-      const pulseRate = st.w;
       const nonRaw = smoothstep(float(0.1), float(0.9), uPreset);
 
       const p = uv().mul(2.0).sub(vec2(1.0, 1.0));
@@ -1045,17 +1044,7 @@ export class DroppedGearVfxSystem {
       const aa = max(fwidth(r), float(0.016));
       const ang = atan(p.y, p.x.add(1e-5));
 
-      // Mode 0: Crisp pickup highlight ring with subtle rotating dash sheen
-      const ringBand = smoothstep(float(0.70).sub(aa), float(0.70).add(aa), r).mul(
-        float(1.0).sub(smoothstep(float(0.86).sub(aa), float(0.86).add(aa), r)),
-      );
-      const innerWash = smoothstep(float(0.72), float(0.15), r).mul(0.14).mul(nonRaw);
-      const dash = float(0.78).add(sin(ang.mul(4.0).sub(uTime.mul(1.8).add(phase))).mul(0.22).mul(nonRaw));
-      const pulse = float(0.78).add(sin(uTime.mul(pulseRate).add(phase)).mul(0.22).mul(nonRaw));
-      const pickupAlpha = ringBand.mul(0.66).mul(dash).add(innerWash).mul(pulse);
-      const pickupRgb = col.mul(float(1.08).add(ringBand.mul(0.18)));
-
-      // Mode 1: Subtle organic grounded elimination paint-splatter halo!
+      // Mode 1: Realistic organic grounded elimination paint-splatter decal (mode 0 hovering neon rings completely disabled!)
       const lobe = sin(ang.mul(5.0).add(phase.mul(2.0)))
         .mul(0.12)
         .add(cos(ang.mul(8.0).sub(phase.mul(3.1))).mul(0.07))
@@ -1069,9 +1058,8 @@ export class DroppedGearVfxSystem {
       const splatAlpha = max(splatCore.mul(0.32).add(splatRim.mul(0.22)), dropletRing.mul(0.42)).mul(nonRaw);
       const splatRgb = col.mul(float(0.92).add(splatRim.mul(0.24)));
 
-      const outRgb = mix(pickupRgb, splatRgb, isSplat);
-      const outAlpha = clamp(mix(pickupAlpha, splatAlpha, isSplat).mul(fade), float(0.0), float(0.85));
-      return vec4(outRgb, outAlpha);
+      const outAlpha = clamp(splatAlpha.mul(isSplat).mul(fade), float(0.0), float(0.85));
+      return vec4(splatRgb, outAlpha);
     });
 
     const ringEvaluated = ringRgba();
@@ -1123,15 +1111,8 @@ export class DroppedGearVfxSystem {
   }
 
   private hasVisibleRings(): boolean {
-    if (this.activeRingCount <= 0) return false;
-    // In RAW mode, only render flag highlight rings if present; otherwise hide ring draw call cleanly
-    if (this.preset === 'raw') {
-      for (const rec of this.serverDrops.values()) {
-        if (rec.kind === 'flag') return true;
-      }
-      return false;
-    }
-    return true;
+    // Mode 0 hovering pickup rings are disabled; only Mode 1 elimination paint splatters render (suppressed in RAW)
+    return this.preset !== 'raw' && this.activeRingCount > 0;
   }
 
   private acquireRecord(): DropRuntimeRecord {
@@ -1793,30 +1774,8 @@ export class DroppedGearVfxSystem {
     batch.colorMeta[o + 3] = alpha;
 
     batch.activeCount = slot + 1;
-
-    // Ground pickup highlight ring (skip for raw non-flags & local cosmetic drops to keep visuals super clean!)
-    const wantsRing =
-      !rec.isLocal &&
-      this.activeRingCount < this.maxRings &&
-      (this.preset !== 'raw' || rec.kind === 'flag');
-    if (wantsRing) {
-      const rSlot = this.activeRingCount++;
-      const ro4 = rSlot * 4;
-      const ro3 = rSlot * 3;
-      this.ringPosRad[ro4] = rec.x;
-      this.ringPosRad[ro4 + 1] = rec.floorYThree + 0.026;
-      this.ringPosRad[ro4 + 2] = rec.z;
-      this.ringPosRad[ro4 + 3] = rec.ringRadiusM;
-
-      this.ringColor[ro3] = SCRATCH_COLOR.r;
-      this.ringColor[ro3 + 1] = SCRATCH_COLOR.g;
-      this.ringColor[ro3 + 2] = SCRATCH_COLOR.b;
-
-      this.ringState[ro4] = 0.0; // mode 0: pickup ring
-      this.ringState[ro4 + 1] = alpha;
-      this.ringState[ro4 + 2] = rec.phase;
-      this.ringState[ro4 + 3] = rec.kind === 'flag' ? 4.4 : 2.8;
-    }
+    // Mode 0 hovering neon pickup rings are disabled for dropped markers/CO2/hoppers/barrels/grenades/flags
+    // (only realistic Mode 1 grounded elimination paint splatters are emitted in uploadGpuBuffers).
   }
 
   private uploadGpuBuffers(): void {

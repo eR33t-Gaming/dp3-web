@@ -1096,6 +1096,7 @@ interface TrackedPickupState {
   settledX: number;
   settledY: number;
   settledZ: number;
+  floorY: number;
   phase: number;
   baseScale: number;
   colorHex: number;
@@ -1199,6 +1200,7 @@ export class WorldPickupsSystem {
 
   private simTime = 0;
   private qualityPreset: PickupQualityPreset = 'esports';
+  private showFloorRings = false;
   private batches = new Map<string, KindBatch>();
   private tracked: TrackedPickupState[] = [];
   private availScratch = new Uint8Array(0);
@@ -1483,7 +1485,6 @@ export class WorldPickupsSystem {
       ammo: [],
       grenade: [],
     };
-    const floorYArr = new Float32Array(total);
     const minMapFloorQ2Z = map.bounds.mins[2];
     const minMapFloorY = minMapFloorQ2Z * Q2_TO_M;
 
@@ -1498,7 +1499,6 @@ export class WorldPickupsSystem {
       const threeZ = -oy * Q2_TO_M;
       const floorY = Math.max(minMapFloorY, settled.floorQ2Z * Q2_TO_M) + 0.024;
       const finalY = Math.max(floorY + 0.42, threeY);
-      floorYArr[i] = floorY;
 
       const list = indicesByKind[pk.kind];
       const slot = list.length;
@@ -1520,6 +1520,7 @@ export class WorldPickupsSystem {
         settledX: threeX,
         settledY: finalY,
         settledZ: threeZ,
+        floorY,
         phase: (i * 1.6180339) % (Math.PI * 2),
         baseScale: getPickupSubtypeScale(pk.kind, pk.subtype),
         colorHex: getPickupKindColorHex(pk.kind, pk.subtype, map.teamColors),
@@ -1536,7 +1537,20 @@ export class WorldPickupsSystem {
       this.createBatchFromIndices(kind, kind, null, list, templates[kind], false);
     }
 
-    // Build 1 InstancedBufferGeometry draw call for ALL diegetic floor radial-fill respawn rings!
+    // Default floor rings OFF on classic DP2 maps & .dm2 demos; only build & populate when opted in!
+    this.ringPendingUpload = false;
+    if (this.showFloorRings) {
+      this.ensureRingMeshBuilt();
+    }
+
+    // Kick off non-blocking real `.md3`/`.md2` hydration (fails silently when DP3_PBALL_DIR is absent!)
+    void this.hydrateRealModelsForGeneration(gen);
+  }
+
+  private ensureRingMeshBuilt(): void {
+    const total = this.tracked.length;
+    if (total === 0 || this.ringMesh) return;
+
     const baseRingPlane = new THREE.PlaneGeometry(1, 1);
     const ringGeom = createInstancedFromTemplate(baseRingPlane, total);
     baseRingPlane.dispose();
@@ -1546,23 +1560,26 @@ export class WorldPickupsSystem {
     const ringState = new Float32Array(total * 4);
 
     for (let i = 0; i < total; i++) {
-      const pk = raw[i];
       const tr = this.tracked[i];
       const o4 = i * 4;
       const o3 = i * 3;
-      const radius = pk.kind === 'marker' ? 0.96 : pk.kind === 'barrel' ? 0.88 : 0.78;
+      const radius = tr.kind === 'marker' ? 0.96 : tr.kind === 'barrel' ? 0.88 : 0.78;
       ringPosRadius[o4] = tr.settledX;
-      ringPosRadius[o4 + 1] = floorYArr[i];
+      ringPosRadius[o4 + 1] = tr.floorY;
       ringPosRadius[o4 + 2] = tr.settledZ;
       ringPosRadius[o4 + 3] = radius;
 
-      SCRATCH_COLOR.setHex(PICKUP_CATEGORY_HEX[pk.kind] ?? 0x57e86b);
+      SCRATCH_COLOR.setHex(PICKUP_CATEGORY_HEX[tr.kind] ?? 0x57e86b);
       ringColor[o3] = SCRATCH_COLOR.r;
       ringColor[o3 + 1] = SCRATCH_COLOR.g;
       ringColor[o3 + 2] = SCRATCH_COLOR.b;
 
-      ringState[o4] = 1.0; // available
-      ringState[o4 + 1] = 1.0; // progress
+      ringState[o4] = tr.available ? 1.0 : 0.0;
+      ringState[o4 + 1] = computePickupRespawnProgress(
+        this.simTime - tr.takenAtSec,
+        tr.respawnSec,
+        tr.available,
+      );
       ringState[o4 + 2] = (i * 1.17) % (Math.PI * 2);
       ringState[o4 + 3] = 0.0;
     }
@@ -1583,7 +1600,7 @@ export class WorldPickupsSystem {
     ringMesh.castShadow = false;
     ringMesh.receiveShadow = false;
     ringMesh.renderOrder = 1;
-    ringMesh.visible = this.qualityPreset !== 'raw';
+    ringMesh.visible = this.showFloorRings && this.qualityPreset !== 'raw';
     ringMesh.userData.dp3NoDynamicShadow = true;
     ringMesh.userData.dp3NoReflection = true;
     ringMesh.userData.dp3NoReflectiveOverride = true;
@@ -1596,9 +1613,6 @@ export class WorldPickupsSystem {
     this.ringState = ringState;
     this.ringStateAttr = ringStateAttr;
     this.ringPendingUpload = false;
-
-    // Kick off non-blocking real `.md3`/`.md2` hydration (fails silently when DP3_PBALL_DIR is absent!)
-    void this.hydrateRealModelsForGeneration(gen);
   }
 
   /**
@@ -1719,15 +1733,55 @@ export class WorldPickupsSystem {
   }
 
   /**
+   * Toggles optional diegetic pickup floor respawn rings (default OFF for authentic classic DP2 maps & `.dm2` demos).
+   */
+  setShowFloorRings(enabled: boolean): void {
+    this.showFloorRings = Boolean(enabled);
+    if (this.showFloorRings && this.tracked.length > 0) {
+      this.ensureRingMeshBuilt();
+    }
+    if (this.ringMesh) {
+      const visible = this.showFloorRings && this.qualityPreset !== 'raw' && this.tracked.length > 0;
+      this.ringMesh.visible = visible;
+      if (this.ringGeom) {
+        this.ringGeom.instanceCount = visible ? this.tracked.length : 0;
+      }
+      if (visible && this.ringStateAttr) {
+        const rs = this.ringState;
+        for (let i = 0; i < this.tracked.length; i++) {
+          const tr = this.tracked[i];
+          const o4 = i * 4;
+          rs[o4] = tr.available ? 1.0 : 0.0;
+          rs[o4 + 1] = computePickupRespawnProgress(
+            this.simTime - tr.takenAtSec,
+            tr.respawnSec,
+            tr.available,
+          );
+        }
+        this.ringPendingUpload = false;
+        this.ringStateAttr.needsUpdate = true;
+      }
+    }
+  }
+
+  getShowFloorRings(): boolean {
+    return this.showFloorRings;
+  }
+
+  /**
    * Adapts pickup visual overhead to the active quality preset:
-   * hides transparent floor rings in `'raw'` (`360Hz RAW` zero floor overdraw!),
-   * keeping crisp radial-fill respawn rings active in `'esports'` & `'ultra'`.
+   * hides transparent floor rings in `'raw'` (`360Hz RAW` zero floor overdraw!) and whenever
+   * `showFloorRings` is disabled (default OFF!).
    */
   setQualityPreset(preset: PickupQualityPreset): void {
     this.qualityPreset = preset;
     if (this.ringMesh) {
-      this.ringMesh.visible = preset !== 'raw' && this.tracked.length > 0;
-      if (this.ringMesh.visible && this.ringPendingUpload && this.ringStateAttr) {
+      const visible = this.showFloorRings && preset !== 'raw' && this.tracked.length > 0;
+      this.ringMesh.visible = visible;
+      if (this.ringGeom) {
+        this.ringGeom.instanceCount = visible ? this.tracked.length : 0;
+      }
+      if (visible && this.ringPendingUpload && this.ringStateAttr) {
         this.ringPendingUpload = false;
         this.ringStateAttr.needsUpdate = true;
       }
@@ -1781,6 +1835,11 @@ export class WorldPickupsSystem {
 
     decodePickupAvailability(pickupMask, total, this.availScratch);
 
+    const ringsActive = this.showFloorRings && this.ringMesh !== null;
+    if (!this.showFloorRings && this.ringMesh) {
+      this.ringMesh.visible = false;
+    }
+
     let ringDirty = false;
     const rs = this.ringState;
     const popSpeed = Math.min(1, safeDt * 18);
@@ -1794,7 +1853,7 @@ export class WorldPickupsSystem {
         if (!nowAvail) {
           tr.takenAtSec = this.simTime;
         }
-        ringDirty = true;
+        if (ringsActive) ringDirty = true;
       }
 
       // Smooth pop-in / vanish scale on pickup mesh without altering instance count
@@ -1809,18 +1868,20 @@ export class WorldPickupsSystem {
         }
       }
 
-      // Update floor ring availability & radial-fill respawn arc
-      const o4 = i * 4;
-      const availVal = nowAvail ? 1.0 : 0.0;
-      const progVal = computePickupRespawnProgress(
-        this.simTime - tr.takenAtSec,
-        tr.respawnSec,
-        nowAvail,
-      );
-      if (rs[o4] !== availVal || Math.abs(rs[o4 + 1] - progVal) > 0.001) {
-        rs[o4] = availVal;
-        rs[o4 + 1] = progVal;
-        ringDirty = true;
+      // Only write floor ring state when floor rings are explicitly opted in!
+      if (ringsActive) {
+        const o4 = i * 4;
+        const availVal = nowAvail ? 1.0 : 0.0;
+        const progVal = computePickupRespawnProgress(
+          this.simTime - tr.takenAtSec,
+          tr.respawnSec,
+          nowAvail,
+        );
+        if (rs[o4] !== availVal || Math.abs(rs[o4 + 1] - progVal) > 0.001) {
+          rs[o4] = availVal;
+          rs[o4 + 1] = progVal;
+          ringDirty = true;
+        }
       }
     }
 
@@ -1840,7 +1901,7 @@ export class WorldPickupsSystem {
       }
     }
 
-    if (ringDirty && this.ringStateAttr) {
+    if (ringsActive && ringDirty && this.ringStateAttr) {
       if (this.qualityPreset === 'raw') {
         this.ringPendingUpload = true;
       } else {
@@ -1872,7 +1933,7 @@ export class WorldPickupsSystem {
       if (b.mesh.visible) activeDrawCalls++;
       if (b.usesRealModel) realModelsLoaded++;
     }
-    if (this.ringMesh && this.ringMesh.visible && this.tracked.length > 0) {
+    if (this.showFloorRings && this.ringMesh && this.ringMesh.visible && this.tracked.length > 0) {
       activeDrawCalls++;
     }
     return {

@@ -49,9 +49,11 @@ import {
   buildMergedMd3Geometry,
   extractViewModelHopperMask,
   interpolateMd3Geometry,
+  loadDp3TgaTexture,
   parseMd2,
   parseMd3,
 } from '../apps/client/src/render/md3Loader.js';
+import { PaintVfxSystem } from '../apps/client/src/render/paintVfx.js';
 import {
   FLAG_COLOR_HEX,
   createFirstPersonMarkerRig,
@@ -1110,5 +1112,254 @@ describe('Wave 4 #8 (Skeletal tris.iqm): Rest-Pose Inverse Skinning, 8-Slot Dryi
     geom.dispose();
     matHandle.material.dispose();
     rig.dispose?.();
+  });
+});
+
+// ============================================================================
+// Urgent Playtest Visual Polish Regressions (Flags, Pickups, Drops, TGA, PaintVfx)
+// ============================================================================
+
+describe('Playtest Visual Polish Regressions (Flags, Pickups, Dropped Gear, TGA flipY, PaintVfx Scale)', () => {
+  it('createWorldFlagMesh contains 0 RingGeometry children across all teams (no hovering flag ring)', () => {
+    const allHexes = [
+      FLAG_COLOR_HEX.red,
+      FLAG_COLOR_HEX.blue,
+      FLAG_COLOR_HEX.purple,
+      FLAG_COLOR_HEX.yellow,
+      0xffffff,
+    ];
+    for (const hex of allHexes) {
+      const flag = createWorldFlagMesh(hex);
+      let ringCount = 0;
+      flag.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const geo = (obj as THREE.Mesh).geometry;
+          if (geo instanceof THREE.RingGeometry || geo?.type === 'RingGeometry') {
+            ringCount++;
+          }
+        }
+      });
+      expect(ringCount, `flag 0x${hex.toString(16)} RingGeometry count`).toBe(0);
+    }
+  });
+
+  it('WorldPickupsSystem defaults getShowFloorRings()===false with 0 visible floor rings in esports/ultra/raw', () => {
+    const map = loadRealMap('pbcup') ?? buildBuiltinSpeedballMap();
+    const collider = new BspCollider(map);
+    const pickups = new WorldPickupsSystem();
+
+    expect(pickups.getShowFloorRings()).toBe(false);
+    pickups.setMap(map, collider);
+    expect(pickups.getShowFloorRings()).toBe(false);
+
+    for (const preset of ['esports', 'ultra', 'raw'] as const) {
+      pickups.setQualityPreset(preset);
+      pickups.update(0.016);
+      let visibleRingMeshes = 0;
+      pickups.group.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh && /ring/i.test(obj.name) && obj.visible) {
+          visibleRingMeshes++;
+        }
+      });
+      expect(visibleRingMeshes, `visible ring meshes in ${preset}`).toBe(0);
+      const internalRing = (pickups as unknown as { ringMesh?: THREE.Mesh | null }).ringMesh;
+      if (internalRing) {
+        expect(internalRing.visible, `ringMesh.visible in ${preset}`).toBe(false);
+      }
+    }
+
+    // Opt-in toggle still works cleanly and hides again when disabled
+    pickups.setQualityPreset('esports');
+    pickups.setShowFloorRings(true);
+    expect(pickups.getShowFloorRings()).toBe(true);
+    pickups.setShowFloorRings(false);
+    expect(pickups.getShowFloorRings()).toBe(false);
+    const ringAfterOff = (pickups as unknown as { ringMesh?: THREE.Mesh | null }).ringMesh;
+    if (ringAfterOff) {
+      expect(ringAfterOff.visible).toBe(false);
+    }
+    pickups.dispose();
+  });
+
+  it('DroppedGearVfxSystem emits 0 mode=0 hovering rings for dropped items while preserving mode=1 elim paint splatters', () => {
+    const map = loadRealMap('pbcup') ?? buildBuiltinSpeedballMap();
+    const collider = new BspCollider(map);
+    const drops = new DroppedGearVfxSystem();
+    drops.setMap(map, collider);
+    drops.setPreset('esports');
+
+    const serverDrops: DroppedItemSnapshot[] = [
+      { id: 'd1', kind: 'marker', subtype: 'carbine', origin: [0, 0, 32], velocity: [0, 0, 0], team: 1, color: 'purple', remainingMs: 12000 },
+      { id: 'd2', kind: 'co2', subtype: '12oz', origin: [32, 0, 32], velocity: [0, 0, 0], team: 1, color: 'purple', remainingMs: 12000 },
+      { id: 'd3', kind: 'hopper', subtype: '200', origin: [-32, 0, 32], velocity: [0, 0, 0], team: 2, color: 'blue', remainingMs: 12000 },
+      { id: 'd4', kind: 'flag', subtype: 'red', origin: [0, 32, 32], velocity: [0, 0, 0], team: 1, color: 'red', remainingMs: 12000 },
+    ];
+    drops.syncDrops(serverDrops, 0.016);
+
+    const internal = drops as unknown as {
+      ringMesh: THREE.Mesh;
+      activeRingCount: number;
+      ringState: Float32Array;
+    };
+    expect(internal.activeRingCount, '0 mode=0 hovering rings for dropped gear').toBe(0);
+    expect(internal.ringMesh.visible, 'ringMesh hidden for dropped gear').toBe(false);
+
+    // Trigger player elimination transition (alive: true -> false) -> must emit ONLY mode=1 paint splatter!
+    const alivePlayer = {
+      id: 'p1',
+      origin: [0, 0, 48] as [number, number, number],
+      velocity: [20, 0, 0] as [number, number, number],
+      yaw: 0,
+      team: 1 as const,
+      color: 'purple' as const,
+      marker: 'carbine' as const,
+      hopperMax: 200,
+      alive: true,
+      isSpectator: false,
+    };
+    drops.syncEliminationMarkers([alivePlayer], 0.016);
+    drops.syncEliminationMarkers([{ ...alivePlayer, alive: false }], 0.016);
+
+    expect(internal.activeRingCount, '1 elim paint splatter emitted').toBe(1);
+    expect(internal.ringMesh.visible, 'mode=1 elim splatter visible').toBe(true);
+    // ringState vec4 layout: [mode, alpha, phase, unused] -> mode MUST be 1 (splat), NEVER 0 (hover ring)!
+    for (let i = 0; i < internal.activeRingCount; i++) {
+      expect(internal.ringState[i * 4], `ring[${i}] mode`).toBe(1);
+    }
+
+    drops.clear();
+    expect(internal.activeRingCount).toBe(0);
+    expect(internal.ringMesh.visible).toBe(false);
+    drops.dispose();
+  });
+
+  it('loadDp3TgaTexture flips RGBA rows to bottom-to-top in JS and sets tex.flipY===false for WebGPU+WebGL2 parity', async () => {
+    // Construct deterministic 2x2 uncompressed 32-bit BGRA TGA with top-left origin (descriptor = 0x20):
+    // Visual top row (y=0 in TGA): RED [255, 0, 0, 255]
+    // Visual bottom row (y=1 in TGA): BLUE [0, 0, 255, 255]
+    const tga = new Uint8Array(18 + 2 * 2 * 4);
+    tga[2] = 2; // uncompressed true-color
+    tga[12] = 2; // width = 2
+    tga[14] = 2; // height = 2
+    tga[16] = 32; // 32 bpp (BGRA)
+    tga[17] = 0x20; // top-left origin
+    // Top row: 2 RED pixels (BGRA = 0, 0, 255, 255)
+    for (let x = 0; x < 2; x++) {
+      const o = 18 + x * 4;
+      tga[o] = 0; tga[o + 1] = 0; tga[o + 2] = 255; tga[o + 3] = 255;
+    }
+    // Bottom row: 2 BLUE pixels (BGRA = 255, 0, 0, 255)
+    for (let x = 0; x < 2; x++) {
+      const o = 18 + 8 + x * 4;
+      tga[o] = 255; tga[o + 1] = 0; tga[o + 2] = 0; tga[o + 3] = 255;
+    }
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({
+      ok: true,
+      headers: { get: () => 'application/octet-stream' },
+      arrayBuffer: async () => tga.buffer.slice(tga.byteOffset, tga.byteOffset + tga.byteLength),
+    })) as unknown as typeof fetch;
+
+    try {
+      const tex = await loadDp3TgaTexture('__unit_test_tga_flipy_parity__.tga', true);
+      expect(tex).not.toBeNull();
+      expect(tex).toBeInstanceOf(THREE.DataTexture);
+      // Critical WebGPU+WebGL2 parity invariant: flipY MUST be false with JS-flipped bottom-to-top rows!
+      expect(tex!.flipY).toBe(false);
+      const data = (tex as THREE.DataTexture).image.data as Uint8Array;
+      expect(data.length).toBe(16);
+      // Row 0 in DataTexture (v=0 bottom in MD2/MD3 UV space) -> BLUE [0, 0, 255, 255]
+      expect([data[0], data[1], data[2], data[3]]).toEqual([0, 0, 255, 255]);
+      // Row 1 in DataTexture (v=1 top in MD2/MD3 UV space) -> RED [255, 0, 0, 255]
+      expect([data[8], data[9], data[10], data[11]]).toEqual([255, 0, 0, 255]);
+      tex!.dispose();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('PaintVfxSystem uses authentic DP2 ball radius 0.030m and smooth droplet IcosahedronGeometry(0.016, 1)', () => {
+    const g = globalThis as unknown as { document?: unknown };
+    const prevDoc = g.document;
+    const makeStubCanvas = () => {
+      const baseCtx: Record<string, unknown> = {
+        filter: 'none',
+        fillStyle: '#fff',
+        strokeStyle: '#fff',
+        lineWidth: 1,
+        globalAlpha: 1,
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        getImageData: (_x: number, _y: number, w: number, h: number) => ({
+          width: w,
+          height: h,
+          data: new Uint8ClampedArray(w * h * 4),
+        }),
+        createImageData: (w: number, h: number) => ({
+          width: w,
+          height: h,
+          data: new Uint8ClampedArray(w * h * 4),
+        }),
+      };
+      const ctxProxy = new Proxy(baseCtx, {
+        get(target, prop) {
+          if (prop in target) return target[prop as string];
+          return () => {};
+        },
+      });
+      return {
+        width: 512,
+        height: 512,
+        getContext: () => ctxProxy,
+      };
+    };
+    g.document = { createElement: () => makeStubCanvas() };
+
+    try {
+      const vfx = new PaintVfxSystem();
+      const internal = vfx as unknown as {
+        ballGeom: THREE.InstancedBufferGeometry;
+        burstGeom: THREE.InstancedBufferGeometry;
+        trailHead: Float32Array;
+        trailVec: Float32Array;
+      };
+
+      const ballPos = internal.ballGeom.getAttribute('position') as THREE.BufferAttribute;
+      expect(ballPos.count).toBeGreaterThan(20);
+      let maxBallR = 0;
+      let minBallR = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < ballPos.count; i++) {
+        const r = Math.hypot(ballPos.getX(i), ballPos.getY(i), ballPos.getZ(i));
+        if (r > maxBallR) maxBallR = r;
+        if (r < minBallR) minBallR = r;
+      }
+      expect(maxBallR).toBeCloseTo(0.030, 4);
+      expect(minBallR).toBeCloseTo(0.030, 4);
+
+      // Droplets: IcosahedronGeometry(0.016, 1) -> radius 0.016m & 80 faces (240 non-indexed verts, detail=1!)
+      const dropPos = internal.burstGeom.getAttribute('position') as THREE.BufferAttribute;
+      expect(dropPos.count).toBe(240);
+      let maxDropR = 0;
+      let minDropR = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < dropPos.count; i++) {
+        const r = Math.hypot(dropPos.getX(i), dropPos.getY(i), dropPos.getZ(i));
+        if (r > maxDropR) maxDropR = r;
+        if (r < minDropR) minDropR = r;
+      }
+      expect(maxDropR).toBeCloseTo(0.016, 4);
+      expect(minDropR).toBeCloseTo(0.016, 4);
+
+      // Verify subtle DP2 server tracer width (0.032) & opacity (0.48)
+      vfx.updateBalls(
+        [{ id: 1, ownerId: 'p1', team: 1, color: 'purple', kind: 'ball', origin: [0, 0, 48], velocity: [900, 0, 0] }],
+        0,
+      );
+      expect(internal.trailHead[3]).toBeCloseTo(0.032, 4);
+      expect(internal.trailVec[3]).toBeCloseTo(0.48, 4);
+    } finally {
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+    }
   });
 });

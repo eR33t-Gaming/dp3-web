@@ -306,6 +306,7 @@ export class Dp3WebGpuEngine {
   private underwaterInWater = false;
   private underwaterFogApplied = false;
   private lastUnderwaterNowMs = 0;
+  private flagBeaconsEnabled = false;
   private hasActiveFlagBeacons = false;
   private lastBeaconNowMs = 0;
   private lastWorldEntNowMs = 0;
@@ -557,8 +558,10 @@ export class Dp3WebGpuEngine {
     this.underwaterFx = new UnderwaterFxSystem({ preset: this.preset });
     this.underwaterFx.attachToCamera(this.camera);
 
-    // Round 6 Lane M: Single-draw-call 4-Team Flag Base Ground Halos (0.00ms when 0 bases)
+    // Round 6 Lane M: Single-draw-call 4-Team Flag Base Ground Halos (default OFF for authentic DP2 maps & demos)
     this.flagBeacons = new FlagBaseBeaconSystem({ preset: this.preset });
+    this.flagBeacons.group.visible = false;
+    this.flagBeacons.mesh.visible = false;
     this.scene.add(this.flagBeacons.group);
 
     this.atmosphereLightsBag = {
@@ -711,12 +714,36 @@ export class Dp3WebGpuEngine {
     return this.underwaterFx.getCameraSwayOffsets();
   }
 
+  /** Returns whether optional CTF flag-base ground halo rings are currently enabled (default `false`). */
+  isFlagBeaconsEnabled(): boolean {
+    return this.flagBeaconsEnabled;
+  }
+
+  /**
+   * Toggles optional CTF flag-base ground halo rings (default OFF so classic DP2 maps & `.dm2`
+   * demos show zero hovering colored rings around flags/bases).
+   */
+  setFlagBeaconsEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.flagBeaconsEnabled = next;
+    const show = next && this.hasActiveFlagBeacons && this.preset !== 'raw';
+    this.flagBeacons.group.visible = show;
+    this.flagBeacons.mesh.visible = show;
+    if (!show) {
+      this.lastBeaconNowMs = 0;
+    }
+  }
+
   /**
    * Syncs live CTF base/flag states (`home`, `carried`, `dropped`, `isScoreTarget`) into
    * the single-draw-call 4-team flag base ground halos (dirty-tracked, 0 GPU uploads when unchanged).
    */
   syncFlagBaseStates(states: readonly FlagBaseState[] | null | undefined): void {
     this.flagBeacons.syncBaseStates(states);
+    if (!this.flagBeaconsEnabled) {
+      this.flagBeacons.group.visible = false;
+      this.flagBeacons.mesh.visible = false;
+    }
   }
 
   getFlagBeaconStats(): FlagBeaconStats {
@@ -1317,6 +1344,10 @@ export class Dp3WebGpuEngine {
     this.volumetricBeams.setPreset(this.preset);
     this.underwaterFx.setPreset(this.preset);
     this.flagBeacons.setPreset(this.preset);
+    if (!this.flagBeaconsEnabled) {
+      this.flagBeacons.group.visible = false;
+      this.flagBeacons.mesh.visible = false;
+    }
     this.worldEntities?.setPreset(this.preset);
     this.syncVolumetricConeInstances();
 
@@ -1737,9 +1768,13 @@ export class Dp3WebGpuEngine {
         this.underwaterFx.setState(false, 0);
       }
 
-      // 7. Extract floor-snapped 4-team flag base ground halos (single InstancedBufferGeometry draw call!)
+      // 7. Extract floor-snapped 4-team flag base ground halos (kept hidden unless explicitly enabled)
       const beaconCount = this.flagBeacons.setMap(map);
       this.hasActiveFlagBeacons = beaconCount > 0;
+      const showBeacons =
+        this.flagBeaconsEnabled && this.hasActiveFlagBeacons && this.preset !== 'raw';
+      this.flagBeacons.group.visible = showBeacons;
+      this.flagBeacons.mesh.visible = showBeacons;
       this.lastBeaconNowMs = 0;
       this.intermissionState.active = false;
       this.intermissionCamera = null;
@@ -1982,8 +2017,8 @@ export class Dp3WebGpuEngine {
       }
     }
 
-    // Advance flag base beacon pulse/shimmer clock in ESPORTS/ULTRA (1 float uniform write; 0 in RAW or when 0 beacons!)
-    if (this.hasActiveFlagBeacons && this.preset !== 'raw') {
+    // Advance flag base beacon pulse/shimmer clock ONLY when explicitly enabled in ESPORTS/ULTRA (default OFF -> 0.00ms!)
+    if (this.flagBeaconsEnabled && this.hasActiveFlagBeacons && this.preset !== 'raw') {
       if (frameNowMs < 0) {
         frameNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       }

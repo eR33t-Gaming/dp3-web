@@ -1858,8 +1858,18 @@ export function loadDp3TgaTexture(relPath: string, srgb: boolean): Promise<THREE
       const bytes = new Uint8Array(await resp.arrayBuffer());
       if (bytes.byteLength < 18) return null;
       const decoded = decodeTga(bytes);
-      const tex = new THREE.DataTexture(decoded.data, decoded.width, decoded.height, THREE.RGBAFormat);
-      tex.flipY = true;
+      // decodeTga returns top-to-bottom RGBA rows while WebGPURenderer ignores DataTexture.flipY=true
+      // (and MD2/MD3 UVs flip v = 1 - t expecting bottom-to-top rows). Flip rows once in JS and set
+      // flipY = false so DataTexture sampling is 100% identical & right-side-up on WebGPU AND WebGL2!
+      const rowBytes = decoded.width * 4;
+      const flipped = new Uint8Array(decoded.data.byteLength);
+      for (let y = 0; y < decoded.height; y++) {
+        const srcOff = (decoded.height - 1 - y) * rowBytes;
+        const dstOff = y * rowBytes;
+        flipped.set(decoded.data.subarray(srcOff, srcOff + rowBytes), dstOff);
+      }
+      const tex = new THREE.DataTexture(flipped, decoded.width, decoded.height, THREE.RGBAFormat);
+      tex.flipY = false;
       tex.premultiplyAlpha = false;
       tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
       tex.wrapS = THREE.ClampToEdgeWrapping;

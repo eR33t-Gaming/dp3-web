@@ -189,6 +189,7 @@ import {
 } from './visuals/teamPalette.js';
 import { WorldEntitiesVfxSystem } from './visuals/worldEntitiesVfx.js';
 import { WorldPickupsSystem } from './visuals/worldPickups.js';
+import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
 import './style.css';
 
 interface ReactiveFlagUserData {
@@ -805,6 +806,8 @@ class Dp3WebApp {
   // Entity & zero-GC local predicted projectile pools
   private readonly remotes = new Map<string, RemoteInterp>();
   private readonly flagMeshes = new Map<string, THREE.Group>();
+  private readonly seenFlagKeys = new Set<string>();
+  private readonly flagFloorZCache = new Map<string, number>();
   private readonly seenRemoteIds = new Set<string>();
   private prevProjIds = new Set<number>();
   private currProjIds = new Set<number>();
@@ -1783,6 +1786,7 @@ class Dp3WebApp {
             onReplayStart: (header) => {
               this.sendNeutralSuspendInput();
               this.clearRemoteRigs();
+              for (const fg of this.flagMeshes.values()) fg.visible = false;
               this.killcam.notifyMapSwitch();
               this.spectatorBroadcastHud.renderKillcam(null);
               this.spectatorBroadcastHud.update(null);
@@ -1824,6 +1828,7 @@ class Dp3WebApp {
               this.lastHudDigest = '';
               this.dp2Hud.setReplayBarActive(false);
               this.clearRemoteRigs();
+              for (const fg of this.flagMeshes.values()) fg.visible = false;
               this.droppedGear.syncDrops(null, 0);
               this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
               this.dp2Console.crosshair.setVisible(true);
@@ -2118,18 +2123,7 @@ class Dp3WebApp {
     this.fpTeamColor = getTeamColor(initSnap.teamColors, simPlayer.team);
     this.fpRig.setTeamColor?.(this.fpTeamColor);
     this.syncFlagBaseStatesFromSnap(initSnap, initSnap.players[0]);
-    for (let i = 0; i < initSnap.flags.length; i++) {
-      const fl = initSnap.flags[i];
-      let mesh = this.flagMeshes.get(fl.id);
-      if (!mesh) {
-        const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[getTeamColor(initSnap.teamColors, fl.team)];
-        mesh = createWorldFlagMesh(hex);
-        this.engine.scene.add(mesh);
-        this.flagMeshes.set(fl.id, mesh);
-      }
-      mesh.visible = fl.state !== 'carried';
-      q2ToThreeInto(fl.origin, mesh.position);
-    }
+    this.syncWorldFlagsFromSnapshot(initSnap);
 
     this.practiceSession.enter(this.currentMap);
     this.practiceVfx.setEnabled(true);
@@ -3159,6 +3153,61 @@ class Dp3WebApp {
     this.remoteInterpClock.reset(this.net.binaryActive);
     for (const rem of this.remotes.values()) {
       resetRemoteInterpBuffer(rem.interp);
+    }
+  }
+
+  private placeWorldFlagMesh(mesh: THREE.Group, fl: WorldSnapshot['flags'][number]): void {
+    const qx = fl.origin[0];
+    const qy = fl.origin[1];
+    const qz = fl.origin[2];
+    let groundedZ = qz;
+    if (this.currentMap && (fl.state === 'home' || fl.state === 'dropped')) {
+      const cacheKey = `${this.loadedMapName}|${Math.round(qx)}|${Math.round(qy)}|${Math.round(qz)}`;
+      const cached = this.flagFloorZCache.get(cacheKey);
+      if (cached !== undefined) {
+        groundedZ = cached;
+      } else {
+        groundedZ = resolveBspFloorZQ2(
+          this.currentMap,
+          qx,
+          qy,
+          qz + 8,
+          qz - 72,
+          qz,
+        );
+        if (this.flagFloorZCache.size > 256) {
+          this.flagFloorZCache.clear();
+        }
+        this.flagFloorZCache.set(cacheKey, groundedZ);
+      }
+    }
+    mesh.position.set(qx * Q2_TO_M, groundedZ * Q2_TO_M, -qy * Q2_TO_M);
+  }
+
+  private syncWorldFlagsFromSnapshot(snap: WorldSnapshot, updateClothDtSec?: number): void {
+    this.seenFlagKeys.clear();
+    const flags = snap.flags;
+    for (let i = 0; i < flags.length; i++) {
+      const fl = flags[i];
+      const teamColor = fl.team === 0 ? 'yellow' : getTeamColor(snap.teamColors, fl.team);
+      const flagKey = `${fl.id}:${fl.team}:${teamColor}`;
+      this.seenFlagKeys.add(flagKey);
+      let mesh = this.flagMeshes.get(flagKey);
+      if (!mesh) {
+        mesh = createWorldFlagMesh(teamColor);
+        this.engine.scene.add(mesh);
+        this.flagMeshes.set(flagKey, mesh);
+      }
+      mesh.visible = fl.state !== 'carried';
+      this.placeWorldFlagMesh(mesh, fl);
+      if (mesh.visible && updateClothDtSec !== undefined) {
+        (mesh.userData as ReactiveFlagUserData).flagMaterial?.update(updateClothDtSec);
+      }
+    }
+    for (const [key, mesh] of this.flagMeshes.entries()) {
+      if (!this.seenFlagKeys.has(key)) {
+        mesh.visible = false;
+      }
     }
   }
 
@@ -5186,6 +5235,7 @@ class Dp3WebApp {
             this.vfx.clearSplats();
             for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
             this.flagMeshes.clear();
+            this.flagFloorZCache.clear();
 
             this.assetLoader.setRetailTextures(assets?.retailTextures);
             built = buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
@@ -5917,18 +5967,7 @@ class Dp3WebApp {
       }
     }
 
-    for (let i = 0; i < snap.flags.length; i++) {
-      const fl = snap.flags[i];
-      let mesh = this.flagMeshes.get(fl.id);
-      if (!mesh) {
-        const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[getTeamColor(snap.teamColors, fl.team)];
-        mesh = createWorldFlagMesh(hex);
-        this.engine.scene.add(mesh);
-        this.flagMeshes.set(fl.id, mesh);
-      }
-      mesh.visible = fl.state !== 'carried';
-      q2ToThreeInto(fl.origin, mesh.position);
-    }
+    this.syncWorldFlagsFromSnapshot(snap);
     this.syncFlagBaseStatesFromSnap(snap, mySnap);
     if (!this.lobbyEl.classList.contains('hidden')) {
       this.syncPauseTeamSwitchBar();
@@ -6564,22 +6603,7 @@ class Dp3WebApp {
       }
       this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
 
-      for (let i = 0; i < snap.flags.length; i++) {
-        const fl = snap.flags[i];
-        let mesh = this.flagMeshes.get(fl.id);
-        if (!mesh) {
-          const hex = fl.team === 0 ? TEAM_HEX.yellow : TEAM_HEX[getTeamColor(snap.teamColors, fl.team)];
-          mesh = createWorldFlagMesh(hex);
-          this.engine.scene.add(mesh);
-          this.flagMeshes.set(fl.id, mesh);
-        }
-        mesh.visible = fl.state !== 'carried';
-        q2ToThreeInto(fl.origin, mesh.position);
-        if (mesh.visible) {
-          mesh.rotation.y = Math.sin(nowPerfMs * 0.0025) * 0.18;
-          (mesh.userData as ReactiveFlagUserData).flagMaterial?.update(dtSec);
-        }
-      }
+      this.syncWorldFlagsFromSnapshot(snap, dtSec);
       this.syncFlagBaseStatesFromSnap(snap, povPlayer ?? undefined);
       this.worldScene?.updatePlats(snap.plats);
       this.worldEntities.syncDoors(snap.doors, dtSec);
@@ -7522,7 +7546,6 @@ class Dp3WebApp {
     this.chatHud.update(Date.now());
     for (const fg of this.flagMeshes.values()) {
       if (!fg.visible) continue;
-      fg.rotation.y = Math.sin(nowPerfMs * 0.0025) * 0.18;
       (fg.userData as ReactiveFlagUserData).flagMaterial?.update(dtSec);
     }
     this.pickups.update(dtSec, this.latestSnap?.pickupMask, this.latestSnap?.teamColors);
