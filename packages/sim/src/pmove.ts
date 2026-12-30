@@ -96,13 +96,15 @@ const PLANES_X = new Float64Array(5);
 const PLANES_Y = new Float64Array(5);
 const PLANES_Z = new Float64Array(5);
 
-// Module-level scratch outputs for categorizePosition & plat traces (avoids tuple allocations)
+// Module-level scratch outputs for categorizePosition, slideMove & plat traces (avoids tuple allocations)
 let catGroundSurfaceFlags = 0;
 let catGroundPlatVelZ = 0;
 let catWaterLevel = 0;
 let catWaterType = 0;
 let catWaterJumpTime = 0;
 let lastTracePlatVelZ = 0;
+let lastSlideHitWalkableSlope = false;
+let lastSlideHitSteep = false;
 
 /**
  * Zero-allocation combined BSP + dynamic `func_plat` swept-AABB box trace.
@@ -549,6 +551,8 @@ function slideMove(
   let timeLeft = dt;
   let hitSky = false;
   const initialZVel = velocity[2];
+  lastSlideHitWalkableSlope = false;
+  lastSlideHitSteep = false;
 
   V_PRIMAL_V[0] = velocity[0];
   V_PRIMAL_V[1] = velocity[1];
@@ -598,6 +602,11 @@ function slideMove(
     const nx = tr.planeNormal[0];
     const ny = tr.planeNormal[1];
     const nz = tr.planeNormal[2];
+    if (nz < PM_MIN_STEP_NORMAL) {
+      lastSlideHitSteep = true;
+    } else if (nz < 0.999) {
+      lastSlideHitWalkableSlope = true;
+    }
 
     // Guard duplicate planes at fraction === 0 so float dust along a crease never fills PLANES and zeroes velocity
     let dupPlane = false;
@@ -804,9 +813,20 @@ function stepSlideMove(
     return;
   }
 
+  // During crouch-slide (stepSize < PM_STEPSIZE, e.g. 5u), a fast slide up a smooth 35°-45° ramp
+  // can rise >5u in a single 64Hz tick (vx*dt*tan(angle) > 5u) without ever hitting a vertical stair.
+  // Allow full PM_STEPSIZE slope-follow lift ONLY when V_DOWN_O hit a walkable slope with ZERO steep/vertical
+  // hits, and still reject any vertical step delta > stepSize so >5u stairs remain strictly blocked.
+  const slopeFollowBoost =
+    !isWaterJump &&
+    stepSize < PM_STEPSIZE &&
+    lastSlideHitWalkableSlope &&
+    !lastSlideHitSteep;
+  const liftStepSize = slopeFollowBoost ? PM_STEPSIZE : stepSize;
+
   V_PROBE[0] = V_START_O[0];
   V_PROBE[1] = V_START_O[1];
-  V_PROBE[2] = V_START_O[2] + stepSize;
+  V_PROBE[2] = V_START_O[2] + liftStepSize;
   const upTr = traceWithPlatsInto(
     collider,
     PLAYER_MINS,
@@ -842,7 +862,7 @@ function stepSlideMove(
     plats,
   );
 
-  const downMin = V_STEP_O[2] - stepSize * upFrac;
+  const downMin = V_STEP_O[2] - liftStepSize * upFrac;
   let downTargetZ = downMin;
   // DP2 b33 anti-step-bounce cast (disabled in Q2+ Arena & Pure Q2 to preserve stair double-jumps)
   if (cfg.antiStepBounce && !isWaterJump && upFrac === 1 && V_START_O[2] - 1 < downMin) {
@@ -865,6 +885,7 @@ function stepSlideMove(
   );
 
   // DP2 jitclipbug: 1u shrunk-bbox retry on allsolid or steep angled walls (normal.z < 0.7) during step-down
+  let usedShrunkRetry = false;
   if (
     downTr.allsolid ||
     (downTr.hit && downTr.planeNormal[2] < PM_MIN_STEP_NORMAL && !downTr.startsolid)
@@ -886,34 +907,47 @@ function stepSlideMove(
       plats,
     );
     if (downTr.allsolid) {
-      if (!retryTr.allsolid) downTr = retryTr;
+      if (!retryTr.allsolid) {
+        downTr = retryTr;
+        usedShrunkRetry = true;
+      }
     } else if (
       retryTr.hit &&
       !retryTr.allsolid &&
       (retryTr.planeNormal[2] >= PM_MIN_STEP_NORMAL || retryTr.startsolid)
     ) {
       downTr = retryTr;
+      usedShrunkRetry = true;
     }
   }
 
+  let clampedStepZ = false;
   if (!downTr.allsolid) {
     V_STEP_O[0] = downTr.endpos[0];
     V_STEP_O[1] = downTr.endpos[1];
-    V_STEP_O[2] = downTr.endpos[2] < downMin ? downMin : downTr.endpos[2];
+    if (downTr.endpos[2] < downMin) {
+      V_STEP_O[2] = downMin;
+      clampedStepZ = true;
+    } else {
+      V_STEP_O[2] = downTr.endpos[2];
+    }
 
     if (!cfg.oldSlopePhysics && V_STEP_O[2] < V_DOWN_O[2]) {
       V_STEP_O[2] = upEndZ > V_DOWN_O[2] ? V_DOWN_O[2] : upEndZ;
+      clampedStepZ = true;
     }
   }
 
   const downDistSq = (V_DOWN_O[0] - V_START_O[0]) ** 2 + (V_DOWN_O[1] - V_START_O[1]) ** 2;
   const upDistSq = (V_STEP_O[0] - V_START_O[0]) ** 2 + (V_STEP_O[1] - V_START_O[1]) ** 2;
+  const stepDiff = V_STEP_O[2] - V_DOWN_O[2];
 
   if (
     downTr.allsolid ||
     downDistSq >= upDistSq ||
     !downTr.hit ||
-    downTr.planeNormal[2] < PM_MIN_STEP_NORMAL
+    downTr.planeNormal[2] < PM_MIN_STEP_NORMAL ||
+    (slopeFollowBoost && stepDiff > stepSize + PLAT_DIST_EPSILON)
   ) {
     origin[0] = V_DOWN_O[0];
     origin[1] = V_DOWN_O[1];
@@ -925,7 +959,30 @@ function stepSlideMove(
     return;
   }
 
-  const stepDiff = V_STEP_O[2] - V_DOWN_O[2];
+  // Never allow shrunk-bbox retry or Z-clamping to embed the full player hull into a steep angled brush
+  if (usedShrunkRetry || clampedStepZ) {
+    const validTr = traceWithPlatsInto(
+      collider,
+      PLAYER_MINS,
+      maxs,
+      V_STEP_O,
+      V_STEP_O,
+      MASK_PLAYERSOLID,
+      TR_A,
+      plats,
+    );
+    if (validTr.allsolid || validTr.startsolid) {
+      origin[0] = V_DOWN_O[0];
+      origin[1] = V_DOWN_O[1];
+      origin[2] = V_DOWN_O[2];
+      velocity[0] = V_DOWN_V[0];
+      velocity[1] = V_DOWN_V[1];
+      velocity[2] = V_DOWN_V[2];
+      state.stepDeltaZ = 0;
+      return;
+    }
+  }
+
   if (stepDiff > 0.5 && stepDiff <= stepSize + PLAT_DIST_EPSILON) {
     state.stepDeltaZ = stepDiff > stepSize ? stepSize : stepDiff;
   } else {
@@ -937,8 +994,15 @@ function stepSlideMove(
   origin[2] = V_STEP_O[2];
   velocity[0] = V_STEP_V[0];
   velocity[1] = V_STEP_V[1];
-  // Preserve upward Z for stair double-jumps & ramp launches; clear stale downward velocity when landing onto a step
-  velocity[2] = !isWaterJump && downTr.fraction < 1 && V_DOWN_V[2] < 0 ? 0 : V_DOWN_V[2];
+  // Preserve upward Z for stair double-jumps & ramp launches; clear stale downward velocity when landing
+  // onto a step, and avoid keeping stale upward Z when a low ceiling stopped V_STEP_O overhead.
+  if (!isWaterJump && downTr.fraction < 1 && V_DOWN_V[2] < 0) {
+    velocity[2] = 0;
+  } else if (!isWaterJump && upFrac < 1 && V_STEP_V[2] <= 0 && V_DOWN_V[2] > 0) {
+    velocity[2] = 0;
+  } else {
+    velocity[2] = V_DOWN_V[2];
+  }
 }
 
 function canUncrouchAt(
@@ -1375,36 +1439,184 @@ export function stepPmove(
       onLadder = true;
     }
 
-    if (catWaterLevel === 2) {
-      // Probe 1 (stock Q2): 30u forward, z + 4 -> check air at z + 20
-      V_PROBE[0] = state.origin[0] + flatFwdX * 30;
-      V_PROBE[1] = state.origin[1] + flatFwdY * 30;
-      V_PROBE[2] = state.origin[2] + 4;
-      const wCont1 = collider.pointContents(V_PROBE);
-
-      // Probe 2 (DP2 b15 jitwaterjump): 38u forward, z - 1 -> check air at z + 20
-      V_PROBE2[0] = state.origin[0] + flatFwdX * 38;
-      V_PROBE2[1] = state.origin[1] + flatFwdY * 38;
-      V_PROBE2[2] = state.origin[2] - 1;
-      const wCont2 = collider.pointContents(V_PROBE2);
-
-      let climbable = false;
-      if ((wCont1 & CONTENTS_SOLID) !== 0) {
-        V_PROBE[2] += 16;
-        climbable = collider.pointContents(V_PROBE) === 0;
-      } else if ((wCont2 & CONTENTS_SOLID) !== 0) {
-        V_PROBE2[2] += 21;
-        climbable = collider.pointContents(V_PROBE2) === 0;
-      }
-
-      if (climbable) {
-        state.velocity[0] = flatFwdX * 50;
-        state.velocity[1] = flatFwdY * 50;
-        state.velocity[2] = 350;
-        state.onGround = false;
-        catWaterJumpTime = WATERJUMP_MAX_TIME_SEC;
+    // Hardened Q2 / DP2 jitwaterjump ledge climb:
+    // - Eligible at waist-deep waterLevel === 2 (when not backing away), OR while surface-bobbing /
+    //   jumping at a swimmable water edge (waterLevel === 1 && !onGround with >=12u water depth).
+    // - Sweeps the player hull 14u forward to detect vertical/steep ledges (0°/45°/60°, thin rims,
+    //   and dynamic solids), locates the dry walkable top up to 50u above the water surface across
+    //   3 clearance heights (tunnel-safe, rejects 64u+ walls & PLAYERCLIP fences), and verifies a
+    //   clear climb path before launching cleanly onto the dry lip.
+    let waterJumpEligible = false;
+    if (!onLadder) {
+      if (catWaterLevel === 2) {
+        waterJumpEligible = inForward >= 0;
+      } else if (catWaterLevel === 1 && !state.onGround && (inForward > 0 || inJump)) {
+        V_PROBE[0] = state.origin[0];
+        V_PROBE[1] = state.origin[1];
+        V_PROBE[2] = state.origin[2] - 12;
+        waterJumpEligible = (collider.pointContents(V_PROBE) & MASK_WATER) !== 0;
       }
     }
+
+    if (waterJumpEligible) {
+      V_PROBE[0] = state.origin[0] + flatFwdX * 14;
+      V_PROBE[1] = state.origin[1] + flatFwdY * 14;
+      V_PROBE[2] = state.origin[2];
+      const wallTr = traceWithPlatsInto(
+        collider,
+        PLAYER_MINS,
+        maxs,
+        state.origin,
+        V_PROBE,
+        MASK_PLAYERSOLID,
+        TR_A,
+        activePlats,
+      );
+
+      if (
+        wallTr.hit &&
+        !wallTr.startsolid &&
+        !wallTr.allsolid &&
+        wallTr.planeNormal[2] < PM_MIN_STEP_NORMAL
+      ) {
+        const wallEndX = wallTr.endpos[0];
+        const wallEndY = wallTr.endpos[1];
+        const wallNX = wallTr.planeNormal[0];
+        const wallNY = wallTr.planeNormal[1];
+        const wallHorizLen = Math.hypot(wallNX, wallNY);
+        const normInX = wallHorizLen > 0.01 ? -wallNX / wallHorizLen : flatFwdX;
+        const normInY = wallHorizLen > 0.01 ? -wallNY / wallHorizLen : flatFwdY;
+        const fwdDotIn = flatFwdX * normInX + flatFwdY * normInY;
+
+        if (fwdDotIn > 0.15) {
+          // Locate exact water surface Z via 5-step zero-alloc binary search
+          let wLo = state.origin[2] + PLAYER_MINS[2] + 1;
+          let wHi = state.origin[2] + state.eyeHeight;
+          V_NUDGE[0] = state.origin[0];
+          V_NUDGE[1] = state.origin[1];
+          for (let iter = 0; iter < 5; iter++) {
+            const mid = 0.5 * (wLo + wHi);
+            V_NUDGE[2] = mid;
+            if ((collider.pointContents(V_NUDGE) & MASK_WATER) !== 0) {
+              wLo = mid;
+            } else {
+              wHi = mid;
+            }
+          }
+          const waterSurfaceZ = 0.5 * (wLo + wHi);
+
+          // Step 18u perpendicularly past the ledge face (straddles even thin 8u-12u pool rims!)
+          const lipX = wallEndX + normInX * 18;
+          const lipY = wallEndY + normInY * 18;
+
+          let climbable = false;
+          for (let pass = 0; pass < 3; pass++) {
+            const offset = pass === 0 ? 44 : pass === 1 ? 62 : 76;
+            const probeTopZ = waterSurfaceZ + offset;
+            if (probeTopZ <= state.origin[2] + 6) continue;
+
+            V_PROBE[0] = lipX;
+            V_PROBE[1] = lipY;
+            V_PROBE[2] = probeTopZ;
+            V_PROBE2[0] = lipX;
+            V_PROBE2[1] = lipY;
+            V_PROBE2[2] = state.origin[2] + 2;
+            const lipDownTr = traceWithPlatsInto(
+              collider,
+              PLAYER_MINS,
+              maxs,
+              V_PROBE,
+              V_PROBE2,
+              MASK_PLAYERSOLID,
+              TR_B,
+              activePlats,
+            );
+            if (lipDownTr.startsolid || lipDownTr.allsolid) continue;
+            if (!lipDownTr.hit || lipDownTr.planeNormal[2] < PM_MIN_STEP_NORMAL) break;
+
+            const ledgeOriginZ = lipDownTr.endpos[2];
+            const ledgeTopZ = ledgeOriginZ + PLAYER_MINS[2];
+            const ledgeAboveWater = ledgeTopZ - waterSurfaceZ;
+            const ledgeRise = ledgeOriginZ - state.origin[2];
+
+            if (
+              ledgeAboveWater >= -2 &&
+              ledgeAboveWater <= 50 &&
+              ledgeRise > 4 &&
+              ledgeRise <= 90
+            ) {
+              // Ensure the detected ledge top is genuinely dry (not submerged)
+              V_NUDGE[0] = lipX;
+              V_NUDGE[1] = lipY;
+              V_NUDGE[2] = ledgeTopZ + 2;
+              if ((collider.pointContents(V_NUDGE) & MASK_WATER) === 0) {
+                // Verify unobstructed upward + horizontal climb clearance (rejects overhangs & PLAYERCLIP fences)
+                V_PROBE[0] = state.origin[0];
+                V_PROBE[1] = state.origin[1];
+                V_PROBE[2] = ledgeOriginZ;
+                const upClearTr = traceWithPlatsInto(
+                  collider,
+                  PLAYER_MINS,
+                  maxs,
+                  state.origin,
+                  V_PROBE,
+                  MASK_PLAYERSOLID,
+                  TR_C,
+                  activePlats,
+                );
+                if (!upClearTr.startsolid && !upClearTr.allsolid && upClearTr.fraction === 1) {
+                  V_PROBE2[0] = lipX;
+                  V_PROBE2[1] = lipY;
+                  V_PROBE2[2] = ledgeOriginZ;
+                  const acrossClearTr = traceWithPlatsInto(
+                    collider,
+                    PLAYER_MINS,
+                    maxs,
+                    V_PROBE,
+                    V_PROBE2,
+                    MASK_PLAYERSOLID,
+                    TR_C,
+                    activePlats,
+                  );
+                  if (
+                    !acrossClearTr.startsolid &&
+                    !acrossClearTr.allsolid &&
+                    acrossClearTr.fraction === 1
+                  ) {
+                    climbable = true;
+                  }
+                }
+              }
+            }
+            break;
+          }
+
+          if (climbable) {
+            // Blend forward look and wall-inward normal so both straight-on and 45°-60° bank exits
+            // carry enough horizontal reach (~75-80 u/s) to step cleanly onto 16u-48u dry lips.
+            const blendX = flatFwdX + normInX;
+            const blendY = flatFwdY + normInY;
+            const blendLen = Math.hypot(blendX, blendY);
+            const launchSpeedXY = 78;
+            if (blendLen > 0.001) {
+              state.velocity[0] = (blendX / blendLen) * launchSpeedXY;
+              state.velocity[1] = (blendY / blendLen) * launchSpeedXY;
+            } else {
+              state.velocity[0] = normInX * launchSpeedXY;
+              state.velocity[1] = normInY * launchSpeedXY;
+            }
+            state.velocity[2] = 350;
+            state.onGround = false;
+            catWaterJumpTime = WATERJUMP_MAX_TIME_SEC;
+          }
+        }
+      }
+    }
+  }
+
+  // Always honor jump release even during waterjump so post-ledge / uber double-jumps are never eaten
+  if (!inJump) {
+    state.jumpHeld = false;
   }
 
   // Tick waterjump lockout timer
@@ -1430,9 +1642,7 @@ export function stepPmove(
     }
   } else {
     // Check jump / water swim-up
-    if (!inJump) {
-      state.jumpHeld = false;
-    } else if (!state.jumpHeld) {
+    if (inJump && !state.jumpHeld) {
       if (catWaterLevel >= 2) {
         state.onGround = false;
         if (state.velocity[2] > -300) {

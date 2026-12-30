@@ -1,10 +1,12 @@
-import { TeamId, Vec3 } from '@dp3/bsp';
+import { MASK_PLAYERSOLID, TeamId, Vec3, createTraceResult } from '@dp3/bsp';
 import {
   BARREL_PROFILES,
   BARREL_RANK,
   MARKER_PROFILES,
   MARKER_RANK,
   MatchWorld,
+  PLAYER_MINS,
+  PLAYER_STAND_MAXS,
   SimPickup,
   SimPlayer,
   normalizeBarrelId,
@@ -180,6 +182,60 @@ const PONG_STRIKER_MIN_ALIGNMENT = 0.40;
 const PONG_SWEEPER_EMERGENCY_ALIGNMENT = 0.25;
 const PONG_STRIKER_MAX_OWN_GOAL_ALIGN = 0.10;
 const PONG_SWEEPER_MAX_OWN_GOAL_ALIGN = -0.15;
+
+// Zero-GC scratch buffers for curved/angled bunker goal validation
+const MODE_TR = createTraceResult();
+const MODE_P0: Vec3 = [0, 0, 0];
+const MODE_P1: Vec3 = [0, 0, 0];
+
+/**
+ * Validates that a raw mode objective goal `(gx, gy, gz)` is clear of solid curved/angled
+ * bunkers, walls, and void edges; if unobstructed and floor-supported, writes it untouched,
+ * otherwise snaps cleanly to the nearest walkable nav node in `myComp` (zero-GC).
+ */
+export function snapModeGoalToClearNavInto(
+  world: MatchWorld,
+  nav: Wave6NavQuery,
+  gx: number,
+  gy: number,
+  gz: number,
+  myComp: number,
+  out: Wave6GoalOutput,
+): boolean {
+  MODE_P0[0] = gx;
+  MODE_P0[1] = gy;
+  MODE_P0[2] = gz + 10;
+  MODE_P1[0] = gx;
+  MODE_P1[1] = gy;
+  MODE_P1[2] = gz - 88;
+  const tr = world.collider.traceBoxInto(
+    PLAYER_MINS,
+    PLAYER_STAND_MAXS,
+    MODE_P0,
+    MODE_P1,
+    MASK_PLAYERSOLID,
+    MODE_TR,
+  );
+  if (!tr.startsolid && !tr.allsolid && tr.hit && tr.planeNormal[2] >= 0.7) {
+    out.goalX = gx;
+    out.goalY = gy;
+    out.goalZ = gz;
+    return false;
+  }
+
+  MODE_P0[2] = gz;
+  const snapIdx = nav.nearestNode(MODE_P0, myComp);
+  if (snapIdx >= 0) {
+    out.goalX = nav.nodeX[snapIdx];
+    out.goalY = nav.nodeY[snapIdx];
+    out.goalZ = nav.nodeZ[snapIdx];
+    return true;
+  }
+  out.goalX = gx;
+  out.goalY = gy;
+  out.goalZ = gz;
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // Mode Detection & Zero-GC Live MatchWorld State Extraction
@@ -493,11 +549,18 @@ function chooseKothGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
   out.repathIntervalMs = ownedByUs ? 920 : 620;
 
   if (role === 'hill_rusher') {
-    // Slight lateral spread inside the ring so teammates don't body-block each other
+    // Slight lateral spread inside the ring so teammates don't body-block each other,
+    // snapping cleanly clear of any curved/angled center bunker sitting inside the hill!
     const spread = ((bot.slot % 3) - 1) * Math.min(44, hillRadius * 0.28);
-    out.goalX = hillX + perpX * spread;
-    out.goalY = hillY + perpY * spread;
-    out.goalZ = hillZ;
+    snapModeGoalToClearNavInto(
+      ctx.world,
+      nav,
+      hillX + perpX * spread,
+      hillY + perpY * spread,
+      hillZ,
+      myComp,
+      out,
+    );
     out.preferredLane = 99;
     return;
   }
@@ -525,10 +588,16 @@ function chooseKothGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
       out.preferredLane = ctx.assignedLane;
       return;
     }
-    // Fallback ring point facing enemy approach
-    out.goalX = hillX + enemyDirX * 220 + perpX * (biasSign * 140);
-    out.goalY = hillY + enemyDirY * 220 + perpY * (biasSign * 140);
-    out.goalZ = hillZ;
+    // Fallback ring point facing enemy approach (snapped clear of curved/angled bunkers!)
+    snapModeGoalToClearNavInto(
+      ctx.world,
+      nav,
+      hillX + enemyDirX * 220 + perpX * (biasSign * 140),
+      hillY + enemyDirY * 220 + perpY * (biasSign * 140),
+      hillZ,
+      myComp,
+      out,
+    );
     out.preferredLane = ctx.assignedLane;
     return;
   }
@@ -566,9 +635,15 @@ function chooseKothGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
     out.goalY = nav.nodeY[flankNode];
     out.goalZ = nav.nodeZ[flankNode];
   } else {
-    out.goalX = hillX + perpX * flankSign * 260;
-    out.goalY = hillY + perpY * flankSign * 260;
-    out.goalZ = hillZ;
+    snapModeGoalToClearNavInto(
+      ctx.world,
+      nav,
+      hillX + perpX * flankSign * 260,
+      hillY + perpY * flankSign * 260,
+      hillZ,
+      myComp,
+      out,
+    );
   }
   out.preferredLane = flankSign > 0 ? 1 : -1;
 }
@@ -737,9 +812,15 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
 
     if (shouldStackBreach) {
       const spread = ((bot.slot % 3) - 1) * Math.min(48, objRadius * 0.3);
-      out.goalX = objX + perpX * spread;
-      out.goalY = objY + perpY * spread;
-      out.goalZ = objZ;
+      snapModeGoalToClearNavInto(
+        ctx.world,
+        nav,
+        objX + perpX * spread,
+        objY + perpY * spread,
+        objZ,
+        myComp,
+        out,
+      );
       out.preferredLane = distToObj < 520 ? 99 : teamOrd === 0 ? 0 : (bot.slot & 1) === 0 ? 1 : -1;
     } else {
       // Secondary attacker pinches fortress from opposite wing before collapsing onto breach!
@@ -760,9 +841,15 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
         out.goalY = nav.nodeY[flankIdx];
         out.goalZ = nav.nodeZ[flankIdx];
       } else {
-        out.goalX = objX + perpX * flankSign * 240;
-        out.goalY = objY + perpY * flankSign * 240;
-        out.goalZ = objZ;
+        snapModeGoalToClearNavInto(
+          ctx.world,
+          nav,
+          objX + perpX * flankSign * 240,
+          objY + perpY * flankSign * 240,
+          objZ,
+          myComp,
+          out,
+        );
       }
       out.preferredLane = flankSign > 0 ? 1 : -1;
     }
@@ -838,9 +925,15 @@ function chooseSiegeGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void 
     out.goalY = nav.nodeY[defIdx];
     out.goalZ = nav.nodeZ[defIdx];
   } else {
-    out.goalX = objX + watchX * 220 + watchPerpX * (angleOffset * 160);
-    out.goalY = objY + watchY * 220 + watchPerpY * (angleOffset * 160);
-    out.goalZ = objZ;
+    snapModeGoalToClearNavInto(
+      ctx.world,
+      nav,
+      objX + watchX * 220 + watchPerpX * (angleOffset * 160),
+      objY + watchY * 220 + watchPerpY * (angleOffset * 160),
+      objZ,
+      myComp,
+      out,
+    );
   }
   out.preferredLane = 99;
 }
@@ -865,9 +958,11 @@ function choosePongGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
 
   const ownGoal = resolvePongTeamGoal(team, modeState, teamBaseCenters, nav.teamAnchors);
   const enemyGoal = resolvePongEnemyGoal(team, modeState, teamBaseCenters, nav.teamAnchors);
+  const myNode = nav.nearestNode(bot.pmove.origin);
+  const myComp = myNode >= 0 ? nav.componentId[myNode] : nav.mainComponent;
 
   out.preferredLane = 99;
-  out.repathIntervalMs = 380;
+  out.repathIntervalMs = nav.nodeX.length > 700 ? 520 : 380;
 
   if (isDesignatedSweeper) {
     // SWEEPER / GOALIE: patrol between pongOrigin and ownGoal to intercept & blast incoming pushes!
@@ -880,9 +975,15 @@ function choosePongGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
 
     // Stay goal-side of the orb (at least 110u behind orb toward ownGoal, clamped 150-380u out of net)
     const desiredFromGoal = Math.min(380, Math.max(120, gToOrbLen - 135));
-    out.goalX = ownGoal[0] + dirX * desiredFromGoal;
-    out.goalY = ownGoal[1] + dirY * desiredFromGoal;
-    out.goalZ = ownGoal[2];
+    snapModeGoalToClearNavInto(
+      ctx.world,
+      nav,
+      ownGoal[0] + dirX * desiredFromGoal,
+      ownGoal[1] + dirY * desiredFromGoal,
+      ownGoal[2],
+      myComp,
+      out,
+    );
     return;
   }
 
@@ -905,18 +1006,33 @@ function choosePongGoalInto(ctx: Wave6GoalContext, out: Wave6GoalOutput): void {
   if (aheadOfOrb > -20 && Math.abs(lateralFromOrb) < 120) {
     const wrapSign =
       Math.abs(lateralFromOrb) > 12 ? (lateralFromOrb >= 0 ? 1 : -1) : (bot.slot & 1) === 0 ? 1 : -1;
-    out.goalX = predX - driveX * 65 + perpX * (wrapSign * 145);
-    out.goalY = predY - driveY * 65 + perpY * (wrapSign * 145);
-    out.goalZ = orbZ;
+    const wx1 = predX - driveX * 65 + perpX * (wrapSign * 145);
+    const wy1 = predY - driveY * 65 + perpY * (wrapSign * 145);
+    if (snapModeGoalToClearNavInto(ctx.world, nav, wx1, wy1, orbZ, myComp, out)) {
+      // Preferred wrap flank hit a side bunker/wall -> pivot cleanly to the open opposite side!
+      const wx2 = predX - driveX * 65 - perpX * (wrapSign * 145);
+      const wy2 = predY - driveY * 65 - perpY * (wrapSign * 145);
+      if (snapModeGoalToClearNavInto(ctx.world, nav, wx2, wy2, orbZ, myComp, out)) {
+        // Both sides tight -> keep primary snapped nav point
+        snapModeGoalToClearNavInto(ctx.world, nav, wx1, wy1, orbZ, myComp, out);
+      }
+    }
     return;
   }
 
-  // Spread multiple strikers slightly across the behind-orb fan so they don't collide!
+  // Spread multiple strikers slightly across the behind-orb fan so they don't collide,
+  // snapping clear of any curved/angled center bunker!
   const fanSlot = (teamOrd % 3) - 1;
   const lateralOffset = fanSlot * 54;
-  out.goalX = predX - driveX * 140 + perpX * lateralOffset;
-  out.goalY = predY - driveY * 140 + perpY * lateralOffset;
-  out.goalZ = orbZ;
+  snapModeGoalToClearNavInto(
+    ctx.world,
+    nav,
+    predX - driveX * 140 + perpX * lateralOffset,
+    predY - driveY * 140 + perpY * lateralOffset,
+    orbZ,
+    myComp,
+    out,
+  );
 }
 
 /**

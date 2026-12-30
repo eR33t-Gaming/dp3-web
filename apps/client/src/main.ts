@@ -50,6 +50,7 @@ import {
   getTeamColor,
   getTeamScore,
   isGameMode,
+  isPickupAvailable,
   normalizeRoomSettings,
   stepPaintballInPlace,
   stepPaintballInto,
@@ -101,7 +102,7 @@ import { formatKeyLabel } from './console/keybindStore.js';
 import type { PracticeHudController } from './practice/practiceHud.js';
 import type { PracticeSessionController } from './practice/practiceMode.js';
 import { DemoRecorder } from './replay/demoRecorder.js';
-import type { DemoStudioHandle, ReplayPovMode } from './replay/index.js';
+import type { DemoAudioBridge, DemoStudioHandle, ReplayPovMode } from './replay/index.js';
 import { KillcamController, type KillcamFrameState } from './replay/killcamController.js';
 import {
   ChatHudController,
@@ -112,6 +113,7 @@ import {
   LobbyMenuController,
   MapBrowserController,
   MobileViewerController,
+  ReconnectBannerController,
   ScoreboardHudController,
   ScrimPanelController,
   SpectatorBroadcastHudController,
@@ -212,6 +214,7 @@ import {
 } from './visuals/teamPalette.js';
 import { WorldEntitiesVfxSystem } from './visuals/worldEntitiesVfx.js';
 import { WorldPickupsSystem } from './visuals/worldPickups.js';
+import { ContactShadowPool } from './visuals/contactShadows.js';
 import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
 import './style.css';
 
@@ -314,9 +317,12 @@ function isAnodizedFinishId(value: unknown): value is AnodizedFinishId {
 }
 
 function formatMapLabel(mapName: string): string {
-  const low = mapName.trim().toLowerCase();
+  const trimmed = mapName.trim();
+  if (!trimmed) return 'PBCup';
+  const low = trimmed.toLowerCase();
   if (low === 'pbcup') return 'PBCup';
-  return mapName.trim() || 'PBCup';
+  if (low === 'builtin_speedball') return 'Speedball';
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 function formatBarrelDisplay(barrel: string): string {
@@ -362,7 +368,10 @@ const TMP_SPEC_CAM_Q2: Vec3 = [0, 0, 0];
 const TMP_SPEC_LOOK_Q2: Vec3 = [0, 0, 0];
 const TMP_REMOTE_POSE: RemoteInterpPose = createRemoteInterpPose();
 const TMP_TRACE = createTraceResult();
-const SHADOW_POS_BUF = new Float32Array(24 * 3);
+const TMP_SHADOW_ORIGIN_Q2: Vec3 = [0, 0, 0];
+const TMP_SHADOW_START_Q2: Vec3 = [0, 0, 0];
+const TMP_SHADOW_END_Q2: Vec3 = [0, 0, 0];
+const TMP_SHADOW_TRACE = createTraceResult();
 
 class Dp3WebApp {
   private readonly canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -378,6 +387,7 @@ class Dp3WebApp {
   private readonly pickups = new WorldPickupsSystem();
   private readonly droppedGear = new DroppedGearVfxSystem();
   private readonly worldEntities = new WorldEntitiesVfxSystem();
+  private readonly contactShadows: ContactShadowPool;
   private readonly sound = new SoundEngine();
   private readonly fpRig: FirstPersonMarkerRig;
   private armoryBench: ArmoryBenchController | null = null;
@@ -389,6 +399,7 @@ class Dp3WebApp {
   private readonly chatHud: ChatHudController;
   private readonly scoreboardHud: ScoreboardHudController;
   private readonly dp2Hud = new Dp2HudWidgets();
+  private readonly reconnectBanner: ReconnectBannerController;
   private pendingDemoDeepLinkSearch: string | null = null;
   private pendingDemoDeepLinkFilename: string | null = null;
   private pendingScrimDeepLink: ScrimDeepLink | null = null;
@@ -483,6 +494,10 @@ class Dp3WebApp {
   private readonly demoRecorder = new DemoRecorder();
   private demoStudio: DemoStudioHandle | null = null;
   private demoStudioPromise: Promise<DemoStudioHandle> | null = null;
+  private demoAudio: DemoAudioBridge | null = null;
+  private activeReplayMapName = '';
+  private pickupFloorZCache = new Float32Array(0);
+  private readonly dropFloorZCache = new Map<number, number>();
   private lastDemoBytes: Uint8Array | null = null;
   private studioToastEl: HTMLElement | null = null;
   private studioToastTimer: number | null = null;
@@ -845,6 +860,7 @@ class Dp3WebApp {
     this.engine.scene.add(this.vfx.group);
     this.engine.scene.add(this.pickups.group);
     this.engine.scene.add(this.droppedGear.group);
+    this.contactShadows = new ContactShadowPool({ capacity: 64, parent: this.engine.scene });
     this.engine.attachWorldEntities(this.worldEntities);
     this.gamemodeVfx = new GamemodeVfxController(this.engine.scene);
     this.atmosphere = new AtmosphereController(this.engine.scene);
@@ -902,6 +918,15 @@ class Dp3WebApp {
     this.objectiveHud.mount(this.hudEl);
     this.captureStudio.mount(document.body);
     this.dp2Hud.mount(this.hudEl);
+    this.reconnectBanner = new ReconnectBannerController({
+      onLeaveMatch: () => {
+        this.returnToLobbyFromDisconnect(false);
+      },
+      onReturnToLobby: () => {
+        this.returnToLobbyFromDisconnect(false);
+      },
+    });
+    this.reconnectBanner.mount(document.body);
 
     this.lobbyMenu = new LobbyMenuController({
       onTabChange: (tab) => {
@@ -1175,6 +1200,8 @@ class Dp3WebApp {
         this.userDisconnected = true;
         this.lastSession = null;
         this.pendingAutoRejoin = false;
+        this.net.cancelReconnect();
+        this.reconnectBanner.hide();
         this.net.leaveRoom();
         this.loadingBarrier.cancelActive();
         this.joinedRoomId = null;
@@ -1182,6 +1209,7 @@ class Dp3WebApp {
         this.latestSnap = null;
         this.activeScrimState = null;
         this.clearRemoteRigs();
+        this.contactShadows.clear();
         this.chatHud.clear();
         this.dp2Hud.reset();
         this.scoreboardHud.resetDirty();
@@ -1371,8 +1399,7 @@ class Dp3WebApp {
       onOpen: () => {
         if (this.pendingAutoRejoin && this.lastSession && !this.userDisconnected) {
           const prev = this.lastSession;
-          this.pendingAutoRejoin = false;
-          this.showStudioToast('RECONNECTED — REJOINING MATCH...', 2200);
+          this.statusLine.textContent = 'Connection Restored · Rejoining match...';
           this.net.send({
             type: 'join',
             name: prev.name,
@@ -1394,19 +1421,50 @@ class Dp3WebApp {
       },
       onClose: () => {
         const hadRoom = Boolean(this.joinedRoomId);
+        const shouldAutoRejoin =
+          (hadRoom || this.pendingAutoRejoin) && !this.userDisconnected && Boolean(this.lastSession);
         this.sendNeutralSuspendInput();
         this.clearRemoteRigs();
+        this.contactShadows.clear();
         this.killcam.notifyMapSwitch();
         this.spectatorBroadcastHud.renderKillcam(null);
-        this.pendingAutoRejoin = hadRoom && !this.userDisconnected && Boolean(this.lastSession);
+        this.pendingAutoRejoin = shouldAutoRejoin;
         this.joinedRoomId = null;
         this.playerId = null;
         this.latestSnap = null;
         this.activeScrimState = null;
         this.scrimPanel.update(null);
         this.scrimPanel.updateBanner(null);
-        this.statusLine.textContent = 'Disconnected from server — reconnecting...';
-        window.setTimeout(() => this.net.connect(), 1500);
+        this.statusLine.textContent = shouldAutoRejoin
+          ? 'Connection Lost · Reconnecting...'
+          : 'Disconnected from server · Reconnecting...';
+      },
+      onReconnecting: (attempt, maxAttempts) => {
+        if (
+          this.pendingAutoRejoin &&
+          this.lastSession &&
+          !this.userDisconnected &&
+          !this.practiceActive &&
+          !this.isDemoReplaying()
+        ) {
+          this.inputState.resetAll();
+          this.reconnectBanner.showReconnecting(attempt, maxAttempts, true);
+        }
+        this.statusLine.textContent = `Connection Lost · Reconnecting (${attempt}/${maxAttempts})...`;
+      },
+      onReconnected: () => {
+        const phase = this.reconnectBanner.getPhase();
+        if (phase === 'reconnecting' || phase === 'exhausted') {
+          this.reconnectBanner.showReconnected(performance.now());
+        }
+        this.statusLine.textContent = 'Connected · Back in Match';
+      },
+      onReconnectExhausted: () => {
+        if (this.pendingAutoRejoin || Boolean(this.joinedRoomId) || this.reconnectBanner.isVisible()) {
+          this.returnToLobbyFromDisconnect(true);
+        } else {
+          this.statusLine.textContent = 'Connection Lost · Click Play Now to reconnect.';
+        }
       },
       onChat: (event) => {
         this.chatHud.pushProtocolMessage(event);
@@ -1664,7 +1722,54 @@ class Dp3WebApp {
     }
   }
 
+  private returnToLobbyFromDisconnect(showExhaustedToast = false): void {
+    this.userDisconnected = true;
+    this.pendingAutoRejoin = false;
+    this.lastSession = null;
+    this.joinedRoomId = null;
+    this.playerId = null;
+    this.latestSnap = null;
+    this.activeScrimState = null;
+    this.sendNeutralSuspendInput();
+    this.net.disconnect();
+    this.reconnectBanner.hide();
+    this.loadingBarrier.cancelActive();
+    this.clearRemoteRigs();
+    this.contactShadows.clear();
+    this.killcam.notifyMapSwitch();
+    this.spectatorBroadcastHud.renderKillcam(null);
+    this.spectatorBroadcastHud.update(null);
+    this.gamemodeHud.update(null);
+    this.gamemodeVfx.clear();
+    this.broadcastCasterClean = false;
+    this.broadcastAutoDirector = false;
+    this.broadcastJumpTargetId = null;
+    this.lastSlotHighlightMarker = null;
+    this.chatHud.clear();
+    this.dp2Hud.reset();
+    this.scoreboardHud.resetDirty();
+    this.scrimPanel.update(null);
+    this.scrimPanel.updateBanner(null);
+    this.engine.clearIntermissionCamera();
+    this.lobbyMenu.setInMatch(false);
+    if (this.pointerLocked) {
+      this.suppressLobbyOnPointerUnlock = true;
+      document.exitPointerLock?.();
+    }
+    this.lobbyEl.classList.remove('hidden');
+    this.hudEl.classList.add('hidden');
+    this.playBtn.textContent = 'Play Now';
+    this.statusLine.textContent = 'Connection Lost · Returned to Lobby';
+    this.renderRoomsListIfDirty();
+    if (showExhaustedToast) {
+      this.showStudioToast('Connection Lost · Returned to Lobby', 3200);
+    }
+  }
+
   private disposeWave6Subsystems(): void {
+    this.net.disconnect();
+    this.reconnectBanner.dispose();
+    this.contactShadows.dispose();
     this.gamemodeVfx.dispose();
     this.atmosphere.dispose();
     this.mapSoundscape.dispose();
@@ -1682,6 +1787,8 @@ class Dp3WebApp {
     this.practiceVfx?.dispose();
     this.practiceHud?.destroy();
     this.armoryBench?.dispose?.();
+    this.demoAudio?.reset();
+    this.demoAudio = null;
     this.demoStudio?.dispose();
   }
 
@@ -1790,12 +1897,17 @@ class Dp3WebApp {
   private async ensureDemoStudio(): Promise<DemoStudioHandle> {
     if (this.demoStudio) return this.demoStudio;
     if (!this.demoStudioPromise) {
-      this.demoStudioPromise = import('./replay/index.js').then(({ createDemoStudio }) => {
+      this.demoStudioPromise = import('./replay/index.js').then(({ DemoAudioBridge, createDemoStudio }) => {
+        const demoAudio = new DemoAudioBridge(this.sound);
+        this.demoAudio = demoAudio;
         const studio = createDemoStudio(
           {
             onReplayStart: (header) => {
+              demoAudio.reset();
+              this.reconnectBanner.hide();
               this.sendNeutralSuspendInput();
               this.clearRemoteRigs();
+              this.contactShadows.clear();
               for (const fg of this.flagMeshes.values()) fg.visible = false;
               this.killcam.notifyMapSwitch();
               this.spectatorBroadcastHud.renderKillcam(null);
@@ -1812,7 +1924,13 @@ class Dp3WebApp {
               this.activeReplayTitle = formatDemoDisplayTitle(
                 header.sourceFilename || header.mapName || 'Classic Demo',
               );
+              const replayMap = header.mapName || this.loadedMapName || 'pbcup';
+              this.activeReplayMapName = replayMap;
               this.roomChip.textContent = `Replay · ${this.activeReplayTitle}`;
+              this.mapChip.textContent = `${formatMapLabel(replayMap)} · Replay`;
+              if (header.mapName) {
+                this.sound.setMapAmbience(header.mapName);
+              }
               this.lobbyEl.classList.add('hidden');
               this.hudEl.classList.remove('hidden');
               this.elimOverlay.classList.add('hidden');
@@ -1832,12 +1950,15 @@ class Dp3WebApp {
               }
             },
             onReplayStop: () => {
+              demoAudio.reset();
               this.replayFreeCamInitialized = false;
               this.replayDragLooking = false;
               this.activeReplayTitle = '';
+              this.activeReplayMapName = '';
               this.lastHudDigest = '';
               this.dp2Hud.setReplayBarActive(false);
               this.clearRemoteRigs();
+              this.contactShadows.clear();
               for (const fg of this.flagMeshes.values()) fg.visible = false;
               this.droppedGear.syncDrops(null, 0);
               this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
@@ -2086,6 +2207,9 @@ class Dp3WebApp {
     this.sendNeutralSuspendInput();
 
     // Cleanly leave any live MP session before spinning up local 0ms MatchWorld
+    this.net.cancelReconnect();
+    this.reconnectBanner.hide();
+    this.contactShadows.clear();
     if (this.joinedRoomId) {
       this.userDisconnected = true;
       this.lastSession = null;
@@ -2141,6 +2265,7 @@ class Dp3WebApp {
     this.spectateBannerEl.classList.add('hidden');
     this.engine.clearIntermissionCamera();
     this.clearLocalPredictedBalls();
+    this.contactShadows.clear();
     this.vfx.clearSplats();
     this.visor.clear();
     this.combatFeedback.clearAll();
@@ -2238,6 +2363,7 @@ class Dp3WebApp {
     this.practiceVfx?.clear();
     this.practiceVfx?.setEnabled(false);
     this.clearLocalPredictedBalls();
+    this.contactShadows.clear();
     this.vfx.clearSplats();
     this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
     this.pickupDiffTracker.reset();
@@ -2645,9 +2771,18 @@ class Dp3WebApp {
 
   private async launchServerDemo(demo: DemoCatalogEntry): Promise<void> {
     if (this.practiceActive) this.exitSoloPractice(false);
+    this.reconnectBanner.hide();
+    if (!this.joinedRoomId) {
+      this.pendingAutoRejoin = false;
+      this.net.cancelReconnect();
+    }
     this.sound.unlock();
     const label = formatDemoDisplayTitle(demo.name || demo.filename);
     const mapHint = demo.mapName ? ` · ${demo.mapName}` : '';
+    if (demo.mapName) {
+      this.activeReplayMapName = demo.mapName;
+      this.mapChip.textContent = `${formatMapLabel(demo.mapName)} · Replay`;
+    }
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
     this.showStudioToast(`Loading ${label}${mapHint}...`, 4000);
@@ -2663,6 +2798,8 @@ class Dp3WebApp {
       this.roomChip.textContent = `Replay · ${label}`;
       const targetMap = header.mapName || demo.mapName;
       if (targetMap) {
+        this.activeReplayMapName = targetMap;
+        this.mapChip.textContent = `${formatMapLabel(targetMap)} · Replay`;
         const cat = this.catalog.find((m) => m.name === targetMap);
         const source = cat?.source ?? (targetMap === 'builtin_speedball' ? 'builtin' : 'bsp');
         await this.ensureMapLoaded(targetMap, source, {
@@ -2670,7 +2807,9 @@ class Dp3WebApp {
           isDemo: true,
           demoName: label,
         });
+        this.mapChip.textContent = `${formatMapLabel(targetMap)} · Replay`;
       }
+      this.demoAudio?.notifySeek();
       studio.player.play();
       studio.ui.syncFromPlayer();
       this.showStudioToast(`Watching ${label}${targetMap ? ` · ${targetMap}` : ''}`, 2400);
@@ -2687,6 +2826,11 @@ class Dp3WebApp {
 
   private async launchDemoFile(file: File): Promise<void> {
     if (this.practiceActive) this.exitSoloPractice(false);
+    this.reconnectBanner.hide();
+    if (!this.joinedRoomId) {
+      this.pendingAutoRejoin = false;
+      this.net.cancelReconnect();
+    }
     this.sound.unlock();
     const label = formatDemoDisplayTitle(file.name);
     this.lobbyEl.classList.add('hidden');
@@ -2701,6 +2845,8 @@ class Dp3WebApp {
         skipWarmup: true,
       });
       if (header.mapName) {
+        this.activeReplayMapName = header.mapName;
+        this.mapChip.textContent = `${formatMapLabel(header.mapName)} · Replay`;
         const cat = this.catalog.find((m) => m.name === header.mapName);
         const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
         await this.ensureMapLoaded(header.mapName, source, {
@@ -2708,7 +2854,9 @@ class Dp3WebApp {
           isDemo: true,
           demoName: label,
         });
+        this.mapChip.textContent = `${formatMapLabel(header.mapName)} · Replay`;
       }
+      this.demoAudio?.notifySeek();
       studio.player.play();
       studio.ui.syncFromPlayer();
       this.showStudioToast(`Watching ${label}`, 2400);
@@ -2724,6 +2872,11 @@ class Dp3WebApp {
   }
 
   private async launchDemoDeepLink(search: string, filenameHint: string): Promise<void> {
+    this.reconnectBanner.hide();
+    if (!this.joinedRoomId) {
+      this.pendingAutoRejoin = false;
+      this.net.cancelReconnect();
+    }
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
     const cleanLabel = formatDemoDisplayTitle(filenameHint);
@@ -2743,6 +2896,8 @@ class Dp3WebApp {
       this.activeReplayTitle = cleanLabel;
       this.roomChip.textContent = `Replay · ${cleanLabel}`;
       if (header.mapName) {
+        this.activeReplayMapName = header.mapName;
+        this.mapChip.textContent = `${formatMapLabel(header.mapName)} · Replay`;
         const cat = this.catalog.find((m) => m.name === header.mapName);
         const source = cat?.source ?? (header.mapName === 'builtin_speedball' ? 'builtin' : 'bsp');
         await this.ensureMapLoaded(header.mapName, source, {
@@ -2750,7 +2905,9 @@ class Dp3WebApp {
           isDemo: true,
           demoName: cleanLabel,
         });
+        this.mapChip.textContent = `${formatMapLabel(header.mapName)} · Replay`;
       }
+      this.demoAudio?.notifySeek();
       studio.player.play();
       studio.ui.syncFromPlayer();
       this.showStudioToast(
@@ -3321,7 +3478,7 @@ class Dp3WebApp {
     }
   }
 
-  private placeWorldFlagMesh(mesh: THREE.Group, fl: WorldSnapshot['flags'][number]): void {
+  private getFlagFloorZQ2(fl: WorldSnapshot['flags'][number]): number {
     const qx = fl.origin[0];
     const qy = fl.origin[1];
     const qz = fl.origin[2];
@@ -3346,6 +3503,99 @@ class Dp3WebApp {
         this.flagFloorZCache.set(cacheKey, groundedZ);
       }
     }
+    return groundedZ;
+  }
+
+  private resolveActorFloorZQ2(qx: number, qy: number, feetZ: number, onGround: boolean): number {
+    if (onGround || !this.currentCollider) return feetZ;
+    TMP_SHADOW_START_Q2[0] = qx;
+    TMP_SHADOW_START_Q2[1] = qy;
+    TMP_SHADOW_START_Q2[2] = feetZ + 4;
+    TMP_SHADOW_END_Q2[0] = qx;
+    TMP_SHADOW_END_Q2[1] = qy;
+    TMP_SHADOW_END_Q2[2] = feetZ - 104;
+    const tr = this.currentCollider.traceRayInto(
+      TMP_SHADOW_START_Q2,
+      TMP_SHADOW_END_Q2,
+      MASK_SHOT,
+      TMP_SHADOW_TRACE,
+    );
+    if (tr.hit && !tr.startsolid) {
+      return tr.endpos[2];
+    }
+    return feetZ - 128;
+  }
+
+  private pushWorldPropContactShadows(snap: WorldSnapshot | null): void {
+    if (snap) {
+      // Uncarried world flags (cached static/dropped floor Z -> 0 raycasts steady-state!)
+      const flags = snap.flags;
+      for (let i = 0; i < flags.length; i++) {
+        const fl = flags[i];
+        if (fl.state === 'carried') continue;
+        const floorZ = this.getFlagFloorZQ2(fl);
+        TMP_SHADOW_ORIGIN_Q2[0] = fl.origin[0];
+        TMP_SHADOW_ORIGIN_Q2[1] = fl.origin[1];
+        TMP_SHADOW_ORIGIN_Q2[2] = floorZ;
+        this.contactShadows.pushShadowQ2(TMP_SHADOW_ORIGIN_Q2, floorZ, 0.34, 0.72);
+      }
+
+      // Dropped gear items (grounded cache -> 0 raycasts for resting gear)
+      const drops = snap.droppedItems;
+      if (drops && drops.length > 0) {
+        if (this.dropFloorZCache.size > 128) {
+          this.dropFloorZCache.clear();
+        }
+        for (let i = 0; i < drops.length; i++) {
+          const item = drops[i];
+          let floorZ: number;
+          if (item.grounded) {
+            const cached = this.dropFloorZCache.get(item.id);
+            if (cached !== undefined) {
+              floorZ = cached;
+            } else {
+              floorZ = this.currentMap
+                ? resolveBspFloorZQ2(
+                    this.currentMap,
+                    item.origin[0],
+                    item.origin[1],
+                    item.origin[2] + 8,
+                    item.origin[2] - 48,
+                    item.origin[2],
+                  )
+                : item.origin[2];
+              this.dropFloorZCache.set(item.id, floorZ);
+            }
+          } else {
+            floorZ = this.resolveActorFloorZQ2(item.origin[0], item.origin[1], item.origin[2], false);
+          }
+          this.contactShadows.pushShadowQ2(item.origin, floorZ, 0.24, 0.62);
+        }
+      }
+    }
+
+    // Active map pickups (precomputed floor Z cache -> 0 raycasts & 0 allocs!)
+    const pickups = this.currentMap?.pickups;
+    if (pickups && pickups.length > 0 && this.pickupFloorZCache.length === pickups.length) {
+      const mask = snap?.pickupMask;
+      for (let i = 0; i < pickups.length; i++) {
+        if (mask && !isPickupAvailable(mask, i)) continue;
+        const p = pickups[i];
+        const floorZ = this.pickupFloorZCache[i];
+        TMP_SHADOW_ORIGIN_Q2[0] = p.origin[0];
+        TMP_SHADOW_ORIGIN_Q2[1] = p.origin[1];
+        TMP_SHADOW_ORIGIN_Q2[2] = floorZ;
+        if (!this.contactShadows.pushShadowQ2(TMP_SHADOW_ORIGIN_Q2, floorZ, 0.26, 0.58)) {
+          break;
+        }
+      }
+    }
+  }
+
+  private placeWorldFlagMesh(mesh: THREE.Group, fl: WorldSnapshot['flags'][number]): void {
+    const qx = fl.origin[0];
+    const qy = fl.origin[1];
+    const groundedZ = this.getFlagFloorZQ2(fl);
     mesh.position.set(qx * Q2_TO_M, groundedZ * Q2_TO_M, -qy * Q2_TO_M);
   }
 
@@ -3985,6 +4235,10 @@ class Dp3WebApp {
       saveSettings(this.settings);
     }
     this.userDisconnected = false;
+    this.reconnectBanner.hide();
+    if (!this.net.isConnected()) {
+      this.net.connect();
+    }
     const chosenMap = mapName ?? this.mapSelect.value;
     const chosenMode = mode ?? this.selectedMode;
     this.setSelectedMode(chosenMode);
@@ -4982,6 +5236,16 @@ class Dp3WebApp {
       }
     });
 
+    window.addEventListener(
+      'pointerdown',
+      () => {
+        if (this.isDemoReplaying()) {
+          this.sound.unlock();
+        }
+      },
+      { passive: true },
+    );
+
     this.canvas.addEventListener('mousedown', (e) => {
       if (
         this.controlsPanel.isCapturing() ||
@@ -4992,6 +5256,7 @@ class Dp3WebApp {
         return;
       }
       if (this.demoStudio?.isReplaying()) {
+        this.sound.unlock();
         if (e.button === 0 && this.demoStudio.player.getState().povMode === 'free') {
           this.replayDragLooking = true;
         }
@@ -5167,6 +5432,7 @@ class Dp3WebApp {
         return;
       }
       if (this.isDemoReplaying()) {
+        this.sound.unlock();
         this.keys.add(e.code);
         return;
       }
@@ -5492,9 +5758,24 @@ class Dp3WebApp {
             this.platTracks.length = 0;
             this.interpPlats.length = 0;
             this.vfx.clearSplats();
+            this.contactShadows.clear();
             for (const fg of this.flagMeshes.values()) this.engine.scene.remove(fg);
             this.flagMeshes.clear();
             this.flagFloorZCache.clear();
+            this.dropFloorZCache.clear();
+            const mapPickups = parsedMap.pickups;
+            this.pickupFloorZCache = new Float32Array(mapPickups.length);
+            for (let pi = 0; pi < mapPickups.length; pi++) {
+              const p = mapPickups[pi];
+              this.pickupFloorZCache[pi] = resolveBspFloorZQ2(
+                parsedMap,
+                p.origin[0],
+                p.origin[1],
+                p.origin[2] + 8,
+                p.origin[2] - 72,
+                p.origin[2],
+              );
+            }
 
             this.assetLoader.setRetailTextures(assets?.retailTextures);
             built = buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
@@ -6485,7 +6766,16 @@ class Dp3WebApp {
     const mapLabel = this.latestSnap?.mapName || this.loadedMapName || 'pbcup';
 
     this.perfChip.textContent = formatPerfChipText(this.engine.backendLabel, fps, onePctLow, p99Ms, nativeHz);
-    this.mapChip.textContent = `${formatMapLabel(mapLabel)} · ${netTag} · ${this.net.netKbps.toFixed(0)}KB/s · ${this.net.rttMs}ms · ${calls}c`;
+    if (this.isDemoReplaying()) {
+      const replayMap =
+        this.demoStudio?.player.getDemo()?.header.mapName ||
+        this.activeReplayMapName ||
+        this.loadedMapName ||
+        'pbcup';
+      this.mapChip.textContent = `${formatMapLabel(replayMap)} · Replay`;
+    } else {
+      this.mapChip.textContent = `${formatMapLabel(mapLabel)} · ${netTag} · ${this.net.netKbps.toFixed(0)}KB/s · ${this.net.rttMs}ms · ${calls}c`;
+    }
     this.frametimeModeEl.textContent = this.getModeTag();
 
     if (
@@ -6550,7 +6840,7 @@ class Dp3WebApp {
         }
       }
 
-      this.dp2Hud.updateFromSnapshot(snap, povPlayer ?? null);
+      this.dp2Hud.updateFromSnapshot(snap, povPlayer ?? null, nowPerfMs);
       if (snap.splats && snap.splats.length > 0) {
         for (let i = 0; i < snap.splats.length; i++) {
           this.vfx.addSplat(snap.splats[i]);
@@ -6726,6 +7016,9 @@ class Dp3WebApp {
           this.replayFreeCamQ2[0] += (fx * fwdInput + rx * rightInput) * step;
           this.replayFreeCamQ2[1] += (fy * fwdInput + ry * rightInput) * step;
           this.replayFreeCamQ2[2] += (fz * fwdInput + upInput) * step;
+          this.lastCameraQ2[0] = this.replayFreeCamQ2[0];
+          this.lastCameraQ2[1] = this.replayFreeCamQ2[1];
+          this.lastCameraQ2[2] = this.replayFreeCamQ2[2];
           q2ToThreeInto(this.replayFreeCamQ2, TMP_CAM);
           TMP_FWD.set(fx, fz, -fy);
           TMP_LOOK.copy(TMP_CAM).add(TMP_FWD);
@@ -6742,6 +7035,9 @@ class Dp3WebApp {
             TMP_CAM,
             TMP_LOOK,
           );
+          this.lastCameraQ2[0] = TMP_CAM.x / Q2_TO_M;
+          this.lastCameraQ2[1] = -TMP_CAM.z / Q2_TO_M;
+          this.lastCameraQ2[2] = TMP_CAM.y / Q2_TO_M;
           this.engine.camera.up.set(0, 1, 0);
           this.engine.camera.position.copy(TMP_CAM);
           this.engine.camera.lookAt(TMP_LOOK);
@@ -6750,9 +7046,20 @@ class Dp3WebApp {
         }
       }
 
-      // Sync replay players into 3P rigs (hiding active 1P POV player)
+      this.demoAudio?.step({
+        snap,
+        currentTimeMs: st.currentTimeMs,
+        playing: st.playing,
+        playbackRate: st.speed,
+        povPlayerId: st.povPlayerId,
+        povMode,
+        markers: studio.player.getDemo()?.header.markers,
+        listenerPosQ2: povMode === 'free' ? this.lastCameraQ2 : undefined,
+      });
+
+      // Sync replay players into 3P rigs (hiding active 1P POV player) & 1-draw-call soft contact shadows
       this.seenRemoteIds.clear();
-      let shadowCount = 0;
+      this.contactShadows.beginFrame();
       for (let i = 0; i < snap.players.length; i++) {
         const p = snap.players[i];
         this.seenRemoteIds.add(p.id);
@@ -6823,13 +7130,12 @@ class Dp3WebApp {
           rem.lastX = p.origin[0];
           rem.lastY = p.origin[1];
           if (p.alive && stepDist > 0.15) rem.stride += dtSec * 11;
-          if (shadowCount < 24) {
-            const so = shadowCount * 3;
-            SHADOW_POS_BUF[so] = TMP_POS.x;
-            SHADOW_POS_BUF[so + 1] = TMP_POS.y;
-            SHADOW_POS_BUF[so + 2] = TMP_POS.z;
-            shadowCount++;
-          }
+          const feetZ = p.origin[2] - 24;
+          TMP_SHADOW_ORIGIN_Q2[0] = p.origin[0];
+          TMP_SHADOW_ORIGIN_Q2[1] = p.origin[1];
+          TMP_SHADOW_ORIGIN_Q2[2] = feetZ;
+          const floorZ = this.resolveActorFloorZQ2(p.origin[0], p.origin[1], feetZ, p.onGround ?? true);
+          this.contactShadows.pushShadowQ2(TMP_SHADOW_ORIGIN_Q2, floorZ, 0.56, 0.92);
           rem.poseVel[0] = p.velocity[0];
           rem.poseVel[1] = p.velocity[1];
           rem.poseVel[2] = p.velocity[2];
@@ -6846,7 +7152,8 @@ class Dp3WebApp {
           this.remotes.delete(id);
         }
       }
-      this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
+      this.pushWorldPropContactShadows(snap);
+      this.contactShadows.endFrame();
 
       this.syncWorldFlagsFromSnapshot(snap, dtSec);
       this.syncFlagBaseStatesFromSnap(snap, povPlayer ?? undefined);
@@ -6871,6 +7178,8 @@ class Dp3WebApp {
     this.vfx.updateParticles(dtSec);
     this.visor.update(dtSec);
     this.combatFeedbackHud.tick(nowPerfMs);
+    this.dp2Hud.tickPreRoundBreakFlash(nowPerfMs);
+    this.reconnectBanner.tick(nowPerfMs);
     this.dp2Console.crosshair.renderIfDirty();
     if (this.renderEngineSafe(nowPerfMs)) {
       this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
@@ -6951,7 +7260,7 @@ class Dp3WebApp {
     }
 
     // Position existing 3P rigs directly from the interpolated Killcam snapshot (hiding killer POV rig)
-    let shadowCount = 0;
+    this.contactShadows.beginFrame();
     for (let i = 0; i < snap.players.length; i++) {
       const p = snap.players[i];
       const rem = this.remotes.get(p.id);
@@ -6966,13 +7275,12 @@ class Dp3WebApp {
       q2ToThreeInto(TMP_Q2, TMP_POS);
       rem.rig.root.position.copy(TMP_POS);
       rem.rig.root.rotation.y = p.yaw - Math.PI / 2;
-      if (shadowCount < 24) {
-        const so = shadowCount * 3;
-        SHADOW_POS_BUF[so] = TMP_POS.x;
-        SHADOW_POS_BUF[so + 1] = TMP_POS.y;
-        SHADOW_POS_BUF[so + 2] = TMP_POS.z;
-        shadowCount++;
-      }
+      const feetZ = p.origin[2] - 24;
+      TMP_SHADOW_ORIGIN_Q2[0] = p.origin[0];
+      TMP_SHADOW_ORIGIN_Q2[1] = p.origin[1];
+      TMP_SHADOW_ORIGIN_Q2[2] = feetZ;
+      const floorZ = this.resolveActorFloorZQ2(p.origin[0], p.origin[1], feetZ, p.onGround ?? true);
+      this.contactShadows.pushShadowQ2(TMP_SHADOW_ORIGIN_Q2, floorZ, 0.56, 0.92);
       rem.poseVel[0] = p.velocity[0];
       rem.poseVel[1] = p.velocity[1];
       rem.poseVel[2] = p.velocity[2];
@@ -6983,7 +7291,8 @@ class Dp3WebApp {
       rem.rig.setPose(p.ducked, rem.stride, p.pitch, null, rem.poseExtra);
     }
 
-    this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
+    this.pushWorldPropContactShadows(snap);
+    this.contactShadows.endFrame();
     this.vfx.updateBalls(snap.projectiles, 0);
     this.vfx.updateParticles(dtSec);
     this.vfx.updateSmokeClouds(snap.smokeClouds, dtSec, this.engine.camera.position);
@@ -7005,6 +7314,8 @@ class Dp3WebApp {
       marker: kcFrame.marker ?? 'autococker',
       hitZone: kcFrame.hitZone,
     });
+    this.dp2Hud.tickPreRoundBreakFlash(nowPerfMs);
+    this.reconnectBanner.tick(nowPerfMs);
     this.dp2Console.crosshair.renderIfDirty();
     if (this.renderEngineSafe(nowPerfMs)) {
       this.captureStudio.captureIfArmed(this.canvas, this.loadedMapName || 'pbcup');
@@ -7732,8 +8043,8 @@ class Dp3WebApp {
       }
     }
 
-    // 2. Adaptive jitter-buffer interpolation for remote players, elim surrender poses, spatial footsteps, & contact shadows
-    let shadowCount = 0;
+    // 2. Adaptive jitter-buffer interpolation for remote players, elim surrender poses, spatial footsteps, & 1-draw-call contact shadows
+    this.contactShadows.beginFrame();
 
     for (const [remId, rem] of this.remotes.entries()) {
       const showElimPose = !rem.alive && !rem.isSpectator && rem.eliminatedPose !== 'none';
@@ -7750,13 +8061,12 @@ class Dp3WebApp {
       q2ToThreeInto(TMP_Q2, TMP_POS);
       rem.rig.root.position.copy(TMP_POS);
 
-      if (visible && shadowCount < 24) {
-        const so = shadowCount * 3;
-        SHADOW_POS_BUF[so] = TMP_POS.x;
-        SHADOW_POS_BUF[so + 1] = TMP_POS.y;
-        SHADOW_POS_BUF[so + 2] = TMP_POS.z;
-        shadowCount++;
-      }
+      const feetZ = iz - 24;
+      TMP_SHADOW_ORIGIN_Q2[0] = ix;
+      TMP_SHADOW_ORIGIN_Q2[1] = iy;
+      TMP_SHADOW_ORIGIN_Q2[2] = feetZ;
+      const floorZ = this.resolveActorFloorZQ2(ix, iy, feetZ, rem.onGround);
+      this.contactShadows.pushShadowQ2(TMP_SHADOW_ORIGIN_Q2, floorZ, 0.56, 0.92);
 
       rem.rig.root.rotation.y = TMP_REMOTE_POSE.yaw - Math.PI / 2;
 
@@ -7791,7 +8101,8 @@ class Dp3WebApp {
       rem.rig.update?.(dtSec);
     }
 
-    this.vfx.updateContactShadows(SHADOW_POS_BUF, shadowCount);
+    this.pushWorldPropContactShadows(this.latestSnap);
+    this.contactShadows.endFrame();
 
     // 3. Sync dynamic func_plat elevators, doors, breakables, dropped gear, flags, pickups, projectiles, smoke clouds, chat, particles, visor & vote HUD
     this.updateInterpolatedPlats(nowPerfMs);
@@ -7903,6 +8214,8 @@ class Dp3WebApp {
 
     this.visor.update(dtSec);
     this.combatFeedbackHud.tick(nowPerfMs);
+    this.dp2Hud.tickPreRoundBreakFlash(nowPerfMs);
+    this.reconnectBanner.tick(nowPerfMs);
     this.dp2Console.crosshair.renderIfDirty();
     this.updateVoteUi(nowPerfMs);
 

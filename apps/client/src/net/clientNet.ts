@@ -23,12 +23,50 @@ import {
   encodeClientPong,
 } from '@dp3/sim';
 
+export const DEFAULT_RECONNECT_BACKOFF_MS: readonly number[] = Object.freeze([
+  600, 1200, 2400, 4000, 5000,
+]);
+
+export const DEFAULT_RECONNECT_JITTER_RATIO = 0.15;
+
+export type NetConnectionState =
+  | 'idle'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'exhausted'
+  | 'disconnected';
+
 export interface NetListeners {
   onOpen(): void;
   onClose(): void;
   onMessage(msg: ServerMessage): void;
   onSnapshot(snap: WorldSnapshot): void;
   onChat?(event: ChatMessageEvent): void;
+  onReconnecting?(attempt: number, maxAttempts: number, nextRetryMs: number): void;
+  onReconnected?(): void;
+  onReconnectExhausted?(): void;
+}
+
+export interface NetReconnectConfig {
+  /** Enable automatic bounded exponential-backoff reconnect on unexpected close (default `true`). */
+  enabled?: boolean;
+  /** Backoff delay ladder in ms per attempt (default `[600, 1200, 2400, 4000, 5000]`). */
+  backoffMs?: readonly number[];
+  /** Maximum reconnect attempts before firing `onReconnectExhausted` (defaults to ladder length = `5`). */
+  maxAttempts?: number;
+  /** Symmetric fractional jitter `±ratio` (default `0.15`; set `0` for deterministic tests). */
+  jitterRatio?: number;
+  /** Optional random source in `[0, 1)` for deterministic jitter testing. */
+  random?: () => number;
+  /** Optional timer hooks for deterministic headless testing. */
+  setTimeoutFn?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeoutFn?: (id: ReturnType<typeof setTimeout>) => void;
+  setIntervalFn?: (cb: () => void, ms: number) => ReturnType<typeof setInterval>;
+  clearIntervalFn?: (id: ReturnType<typeof setInterval>) => void;
+  /** Optional WebSocket URL override or factory for headless Node testing. */
+  url?: string;
+  createWebSocket?: (url: string) => WebSocket;
 }
 
 export interface NetDiagnostics {
@@ -39,21 +77,73 @@ export interface NetDiagnostics {
   snapHz: number;
 }
 
+function getWsOpenState(): number {
+  return typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number' ? WebSocket.OPEN : 1;
+}
+
+function safePerfNow(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
 /**
- * Dual-Mode Zero-GC 64Hz Binary Transport Adapter:
+ * Computes bounded exponential-backoff reconnect delay for 0-based attempt index with optional symmetric jitter.
+ */
+export function computeReconnectDelayMs(
+  attemptIndexZeroBased: number,
+  backoffMs: readonly number[] = DEFAULT_RECONNECT_BACKOFF_MS,
+  jitterRatio = DEFAULT_RECONNECT_JITTER_RATIO,
+  random: () => number = Math.random,
+): number {
+  const ladder = backoffMs.length > 0 ? backoffMs : DEFAULT_RECONNECT_BACKOFF_MS;
+  const idx = Math.max(0, Math.min(ladder.length - 1, Math.floor(attemptIndexZeroBased)));
+  const base = Math.max(0, ladder[idx]);
+  const ratio = Number.isFinite(jitterRatio) ? Math.max(0, Math.min(0.5, jitterRatio)) : 0;
+  if (ratio <= 0 || base <= 0) return Math.round(base);
+  const rawRand = random();
+  const unit = Number.isFinite(rawRand) ? Math.max(0, Math.min(1, rawRand)) : 0.5;
+  const factor = 1 + (unit * 2 - 1) * ratio;
+  return Math.max(1, Math.round(base * factor));
+}
+
+/**
+ * Dual-Mode Zero-GC 64Hz Binary Transport Adapter with Seamless Auto-Reconnect:
  *  - Negotiates `binary: true` on join -> receives full 64Hz ~370B binary snapshots
  *    decoded into ONE reusable WorldSnapshot (0 GC parse spikes!) + dirty-versioned `meta` JSON.
  *  - Sends 20-byte binary `OP_BINARY_INPUT` (including throwGrenade bit 16 & throwSmoke bit 32) and
  *    11-byte binary `OP_BINARY_PING` (syncing live RTT into server `SimPlayer.pingMs`).
  *  - Tracks live RTT, inter-packet jitter (ms) for adaptive interpolation, Net KB/s, and Snap Hz.
- *  - Clean seam for WebTransport (HTTP/3 QUIC datagrams) on TLS `play.er33t.com`.
+ *  - Automatically recovers from brief Wi-Fi blips & EC2 deploy restarts via bounded exponential
+ *    backoff (`600 -> 1200 -> 2400 -> 4000 -> 5000ms`), while explicit `disconnect()` cancels
+ *    all reconnect timers immediately.
  */
 export class Dp3NetClient {
   private ws: WebSocket | null = null;
-  private pingTimer: number | null = null;
-  private warmupPingTimer: number | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private warmupPingTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingJoinMsg: Extract<ClientMessage, { type: 'join' }> | null = null;
   private pendingCreateScrimMsg: Extract<ClientMessage, { type: 'create_scrim' }> | null = null;
+
+  private readonly reconnectEnabled: boolean;
+  private readonly backoffMs: readonly number[];
+  private readonly maxReconnectAttempts: number;
+  private readonly jitterRatio: number;
+  private readonly randomFn: () => number;
+  private readonly setTimeoutFn: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  private readonly clearTimeoutFn: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly setIntervalFn: (cb: () => void, ms: number) => ReturnType<typeof setInterval>;
+  private readonly clearIntervalFn: (id: ReturnType<typeof setInterval>) => void;
+  private readonly explicitUrl?: string;
+  private readonly createWebSocketFn?: (url: string) => WebSocket;
+
+  private connectionState: NetConnectionState = 'idle';
+  private intentionalDisconnect = false;
+  private hasEverOpened = false;
+  private reconnectAttempts = 0;
+  private awaitingRecoveryConfirm = false;
 
   rttMs = 0;
   jitterMs = 2;
@@ -64,9 +154,9 @@ export class Dp3NetClient {
   private latestVoteState: MapVoteState | null = null;
 
   private bytesInWindow = 0;
-  private bwWindowStartMs = performance.now();
+  private bwWindowStartMs = safePerfNow();
   private snapsInWindow = 0;
-  private snapWindowStartMs = performance.now();
+  private snapWindowStartMs = safePerfNow();
   private lastSnapArrivalMs = 0;
 
   private readonly decodeCtx: BinaryDecodeContext = {
@@ -126,7 +216,59 @@ export class Dp3NetClient {
     settings: { ...DEFAULT_ROOM_SETTINGS },
   };
 
-  constructor(private readonly listeners: NetListeners) {}
+  constructor(
+    private readonly listeners: NetListeners,
+    reconnectConfig?: NetReconnectConfig,
+  ) {
+    this.reconnectEnabled = reconnectConfig?.enabled !== false;
+    this.backoffMs =
+      reconnectConfig?.backoffMs && reconnectConfig.backoffMs.length > 0
+        ? Object.freeze([...reconnectConfig.backoffMs])
+        : DEFAULT_RECONNECT_BACKOFF_MS;
+    this.maxReconnectAttempts =
+      typeof reconnectConfig?.maxAttempts === 'number' &&
+      Number.isFinite(reconnectConfig.maxAttempts) &&
+      reconnectConfig.maxAttempts >= 0
+        ? Math.floor(reconnectConfig.maxAttempts)
+        : this.backoffMs.length;
+    this.jitterRatio =
+      typeof reconnectConfig?.jitterRatio === 'number' && Number.isFinite(reconnectConfig.jitterRatio)
+        ? Math.max(0, Math.min(0.5, reconnectConfig.jitterRatio))
+        : DEFAULT_RECONNECT_JITTER_RATIO;
+    this.randomFn = reconnectConfig?.random ?? Math.random;
+    this.setTimeoutFn =
+      reconnectConfig?.setTimeoutFn ??
+      ((cb, ms) =>
+        typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+          ? (window.setTimeout(cb, ms) as unknown as ReturnType<typeof setTimeout>)
+          : setTimeout(cb, ms));
+    this.clearTimeoutFn =
+      reconnectConfig?.clearTimeoutFn ??
+      ((id) => {
+        if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+          window.clearTimeout(id as unknown as number);
+        } else {
+          clearTimeout(id);
+        }
+      });
+    this.setIntervalFn =
+      reconnectConfig?.setIntervalFn ??
+      ((cb, ms) =>
+        typeof window !== 'undefined' && typeof window.setInterval === 'function'
+          ? (window.setInterval(cb, ms) as unknown as ReturnType<typeof setInterval>)
+          : setInterval(cb, ms));
+    this.clearIntervalFn =
+      reconnectConfig?.clearIntervalFn ??
+      ((id) => {
+        if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+          window.clearInterval(id as unknown as number);
+        } else {
+          clearInterval(id);
+        }
+      });
+    this.explicitUrl = reconnectConfig?.url;
+    this.createWebSocketFn = reconnectConfig?.createWebSocket;
+  }
 
   getDiagnostics(): NetDiagnostics {
     return {
@@ -136,6 +278,22 @@ export class Dp3NetClient {
       rttMs: this.rttMs,
       snapHz: this.snapHz,
     };
+  }
+
+  getConnectionState(): NetConnectionState {
+    return this.connectionState;
+  }
+
+  getReconnectAttempts(): number {
+    return this.reconnectAttempts;
+  }
+
+  getMaxReconnectAttempts(): number {
+    return this.maxReconnectAttempts;
+  }
+
+  isReconnecting(): boolean {
+    return this.connectionState === 'reconnecting';
   }
 
   getRoomSettings(): RoomSettings {
@@ -197,7 +355,7 @@ export class Dp3NetClient {
   }
 
   isConnected(): boolean {
-    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    return Boolean(this.ws && this.ws.readyState === getWsOpenState());
   }
 
   createScrim(opts?: { slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }): void {
@@ -232,28 +390,125 @@ export class Dp3NetClient {
     this.send({ type: 'leave_room' });
   }
 
-  private sendPing(): void {
-    const now = performance.now();
-    if (this.binaryActive) {
-      this.sendBinary(encodeBinaryPing(now));
-    } else {
-      this.send({ type: 'ping', clientTimeMs: now });
+  /** Cancels any scheduled reconnect retry timer without altering an open socket. */
+  cancelReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      this.clearTimeoutFn(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.connectionState === 'reconnecting') {
+      this.connectionState = 'disconnected';
+    }
+  }
+
+  /**
+   * Explicitly closes the transport and suppresses automatic reconnect retries.
+   * Safe to call on intentional Leave Match, Exit, or page teardown.
+   */
+  disconnect(): void {
+    this.intentionalDisconnect = true;
+    this.cancelReconnect();
+    this.clearPingTimers();
+    this.pendingJoinMsg = null;
+    this.pendingCreateScrimMsg = null;
+    this.reconnectAttempts = 0;
+    this.awaitingRecoveryConfirm = false;
+    this.binaryActive = false;
+    this.snapHz = 0;
+    this.netKbps = 0;
+    this.latestVoteState = null;
+    this.connectionState = 'disconnected';
+
+    const activeWs = this.ws;
+    this.ws = null;
+    if (activeWs && typeof activeWs.close === 'function') {
+      try {
+        activeWs.close();
+      } catch {
+        // Ignore close errors on already-closing sockets
+      }
     }
   }
 
   connect(): void {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws`;
-    this.ws = new WebSocket(url);
-    this.ws.binaryType = 'arraybuffer';
+    this.intentionalDisconnect = false;
+    this.cancelReconnect();
+    this.reconnectAttempts = 0;
+    this.awaitingRecoveryConfirm = false;
+    this.openSocket(false);
+  }
 
-    this.ws.addEventListener('open', () => {
-      const now = performance.now();
+  private resolveWsUrl(): string {
+    if (this.explicitUrl) return this.explicitUrl;
+    const proto =
+      typeof window !== 'undefined' && window.location?.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host =
+      typeof window !== 'undefined' && window.location?.host
+        ? window.location.host
+        : '127.0.0.1:5173';
+    return `${proto}//${host}/ws`;
+  }
+
+  private clearPingTimers(): void {
+    if (this.pingTimer !== null) {
+      this.clearIntervalFn(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.warmupPingTimer !== null) {
+      this.clearTimeoutFn(this.warmupPingTimer);
+      this.warmupPingTimer = null;
+    }
+  }
+
+  private confirmRecoveredSession(): void {
+    if (this.awaitingRecoveryConfirm) {
+      this.awaitingRecoveryConfirm = false;
+      this.reconnectAttempts = 0;
+      this.listeners.onReconnected?.();
+    } else if (this.reconnectAttempts > 0) {
+      this.reconnectAttempts = 0;
+    }
+  }
+
+  private openSocket(isReconnectAttempt: boolean): void {
+    // Detach any prior socket before creating a new one so stale close events are ignored
+    const priorWs = this.ws;
+    this.ws = null;
+    this.clearPingTimers();
+    if (priorWs && typeof priorWs.close === 'function') {
+      try {
+        priorWs.close();
+      } catch {
+        // Ignore errors closing replaced socket
+      }
+    }
+
+    this.connectionState = isReconnectAttempt ? 'reconnecting' : 'connecting';
+    const url = this.resolveWsUrl();
+    const socket = this.createWebSocketFn ? this.createWebSocketFn(url) : new WebSocket(url);
+    socket.binaryType = 'arraybuffer';
+    this.ws = socket;
+
+    socket.addEventListener('open', () => {
+      if (this.ws !== socket || this.intentionalDisconnect) return;
+      const now = safePerfNow();
       this.bytesInWindow = 0;
       this.bwWindowStartMs = now;
       this.snapsInWindow = 0;
       this.snapWindowStartMs = now;
       this.lastSnapArrivalMs = 0;
+      this.connectionState = 'connected';
+
+      const recoveredFromDrop = isReconnectAttempt && this.hasEverOpened;
+      this.hasEverOpened = true;
+      if (recoveredFromDrop) {
+        // Hold counter reset & onReconnected until server confirms session via welcome or snapshot
+        this.awaitingRecoveryConfirm = true;
+      } else {
+        this.awaitingRecoveryConfirm = false;
+        this.reconnectAttempts = 0;
+      }
+
       this.listeners.onOpen();
       if (this.pendingJoinMsg) {
         const queued = this.pendingJoinMsg;
@@ -266,13 +521,14 @@ export class Dp3NetClient {
         this.send(queuedScrim);
       }
       this.sendPing();
-      this.pingTimer = window.setInterval(() => {
+      this.pingTimer = this.setIntervalFn(() => {
         this.sendPing();
       }, 2000);
     });
 
-    this.ws.addEventListener('message', (ev) => {
-      const now = performance.now();
+    socket.addEventListener('message', (ev) => {
+      if (this.ws !== socket || this.intentionalDisconnect) return;
+      const now = safePerfNow();
       if (ev.data instanceof ArrayBuffer) {
         this.recordBytes(ev.data.byteLength, now);
         const bytes = new Uint8Array(ev.data);
@@ -280,6 +536,7 @@ export class Dp3NetClient {
         const op = bytes[0];
         if (op === OP_BINARY_SNAPSHOT) {
           this.binaryActive = true;
+          this.confirmRecoveredSession();
           this.recordSnapArrival(now);
           decodeBinarySnapshot(bytes, this.decodeCtx, this.pooledSnap);
           this.listeners.onSnapshot(this.pooledSnap);
@@ -304,6 +561,7 @@ export class Dp3NetClient {
           this.send({ type: 'server_pong', nonce: msg.nonce });
         } else if (msg.type === 'welcome') {
           this.binaryActive = Boolean(msg.binaryEnabled);
+          this.confirmRecoveredSession();
           this.latestVoteState = null;
           this.decodeCtx.activeTeamCount = 2;
           this.decodeCtx.doorIds = [];
@@ -327,8 +585,8 @@ export class Dp3NetClient {
             this.pooledSnap.settings = { ...msg.settings };
           }
           this.sendPing();
-          if (this.warmupPingTimer !== null) clearTimeout(this.warmupPingTimer);
-          this.warmupPingTimer = window.setTimeout(() => {
+          if (this.warmupPingTimer !== null) this.clearTimeoutFn(this.warmupPingTimer);
+          this.warmupPingTimer = this.setTimeoutFn(() => {
             this.warmupPingTimer = null;
             this.sendPing();
           }, 300);
@@ -377,6 +635,7 @@ export class Dp3NetClient {
         } else if (msg.type === 'chat') {
           this.listeners.onChat?.(msg.event);
         } else if (msg.type === 'snapshot') {
+          this.confirmRecoveredSession();
           this.recordSnapArrival(now);
           if (msg.snapshot.settings) {
             this.roomSettings = { ...msg.snapshot.settings };
@@ -390,21 +649,58 @@ export class Dp3NetClient {
       }
     });
 
-    this.ws.addEventListener('close', () => {
-      if (this.pingTimer !== null) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
-      if (this.warmupPingTimer !== null) {
-        clearTimeout(this.warmupPingTimer);
-        this.warmupPingTimer = null;
-      }
+    socket.addEventListener('close', () => {
+      if (this.ws !== socket) return;
+      this.ws = null;
+      this.clearPingTimers();
       this.binaryActive = false;
       this.snapHz = 0;
       this.netKbps = 0;
       this.latestVoteState = null;
+
+      if (this.intentionalDisconnect) {
+        this.connectionState = 'disconnected';
+        return;
+      }
+
       this.listeners.onClose();
+
+      if (!this.reconnectEnabled || this.maxReconnectAttempts <= 0) {
+        this.connectionState = 'disconnected';
+        return;
+      }
+
+      if (this.reconnectAttempts < this.maxReconnectAttempts) {
+        const attemptNum = this.reconnectAttempts + 1;
+        this.reconnectAttempts = attemptNum;
+        this.connectionState = 'reconnecting';
+        const delayMs = computeReconnectDelayMs(
+          attemptNum - 1,
+          this.backoffMs,
+          this.jitterRatio,
+          this.randomFn,
+        );
+        this.listeners.onReconnecting?.(attemptNum, this.maxReconnectAttempts, delayMs);
+        this.reconnectTimer = this.setTimeoutFn(() => {
+          this.reconnectTimer = null;
+          if (this.intentionalDisconnect) return;
+          this.openSocket(true);
+        }, delayMs);
+      } else {
+        this.awaitingRecoveryConfirm = false;
+        this.connectionState = 'exhausted';
+        this.listeners.onReconnectExhausted?.();
+      }
     });
+  }
+
+  private sendPing(): void {
+    const now = safePerfNow();
+    if (this.binaryActive) {
+      this.sendBinary(encodeBinaryPing(now));
+    } else {
+      this.send({ type: 'ping', clientTimeMs: now });
+    }
   }
 
   private recordBytes(len: number, now: number): void {
@@ -436,7 +732,7 @@ export class Dp3NetClient {
   }
 
   sendInput(input: PlayerInputPacket): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === getWsOpenState()) {
       if (this.binaryActive) {
         this.ws.send(encodeBinaryInput(input));
       } else {
@@ -446,13 +742,13 @@ export class Dp3NetClient {
   }
 
   sendBinary(bytes: Uint8Array): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === getWsOpenState()) {
       this.ws.send(bytes);
     }
   }
 
   send(msg: ClientMessage): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === getWsOpenState()) {
       this.ws.send(JSON.stringify(msg));
       return;
     }

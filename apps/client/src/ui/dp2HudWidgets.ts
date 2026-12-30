@@ -236,13 +236,101 @@ export function computeTeamAliveCounts(
   return out;
 }
 
+export const BREAKOUT_FLASH_DURATION_MS = 650;
+export const DP2_HUD_BREAKOUT_STYLE_ID = 'dp3-dp2-hud-breakout-styles';
+
+export type BreakoutPhase = 'hidden' | 'countdown' | 'break';
+
+export interface BreakoutCountdownState {
+  readonly phase: BreakoutPhase;
+  readonly text: string;
+  readonly secondsRemaining: number;
+}
+
+export interface Dp2HudWidgetsOptions {
+  /** Optional clock provider in ms for deterministic `Break!` flash timing in tests. */
+  now?: () => number;
+  /** Duration in ms of the crisp green `Break!` flash after countdown hits `0` (default `650`). */
+  breakFlashDurationMs?: number;
+}
+
+const DP2_BREAKOUT_FALLBACK_CSS = `
+#preround-countdown.is-countdown {
+  min-width: 56px;
+  text-align: center;
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  padding: 6px 20px;
+  color: #fef3c7;
+  border-color: rgba(251, 191, 36, 0.72);
+}
+#preround-countdown.is-break {
+  min-width: 96px;
+  text-align: center;
+  font-size: 18px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  padding: 6px 22px;
+  color: #d6ffe0;
+  border-color: #39d353;
+  background: rgba(10, 22, 16, 0.94);
+  box-shadow: 0 0 22px rgba(57, 211, 83, 0.42);
+}
+`;
+
+function defaultHudNowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+function ensureBreakoutStyles(): void {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (typeof document.getElementById === 'function' && document.getElementById(DP2_HUD_BREAKOUT_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = DP2_HUD_BREAKOUT_STYLE_ID;
+  style.textContent = DP2_BREAKOUT_FALLBACK_CSS;
+  document.head.appendChild(style);
+}
+
 /**
- * Formats pre-round freeze/countdown banner copy (`ROUND STARTS IN 3` / `GO!` / `''`).
+ * Formats crisp DP2 pre-round breakout state (`3` / `2` / `1` -> `Break!` -> hidden).
  */
-export function formatPreRoundCountdown(remainingMs: number): string {
-  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return '';
-  if (remainingMs <= 400) return 'GO!';
-  return `ROUND STARTS IN ${Math.ceil(remainingMs / 1000)}`;
+export function formatBreakoutCountdown(
+  remainingMs: number,
+  breakFlashActive = false,
+): BreakoutCountdownState {
+  if (Number.isFinite(remainingMs) && remainingMs > 0) {
+    const secs = Math.ceil(remainingMs / 1000);
+    return {
+      phase: 'countdown',
+      text: String(secs),
+      secondsRemaining: secs,
+    };
+  }
+  if (breakFlashActive) {
+    return {
+      phase: 'break',
+      text: 'Break!',
+      secondsRemaining: 0,
+    };
+  }
+  return {
+    phase: 'hidden',
+    text: '',
+    secondsRemaining: 0,
+  };
+}
+
+/**
+ * Formats pre-round freeze/countdown banner copy (`3` / `2` / `1` / `Break!` / `''`).
+ */
+export function formatPreRoundCountdown(remainingMs: number, breakFlashActive = false): string {
+  return formatBreakoutCountdown(remainingMs, breakFlashActive).text;
 }
 
 /**
@@ -270,19 +358,37 @@ export class Dp2HudWidgets {
   private co2NoAirEl: HTMLElement | null = null;
   private gearHintEl: HTMLElement | null = null;
 
+  private readonly clockNow: () => number;
+  private readonly breakFlashDurationMs: number;
+
   // Dirty-check caches (strictly 0 DOM writes when unchanged!)
   private lastScoreDigest = '';
   private lastClockDigest = '';
   private lastAliveDigest = '';
   private lastGoggleDigest = '';
-  private lastPreRoundText = '';
+  private lastPreRoundDigest = 'hidden|';
+  private wasCountingDown = false;
+  private breakFlashUntilMs = 0;
+  private preRoundDomWrites = 0;
   private lastCo2Digest = '';
   private replayActive = false;
+
+  constructor(options: Dp2HudWidgetsOptions = {}) {
+    this.clockNow = options.now ?? defaultHudNowMs;
+    this.breakFlashDurationMs =
+      typeof options.breakFlashDurationMs === 'number' &&
+      Number.isFinite(options.breakFlashDurationMs) &&
+      options.breakFlashDurationMs >= 100
+        ? Math.round(options.breakFlashDurationMs)
+        : BREAKOUT_FLASH_DURATION_MS;
+  }
 
   mount(hudRoot?: HTMLElement | null): void {
     if (typeof document === 'undefined') return;
     const root = hudRoot ?? document.getElementById('hud');
     if (!root) return;
+
+    ensureBreakoutStyles();
 
     this.scorePillEl = root.querySelector<HTMLElement>('#score-pill');
     for (const t of [1, 2, 3, 4] as const) {
@@ -307,7 +413,9 @@ export class Dp2HudWidgets {
     this.lastClockDigest = '';
     this.lastAliveDigest = '';
     this.lastGoggleDigest = '';
-    this.lastPreRoundText = '';
+    this.lastPreRoundDigest = 'hidden|';
+    this.wasCountingDown = false;
+    this.breakFlashUntilMs = 0;
     this.lastCo2Digest = '';
   }
 
@@ -317,6 +425,7 @@ export class Dp2HudWidgets {
   updateFromSnapshot(
     snap: Dp2HudSnapshotLike,
     localPlayer?: Dp2HudLocalPlayerLike | null,
+    nowMs?: number,
   ): void {
     const activeTeamCount: 2 | 4 = snap.activeTeamCount === 4 ? 4 : 2;
     this.updateScoresAndTeams(snap.scores, snap.teamColors, activeTeamCount);
@@ -330,7 +439,7 @@ export class Dp2HudWidgets {
       true,
       snap.aliveCounts,
     );
-    this.updatePreRoundCountdown(snap.roundCountdownMs ?? 0);
+    this.updatePreRoundCountdown(snap.roundCountdownMs ?? 0, nowMs);
 
     if (localPlayer) {
       const isSpec =
@@ -560,19 +669,57 @@ export class Dp2HudWidgets {
     }
   }
 
-  updatePreRoundCountdown(remainingMs: number): void {
-    const text = formatPreRoundCountdown(remainingMs);
-    if (text === this.lastPreRoundText) return;
-    this.lastPreRoundText = text;
+  updatePreRoundCountdown(remainingMs: number, nowMs?: number): BreakoutCountdownState {
+    const now = nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : this.clockNow();
+    const safeRemaining = Number.isFinite(remainingMs) && remainingMs > 0 ? remainingMs : 0;
 
-    if (!this.preRoundEl) return;
-    if (!text) {
-      this.preRoundEl.classList.add('hidden');
-      return;
+    if (safeRemaining > 0) {
+      this.wasCountingDown = true;
+      this.breakFlashUntilMs = 0;
+    } else if (this.wasCountingDown) {
+      this.wasCountingDown = false;
+      this.breakFlashUntilMs = now + this.breakFlashDurationMs;
+    } else if (this.breakFlashUntilMs > 0 && now >= this.breakFlashUntilMs) {
+      this.breakFlashUntilMs = 0;
     }
-    this.preRoundEl.textContent = text;
-    this.preRoundEl.classList.toggle('go', text === 'GO!');
+
+    const breakActive = safeRemaining <= 0 && this.breakFlashUntilMs > 0 && now < this.breakFlashUntilMs;
+    const state = formatBreakoutCountdown(safeRemaining, breakActive);
+    const digest = `${state.phase}|${state.text}`;
+    if (digest === this.lastPreRoundDigest) return state;
+    this.lastPreRoundDigest = digest;
+
+    if (!this.preRoundEl) return state;
+    this.preRoundDomWrites += 1;
+
+    if (state.phase === 'hidden') {
+      this.preRoundEl.classList.add('hidden');
+      this.preRoundEl.classList.remove('go', 'is-countdown', 'is-break');
+      return state;
+    }
+
+    this.preRoundEl.textContent = state.text;
+    this.preRoundEl.classList.toggle('is-countdown', state.phase === 'countdown');
+    this.preRoundEl.classList.toggle('is-break', state.phase === 'break');
+    this.preRoundEl.classList.toggle('go', state.phase === 'break');
     this.preRoundEl.classList.remove('hidden');
+    return state;
+  }
+
+  /**
+   * Advances expiration of the `650ms` crisp green `Break!` flash between snapshots.
+   * Performs strictly 0 DOM writes when no flash is active or before expiration!
+   */
+  tickPreRoundBreakFlash(nowMs?: number): boolean {
+    if (this.breakFlashUntilMs <= 0) return false;
+    const now = nowMs !== undefined && Number.isFinite(nowMs) ? nowMs : this.clockNow();
+    if (now < this.breakFlashUntilMs) return false;
+    this.updatePreRoundCountdown(0, now);
+    return true;
+  }
+
+  getPreRoundDomWriteCount(): number {
+    return this.preRoundDomWrites;
   }
 
   updateCo2Indicator(
@@ -651,6 +798,7 @@ export class Dp2HudWidgets {
     this.goggleBadgeEl?.classList.add('hidden');
     this.aliveCountersEl?.classList.add('hidden');
     this.preRoundEl?.classList.add('hidden');
+    this.preRoundEl?.classList.remove('go', 'is-countdown', 'is-break');
     this.co2NoAirEl?.classList.add('hidden');
     this.co2StatEl?.classList.remove('co2-empty-alert', 'co2-low', 'co2-swapping');
   }

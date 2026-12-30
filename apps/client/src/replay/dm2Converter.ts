@@ -76,6 +76,13 @@ const SMOKE_CLOUD_MAX_RADIUS = 132;
 const SMOKE_CLUSTER_DIST_SQ = 110 * 110;
 const MAX_SMOKE_CLOUDS = 16;
 const FLAG_DROPPED_HOME_DIST = 64;
+const MARKER_SOUND_DEDUP_MS = 500;
+const GRENADE_DETONATE_DEDUP_DIST = 160;
+const GRENADE_DETONATE_DEDUP_MS = 1200;
+const WORLD_SPLAT_SOUND_DEDUP_DIST = 64;
+const MAX_SHOTS_PER_FRAME = 24;
+const MAX_SPLATS_PER_FRAME = 48;
+const MAX_GRENADE_EVENTS_PER_FRAME = 16;
 
 /** Maximum plausible airborne paintball velocity in Quake II units/sec (420u per 100ms frame). */
 export const DM2_MAX_PROJECTILE_SPEED_UPS = 4200;
@@ -820,6 +827,46 @@ export function convertDm2ToParsedDemo(
 
   // Track previous-frame airborne projectile slot positions to block recycled-slot streaks
   let prevProjByEntNum = new Map<number, PrevProjectileTrack>();
+  // Track last-known world origin per entity number for out-of-PVS sounds & expiring grenades
+  const lastEntityOrigins = new Map<number, Vec3>();
+  // Track recent grenade detonations to collapse multi-frame DP2 grenade paint fountains
+  const recentDetonates: Array<{ origin: Vec3; timeMs: number }> = [];
+  const povEntNum = povClientIndex + 1;
+  let prevScore1 = 0;
+  let prevScore2 = 0;
+  let prevScore3 = 0;
+  let prevScore4 = 0;
+  let anyFlagCarriedRecently = false;
+
+  const pushMarkerDedup = (marker: DemoMarker, windowMs = MARKER_SOUND_DEDUP_MS): void => {
+    for (let i = markers.length - 1; i >= 0; i--) {
+      const existing = markers[i];
+      if (marker.timeMs - existing.timeMs > windowMs) break;
+      if (existing.kind === marker.kind) return;
+    }
+    markers.push(marker);
+  };
+
+  const hasRecentDetonateNear = (pos: Vec3, timeMs: number): boolean => {
+    for (let i = recentDetonates.length - 1; i >= 0; i--) {
+      const d = recentDetonates[i];
+      if (timeMs - d.timeMs > GRENADE_DETONATE_DEDUP_MS) continue;
+      if (
+        Math.hypot(pos[0] - d.origin[0], pos[1] - d.origin[1], pos[2] - d.origin[2]) <
+        GRENADE_DETONATE_DEDUP_DIST
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const recordDetonate = (pos: Vec3, timeMs: number): void => {
+    recentDetonates.push({ origin: [pos[0], pos[1], pos[2]], timeMs });
+    if (recentDetonates.length > 24) {
+      recentDetonates.splice(0, recentDetonates.length - 24);
+    }
+  };
 
   // Track monotonic event IDs so main.ts deduplicates splats/shots/grenades cleanly at 180 Hz
   let nextSplatId = 1;
@@ -1076,6 +1123,7 @@ export function convertDm2ToParsedDemo(
     const ents = rawFrame.entities;
     for (let i = 0; i < ents.length; i++) {
       const ent = ents[i];
+      lastEntityOrigins.set(ent.number, [ent.origin[0], ent.origin[1], ent.origin[2]]);
 
       // Player entity (`modelIndex === 255` in Quake II Protocol 34!)
       if (ent.modelIndex === 255) {
@@ -1312,6 +1360,7 @@ export function convertDm2ToParsedDemo(
       !povClient.isObserver ||
       framePlayers.length === 0;
 
+    let povSnapThisFrame: PlayerSnapshot | null = null;
     if (shouldIncludePov && !seenClientIndices.has(povClientIndex)) {
       seenClientIndices.add(povClientIndex);
       povClient.everActive = true;
@@ -1430,6 +1479,8 @@ export function convertDm2ToParsedDemo(
       };
       framePlayers.unshift(povSnap);
       framePlayerByEntNum.set(povClientIndex + 1, povSnap);
+      povSnapThisFrame = povSnap;
+      lastEntityOrigins.set(povEntNum, [povSnap.origin[0], povSnap.origin[1], povSnap.origin[2]]);
     }
 
     // 3c. Assemble fixed-slot `frameFlags` aligned 1:1 with `header.flagIds` for binaryCodec fidelity!
@@ -1481,11 +1532,46 @@ export function convertDm2ToParsedDemo(
       };
     }
 
+    // Prune expired grenade detonation dedup entries
+    while (recentDetonates.length > 0 && relTimeMs - recentDetonates[0].timeMs > GRENADE_DETONATE_DEDUP_MS) {
+      recentDetonates.shift();
+    }
+
+    // Score-bump capture fallback for CTF when a flag was carried recently & no capture marker fired
+    let anyFlagCarriedThisFrame = false;
+    for (let slotIdx = 0; slotIdx < frameFlags.length; slotIdx++) {
+      if (frameFlags[slotIdx].state === 'carried') {
+        anyFlagCarriedThisFrame = true;
+        break;
+      }
+    }
+    if (fi > 0 && mode === 'ctf' && (anyFlagCarriedRecently || anyFlagCarriedThisFrame)) {
+      let scoringTeam: TeamId | undefined;
+      if (score1 > prevScore1) scoringTeam = 1;
+      else if (score2 > prevScore2) scoringTeam = 2;
+      else if (activeTeamCount === 4 && score3 > prevScore3) scoringTeam = 3;
+      else if (activeTeamCount === 4 && score4 > prevScore4) scoringTeam = 4;
+      if (scoringTeam !== undefined) {
+        pushMarkerDedup({
+          timeMs: relTimeMs,
+          tick,
+          frameIndex: fi,
+          kind: 'capture',
+          label: 'Flag Captured',
+          team: scoringTeam,
+        });
+      }
+    }
+    prevScore1 = score1;
+    prevScore2 = score2;
+    prevScore3 = score3;
+    prevScore4 = score4;
+    anyFlagCarriedRecently = anyFlagCarriedThisFrame;
+
     // 4. Convert frame `tempEntities` into DP3 `splats`, `grenadeEvents`, and `smokeClouds`
     const frameSplats: SplatEvent[] = [];
     const frameGrenEvents: GrenadeEvent[] = [];
     const frameTEs = teByFrame.get(gFrameIdx);
-    let lastGrenBurstOrigin: Vec3 | null = null;
 
     if (frameTEs) {
       for (let i = 0; i < frameTEs.length; i++) {
@@ -1493,33 +1579,32 @@ export function convertDm2ToParsedDemo(
         if (te.type === DM2_TE.LASER_SPARKS) {
           const color: TeamColor = te.paintColor ?? decodeDp2PaintColor(te.color ?? 0);
           const count = te.count ?? 16;
-          const isGrenadeBurst = count !== 16 && count !== 15;
+          // DP2 paintball splats emit count=8 (player/small) or count=15/16 (wall);
+          // paint grenade bursts emit count >= 30 (typically 100 sparks/ray).
+          const isGrenadeBurst = count >= 30;
           const normal: Vec3 = te.dir ? [te.dir[0], te.dir[1], te.dir[2]] : [0, 0, 1];
-          frameSplats.push({
-            id: nextSplatId++,
-            origin: [te.pos[0], te.pos[1], te.pos[2]],
-            normal,
-            color,
-            radius: isGrenadeBurst ? 11 : 6,
-            grenadeBurst: isGrenadeBurst || undefined,
-          });
-          if (isGrenadeBurst) {
-            const tooClose =
-              lastGrenBurstOrigin !== null &&
-              Math.hypot(
-                te.pos[0] - lastGrenBurstOrigin[0],
-                te.pos[1] - lastGrenBurstOrigin[1],
-                te.pos[2] - lastGrenBurstOrigin[2],
-              ) < 96;
-            if (!tooClose) {
-              lastGrenBurstOrigin = [te.pos[0], te.pos[1], te.pos[2]];
-              frameGrenEvents.push({
-                id: nextGrenEvId++,
-                kind: 'detonate',
-                origin: [te.pos[0], te.pos[1], te.pos[2]],
-                color,
-              });
-            }
+          if (frameSplats.length < MAX_SPLATS_PER_FRAME) {
+            frameSplats.push({
+              id: nextSplatId++,
+              origin: [te.pos[0], te.pos[1], te.pos[2]],
+              normal,
+              color,
+              radius: isGrenadeBurst ? 11 : 6,
+              grenadeBurst: isGrenadeBurst || undefined,
+            });
+          }
+          if (
+            isGrenadeBurst &&
+            frameGrenEvents.length < MAX_GRENADE_EVENTS_PER_FRAME &&
+            !hasRecentDetonateNear(te.pos, relTimeMs)
+          ) {
+            recordDetonate(te.pos, relTimeMs);
+            frameGrenEvents.push({
+              id: nextGrenEvId++,
+              kind: 'detonate',
+              origin: [te.pos[0], te.pos[1], te.pos[2]],
+              color,
+            });
           }
         } else if (te.type === DM2_TE.CHAINFIST_SMOKE) {
           // Cluster nearby DP2 smoke puffs into smooth volumetric DP3 smoke clouds
@@ -1548,12 +1633,14 @@ export function convertDm2ToParsedDemo(
               spawnTimeMs: relTimeMs,
               expireTimeMs: relTimeMs + SMOKE_CLOUD_TTL_MS,
             });
-            frameGrenEvents.push({
-              id: nextGrenEvId++,
-              kind: 'smoke_deploy',
-              origin: [te.pos[0], te.pos[1], te.pos[2]],
-              color: smokeColor,
-            });
+            if (frameGrenEvents.length < MAX_GRENADE_EVENTS_PER_FRAME) {
+              frameGrenEvents.push({
+                id: nextGrenEvId++,
+                kind: 'smoke_deploy',
+                origin: [te.pos[0], te.pos[1], te.pos[2]],
+                color: smokeColor,
+              });
+            }
           }
         } else if (
           te.type === DM2_TE.GRENADE_EXPLOSION ||
@@ -1561,12 +1648,18 @@ export function convertDm2ToParsedDemo(
           te.type === DM2_TE.EXPLOSION2 ||
           te.type === DM2_TE.PLAIN_EXPLOSION
         ) {
-          frameGrenEvents.push({
-            id: nextGrenEvId++,
-            kind: 'detonate',
-            origin: [te.pos[0], te.pos[1], te.pos[2]],
-            color: getTeamColor(teamColors, 1),
-          });
+          if (
+            frameGrenEvents.length < MAX_GRENADE_EVENTS_PER_FRAME &&
+            !hasRecentDetonateNear(te.pos, relTimeMs)
+          ) {
+            recordDetonate(te.pos, relTimeMs);
+            frameGrenEvents.push({
+              id: nextGrenEvId++,
+              kind: 'detonate',
+              origin: [te.pos[0], te.pos[1], te.pos[2]],
+              color: getTeamColor(teamColors, 1),
+            });
+          }
         }
       }
     }
@@ -1595,14 +1688,22 @@ export function convertDm2ToParsedDemo(
       });
     }
 
-    // 5. Convert `muzzleFlashes` and DP2 weapon/grenade `sounds` into DP3 `shotEvents` & `grenadeEvents`
+    // 5. Convert `muzzleFlashes` and DP2 `sounds` into DP3 `shotEvents`, hit/world `splats`, `grenadeEvents`, & markers
     const frameShots: ShotEvent[] = [];
     const shotEntitiesThisFrame = new Set<number>();
+    const hitSplatPlayersThisFrame = new Set<string>();
+    for (let i = 0; i < frameSplats.length; i++) {
+      if (frameSplats[i].hitPlayerId) hitSplatPlayersThisFrame.add(frameSplats[i].hitPlayerId!);
+    }
+
     const frameFlashes = flashesByFrame.get(gFrameIdx);
     if (frameFlashes) {
       for (let i = 0; i < frameFlashes.length; i++) {
+        if (frameShots.length >= MAX_SHOTS_PER_FRAME) break;
         const mf = frameFlashes[i];
-        const shooter = framePlayerByEntNum.get(mf.entity);
+        const shooter =
+          framePlayerByEntNum.get(mf.entity) ??
+          (mf.entity === povEntNum ? povSnapThisFrame ?? undefined : undefined);
         if (!shooter) continue;
         shotEntitiesThisFrame.add(mf.entity);
         const cp = Math.cos(shooter.pitch);
@@ -1625,13 +1726,22 @@ export function convertDm2ToParsedDemo(
         if (!sndPath) continue;
         const lowerSnd = sndPath.toLowerCase();
 
-        // DP2 marker gunfire (`guns/acock*.wav`, `guns/mag*.wav`, `guns/68carb*.wav`, `guns/pgp*.wav`, etc.)
-        if (lowerSnd.includes('guns/') && !lowerSnd.includes('click') && !lowerSnd.includes('oldgren')) {
+        // 5a. DP2 marker gunfire (`guns/acock*.wav`, `guns/mag*.wav`, `guns/68carb*.wav`, `guns/pgp*.wav`, etc.)
+        if (
+          lowerSnd.includes('guns/') &&
+          !lowerSnd.includes('click') &&
+          !lowerSnd.includes('oldgren') &&
+          !lowerSnd.includes('empty')
+        ) {
+          if (frameShots.length >= MAX_SHOTS_PER_FRAME) continue;
           if (snd.entity > 0 && shotEntitiesThisFrame.has(snd.entity)) continue;
           const inferredMarker = inferMarkerFromModelPath(lowerSnd);
-          const shooter = snd.entity > 0 ? framePlayerByEntNum.get(snd.entity) : undefined;
+          const shooter =
+            (snd.entity > 0 ? framePlayerByEntNum.get(snd.entity) : undefined) ??
+            (snd.entity === povEntNum ? povSnapThisFrame ?? undefined : undefined);
+
           if (shooter) {
-            shotEntitiesThisFrame.add(snd.entity);
+            if (snd.entity > 0) shotEntitiesThisFrame.add(snd.entity);
             const marker = inferredMarker ?? shooter.marker;
             const cp = Math.cos(shooter.pitch);
             const dir: Vec3 = [cp * Math.cos(shooter.yaw), cp * Math.sin(shooter.yaw), Math.sin(shooter.pitch)];
@@ -1642,23 +1752,110 @@ export function convertDm2ToParsedDemo(
               origin: [shooter.origin[0], shooter.origin[1], shooter.origin[2] + (shooter.ducked ? 4 : 22)],
               dir,
             });
-          } else if (inferredMarker && snd.pos) {
-            frameShots.push({
-              id: nextShotId++,
-              shooterId: '',
-              marker: inferredMarker,
-              origin: [snd.pos[0], snd.pos[1], snd.pos[2]],
-              dir: [1, 0, 0],
+          } else if (snd.entity >= 1 && snd.entity <= 256) {
+            // Out-of-PVS client gunshot fallback using tracked last-known player origin
+            const cl = clients.get(snd.entity - 1);
+            const fallbackOrigin = snd.pos ?? cl?.lastOrigin ?? lastEntityOrigins.get(snd.entity);
+            if (fallbackOrigin && (cl || inferredMarker)) {
+              shotEntitiesThisFrame.add(snd.entity);
+              if (cl && inferredMarker) cl.marker = inferredMarker;
+              frameShots.push({
+                id: nextShotId++,
+                shooterId: cl?.id ?? '',
+                marker: inferredMarker ?? cl?.marker ?? 'autococker',
+                origin: [fallbackOrigin[0], fallbackOrigin[1], fallbackOrigin[2] + 18],
+                dir: [1, 0, 0],
+              });
+            }
+          } else {
+            const fallbackOrigin = snd.pos ?? (snd.entity > 0 ? lastEntityOrigins.get(snd.entity) : undefined);
+            if (inferredMarker && fallbackOrigin) {
+              if (snd.entity > 0) shotEntitiesThisFrame.add(snd.entity);
+              frameShots.push({
+                id: nextShotId++,
+                shooterId: '',
+                marker: inferredMarker,
+                origin: [fallbackOrigin[0], fallbackOrigin[1], fallbackOrigin[2]],
+                dir: [1, 0, 0],
+              });
+            }
+          }
+          continue;
+        }
+
+        // 5b. Paint hit sound (`death/gothit*.wav`) -> player hit SplatEvent with `hitPlayerId`
+        if (lowerSnd.includes('death/gothit') || lowerSnd.includes('gothit')) {
+          if (frameSplats.length >= MAX_SPLATS_PER_FRAME) continue;
+          const hitSnap =
+            (snd.entity > 0 ? framePlayerByEntNum.get(snd.entity) : undefined) ??
+            (snd.entity === povEntNum ? povSnapThisFrame ?? undefined : undefined);
+          const hitClient =
+            !hitSnap && snd.entity >= 1 && snd.entity <= 256
+              ? clients.get(snd.entity - 1)
+              : undefined;
+          const hitPlayerId = hitSnap?.id ?? hitClient?.id;
+          const hitTeam: TeamId = hitSnap?.team ?? hitClient?.team ?? 1;
+          const hitOrigin =
+            hitSnap?.origin ??
+            snd.pos ??
+            hitClient?.lastOrigin ??
+            (snd.entity > 0 ? lastEntityOrigins.get(snd.entity) : undefined);
+          if (hitPlayerId && hitOrigin && !hitSplatPlayersThisFrame.has(hitPlayerId)) {
+            hitSplatPlayersThisFrame.add(hitPlayerId);
+            const oppTeam: TeamId = hitTeam === 1 ? 2 : 1;
+            frameSplats.push({
+              id: nextSplatId++,
+              origin: [hitOrigin[0], hitOrigin[1], hitOrigin[2] + 10],
+              normal: [0, 0, 1],
+              color: getTeamColor(teamColors, oppTeam),
+              radius: 7,
+              hitPlayerId,
             });
           }
-        } else if (lowerSnd.includes('hgrenb')) {
-          // DP2 paint/smoke grenade bounce clack (`weapons/hgrenb1a.wav` / `hgrenb2a.wav`)
+          continue;
+        }
+
+        // 5c. Explicit world paint splat sound (`splat*.wav`, `paint/splat*`) with `snd.pos`
+        if (lowerSnd.includes('splat') && snd.pos) {
+          if (frameSplats.length >= MAX_SPLATS_PER_FRAME) continue;
+          let nearExistingSplat = false;
+          for (let s = 0; s < frameSplats.length; s++) {
+            const sp = frameSplats[s];
+            if (
+              Math.hypot(
+                sp.origin[0] - snd.pos[0],
+                sp.origin[1] - snd.pos[1],
+                sp.origin[2] - snd.pos[2],
+              ) < WORLD_SPLAT_SOUND_DEDUP_DIST
+            ) {
+              nearExistingSplat = true;
+              break;
+            }
+          }
+          if (!nearExistingSplat) {
+            frameSplats.push({
+              id: nextSplatId++,
+              origin: [snd.pos[0], snd.pos[1], snd.pos[2]],
+              normal: [0, 0, 1],
+              color: getTeamColor(teamColors, 1),
+              radius: 6,
+            });
+          }
+          continue;
+        }
+
+        // 5d. DP2 paint/smoke grenade bounce (`weapons/hgrenb1a.wav` / `hgrenb2a.wav`)
+        if (lowerSnd.includes('hgrenb')) {
+          if (frameGrenEvents.length >= MAX_GRENADE_EVENTS_PER_FRAME) continue;
           const proj = frameProjectiles.find((p) => p.id === snd.entity);
-          const origin: Vec3 | null = snd.pos
-            ? [snd.pos[0], snd.pos[1], snd.pos[2]]
-            : proj
-              ? [proj.origin[0], proj.origin[1], proj.origin[2]]
-              : null;
+          const origin: Vec3 | null =
+            snd.pos
+              ? [snd.pos[0], snd.pos[1], snd.pos[2]]
+              : proj
+                ? [proj.origin[0], proj.origin[1], proj.origin[2]]
+                : snd.entity > 0 && lastEntityOrigins.has(snd.entity)
+                  ? [...lastEntityOrigins.get(snd.entity)!]
+                  : null;
           if (origin) {
             frameGrenEvents.push({
               id: nextGrenEvId++,
@@ -1667,6 +1864,66 @@ export function convertDm2ToParsedDemo(
               color: proj?.color ?? getTeamColor(teamColors, 1),
             });
           }
+          continue;
+        }
+
+        // 5e. DP2 paint grenade burst/pop (`guns/oldgren.wav`) when TE burst was absent/outside PVS
+        if (lowerSnd.includes('guns/oldgren') || lowerSnd.includes('oldgren')) {
+          if (frameGrenEvents.length >= MAX_GRENADE_EVENTS_PER_FRAME) continue;
+          const proj = frameProjectiles.find((p) => p.id === snd.entity);
+          const origin: Vec3 | null =
+            snd.pos
+              ? [snd.pos[0], snd.pos[1], snd.pos[2]]
+              : proj
+                ? [proj.origin[0], proj.origin[1], proj.origin[2]]
+                : snd.entity > 0 && lastEntityOrigins.has(snd.entity)
+                  ? [...lastEntityOrigins.get(snd.entity)!]
+                  : null;
+          if (origin && !hasRecentDetonateNear(origin, relTimeMs)) {
+            recordDetonate(origin, relTimeMs);
+            frameGrenEvents.push({
+              id: nextGrenEvId++,
+              kind: 'detonate',
+              origin,
+              color: proj?.color ?? getTeamColor(teamColors, 1),
+            });
+          }
+          continue;
+        }
+
+        // 5f. Flag & round audio timeline markers (deduped within 500ms against print/score markers)
+        if (lowerSnd.includes('flag/flagget') || lowerSnd.includes('flagget')) {
+          pushMarkerDedup({
+            timeMs: relTimeMs,
+            tick,
+            frameIndex: fi,
+            kind: 'grab',
+            label: 'Flag Grabbed',
+          });
+        } else if (
+          lowerSnd.includes('flag/flagcap') ||
+          lowerSnd.includes('flagcap') ||
+          lowerSnd.includes('flag/flaghan')
+        ) {
+          pushMarkerDedup({
+            timeMs: relTimeMs,
+            tick,
+            frameIndex: fi,
+            kind: 'capture',
+            label: 'Flag Captured',
+          });
+        } else if (
+          lowerSnd.includes('misc/whistle') ||
+          lowerSnd.includes('whistle') ||
+          lowerSnd.includes('start/start')
+        ) {
+          pushMarkerDedup({
+            timeMs: relTimeMs,
+            tick,
+            frameIndex: fi,
+            kind: 'round',
+            label: `Round ${roundNumber}`,
+          });
         }
       }
     }

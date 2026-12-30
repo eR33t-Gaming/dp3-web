@@ -2,6 +2,7 @@ import {
   BspBaseZone,
   BspCollider,
   BspMapData,
+  MASK_PLAYERSOLID,
   MASK_SHOT,
   SURF_SKY,
   TeamAliveMap,
@@ -987,6 +988,10 @@ export class MatchWorld {
     );
   }
 
+  private isCountdownFrozen(): boolean {
+    return this.roundCountdownMs > 0 || this.scrim?.phase === 'halftime';
+  }
+
   enableScrim(
     slug: string,
     opts?: {
@@ -1097,9 +1102,8 @@ export class MatchWorld {
     this.scrim.halftimeSwapped = false;
     this.scrim.phase = 'live';
     this.resetRound(true);
-    this.roundCountdownMs = ROUND_COUNTDOWN_MS;
+    this.startRoundCountdown(ROUND_COUNTDOWN_MS);
     this.pushAnnouncement('SCRIM LIVE — GLHF!', 'neutral', { kind: 'scrim' });
-    this.metaVersion++;
     return true;
   }
 
@@ -1186,7 +1190,101 @@ export class MatchWorld {
   }
 
   startRoundCountdown(ms = ROUND_COUNTDOWN_MS): void {
-    this.roundCountdownMs = Math.max(0, Math.round(ms));
+    const clampedMs = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : ROUND_COUNTDOWN_MS;
+    this.roundCountdownMs = clampedMs;
+    if (this.scrim?.isScrim && this.scrim.phase === 'halftime') {
+      this.halftimeResumeAtMs = this.serverTimeMs + clampedMs;
+    }
+    if (clampedMs > 0) {
+      // Clear any stray projectiles, grenades, pending bursts, or smoke so zero pre-breakout tags can happen
+      this.projectiles.length = 0;
+      this.grenades.length = 0;
+      this.pendingGrenadeBursts.length = 0;
+      this.smokeClouds.length = 0;
+
+      const activeSolids = this.dynamics.hasDynamicEntities
+        ? this.dynamics.getActiveSolidBoxes()
+        : null;
+      const smokeEnabled = getEffectiveSmokeGrenadesEnabled(this.settings);
+
+      for (let i = 0; i < this.playerList.length; i++) {
+        const p = this.playerList[i];
+        this.clearPlayerInputs(p);
+        p.prevFireHeld = false;
+        p.prevJumpHeld = false;
+        if (!p.alive) continue;
+
+        // Zero residual velocity & movement latches and settle cleanly onto ground without moving XY
+        p.pmove.velocity[0] = 0;
+        p.pmove.velocity[1] = 0;
+        p.pmove.velocity[2] = 0;
+        p.pmove.jumpHeld = false;
+        p.pmove.rampSliding = false;
+        p.pmove.crouchSliding = false;
+        p.pmove.stepDeltaZ = 0;
+        p.pmove.waterJumpTime = 0;
+
+        const maxs = p.pmove.ducked ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS;
+        const px = p.pmove.origin[0];
+        const py = p.pmove.origin[1];
+        const pz = p.pmove.origin[2];
+        SCRATCH_PROBE_A[0] = px;
+        SCRATCH_PROBE_A[1] = py;
+        SCRATCH_PROBE_A[2] = pz + 2;
+        SCRATCH_PROBE_B[0] = px;
+        SCRATCH_PROBE_B[1] = py;
+        SCRATCH_PROBE_B[2] = pz - 128;
+        const floorTr = this.collider.traceBoxInto(
+          PLAYER_MINS,
+          maxs,
+          SCRATCH_PROBE_A,
+          SCRATCH_PROBE_B,
+          MASK_PLAYERSOLID,
+          SCRATCH_WORLD_TR,
+        );
+        let hasFloor = floorTr.hit && !floorTr.startsolid && floorTr.planeNormal[2] >= 0.7;
+        let floorZ = floorTr.endpos[2];
+        if (activeSolids && activeSolids.length > 0) {
+          for (let si = 0; si < activeSolids.length; si++) {
+            const box = activeSolids[si];
+            if (
+              px + maxs[0] > box.mins[0] &&
+              px + PLAYER_MINS[0] < box.maxs[0] &&
+              py + maxs[1] > box.mins[1] &&
+              py + PLAYER_MINS[1] < box.maxs[1]
+            ) {
+              const topOriginZ = box.maxs[2] - PLAYER_MINS[2];
+              if (topOriginZ <= pz + 2 && topOriginZ >= pz - 128 && (!hasFloor || topOriginZ > floorZ)) {
+                floorZ = topOriginZ;
+                hasFloor = true;
+              }
+            }
+          }
+        }
+        if (hasFloor) {
+          p.pmove.origin[2] = floorZ + 0.05;
+          p.pmove.onGround = true;
+          p.dynRef.onGround = true;
+        }
+
+        // Fresh breakout readiness: full hopper/CO2/grenades, zero heat & zero stale cooldowns
+        p.gunHeat = 0;
+        p.ammo = p.hopperMax;
+        p.co2 = p.co2Max;
+        p.co2Spares = createDefaultCo2Spares();
+        p.co2SwappingMs = 0;
+        p.pendingCo2SwapSize = null;
+        p.noAir = false;
+        p.grenades = MAX_GRENADES;
+        p.smokeGrenades = smokeEnabled ? SMOKE_START_COUNT : 0;
+        p.nextFireMs = 0;
+        p.nextGrenadeMs = 0;
+        p.nextSmokeMs = 0;
+        p.recentTaggedBy.clear();
+      }
+    } else {
+      this.roundStartMs = this.serverTimeMs;
+    }
     this.metaVersion++;
   }
 
@@ -2046,7 +2144,7 @@ export class MatchWorld {
       [origin[0], origin[1], origin[2] - 128],
     );
     if (floorTr.hit && !floorTr.startsolid) {
-      origin[2] = floorTr.endpos[2] + 1;
+      origin[2] = floorTr.planeNormal[2] >= 0.7 ? floorTr.endpos[2] + 0.05 : floorTr.endpos[2] + 1;
     }
 
     p.alive = true;
@@ -2070,6 +2168,9 @@ export class MatchWorld {
       rampSliding: false,
       crouchSliding: false,
       eyeHeight: STAND_EYE_Z,
+      stepDeltaZ: 0,
+      waterLevel: 0,
+      waterJumpTime: 0,
     };
     p.dynRef.alive = true;
     p.dynRef.origin = p.pmove.origin;
@@ -2159,6 +2260,7 @@ export class MatchWorld {
     p.smokeGrenades = getEffectiveSmokeGrenadesEnabled(this.settings) ? SMOKE_START_COUNT : 0;
     this.clearPlayerInputs(p);
     p.lastHumanInputMs = this.serverTimeMs;
+    p.nextFireMs = 0;
     p.nextGrenadeMs = 0;
     p.nextSmokeMs = 0;
     p.recentTaggedBy.clear();
@@ -2202,28 +2304,43 @@ export class MatchWorld {
     p.pendingInput.pitch = p.pitch;
     const jump = Boolean(pkt.jump);
     const fire = Boolean(pkt.fire);
-    p.pendingInput.jump = jump;
-    p.pendingInput.crouch = Boolean(pkt.crouch);
-    p.firing = fire;
-    p.wantJumpLatch = p.wantJumpLatch || jump;
-    p.wantFireLatch = p.wantFireLatch || fire;
     const tg = Boolean(pkt.throwGrenade);
     const ts = Boolean(pkt.throwSmoke);
+    p.pendingInput.jump = jump;
+    p.pendingInput.crouch = Boolean(pkt.crouch);
     p.latestThrowGrenade = tg;
     p.latestThrowSmoke = ts;
-    // Round-7 latch fix: brief 1-frame throw taps arriving before the next tick are never overwritten by a subsequent false packet
-    p.wantThrowGrenade = p.wantThrowGrenade || tg;
-    p.wantThrowSmoke = p.wantThrowSmoke || ts;
-    if (
-      typeof pkt.grenadeCookMs === 'number' &&
-      Number.isFinite(pkt.grenadeCookMs) &&
-      pkt.grenadeCookMs >= 0
-    ) {
-      if (tg || !p.wantThrowGrenade) {
-        p.pendingGrenadeCookMs = clamp(pkt.grenadeCookMs, 0, GRENADE_MAX_COOK_MS);
-      }
-    } else if (!p.wantThrowGrenade) {
+
+    if (this.isCountdownFrozen()) {
+      // During 3-2-1 breakout freeze / halftime: preserve aim & movement pre-hold (so Break! responds immediately),
+      // while blocking fire/jump/grenade/smoke latches & pre-cooking so nothing misfires on frame 1 of Break!
+      p.firing = false;
+      p.wantFireLatch = false;
+      p.wantJumpLatch = false;
+      p.wantThrowGrenade = false;
+      p.wantThrowSmoke = false;
       p.pendingGrenadeCookMs = 0;
+      p.grenadeHeld = tg;
+      p.smokeHeld = ts;
+    } else {
+      const wasWantThrowGrenade = p.wantThrowGrenade;
+      p.firing = fire;
+      p.wantJumpLatch = p.wantJumpLatch || jump;
+      p.wantFireLatch = p.wantFireLatch || fire;
+      // Round-7 latch fix: brief 1-frame throw taps arriving before the next tick are never overwritten by a subsequent false packet
+      p.wantThrowGrenade = p.wantThrowGrenade || tg;
+      p.wantThrowSmoke = p.wantThrowSmoke || ts;
+      if (
+        typeof pkt.grenadeCookMs === 'number' &&
+        Number.isFinite(pkt.grenadeCookMs) &&
+        pkt.grenadeCookMs >= 0
+      ) {
+        if (tg || !wasWantThrowGrenade) {
+          p.pendingGrenadeCookMs = clamp(pkt.grenadeCookMs, 0, GRENADE_MAX_COOK_MS);
+        }
+      } else if (!wasWantThrowGrenade) {
+        p.pendingGrenadeCookMs = 0;
+      }
     }
     // Edge-detect pkt.marker changes so stale in-flight client packets never revert a fresh map pickup
     if (
@@ -3038,7 +3155,7 @@ export class MatchWorld {
   }
 
   emptyCo2(playerId: string): boolean {
-    if (this.mode === 'instagib') return false;
+    if (this.mode === 'instagib' || this.isPlayInterrupted() || this.roundCountdownMs > 0) return false;
     const p = this.players.get(playerId);
     if (!p || !p.alive) return false;
     p.co2 = 0;
@@ -3049,6 +3166,7 @@ export class MatchWorld {
   }
 
   dropItem(playerId: string, kind: DropItemKind): boolean {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return false;
     const p = this.players.get(playerId);
     if (!p || !p.alive) return false;
 
@@ -3167,6 +3285,7 @@ export class MatchWorld {
     tickShotEvents: ShotEvent[],
     tickShatterEvents: BreakableShatterEvent[],
   ): void {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return;
     if (!p.alive || !p.firing) return;
     if (this.serverTimeMs < p.nextFireMs) return;
 
@@ -3387,6 +3506,7 @@ export class MatchWorld {
    * Throws an authentic DP2 Paint Grenade from the player if alive, off cooldown, and carrying grenades.
    */
   throwGrenade(playerId: string, cookMs = 0): boolean {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return false;
     const p = this.players.get(playerId);
     if (!p || !p.alive || p.grenades <= 0 || this.serverTimeMs < p.nextGrenadeMs) return false;
     this.spawnGrenade(p, cookMs, 'grenade');
@@ -3397,6 +3517,7 @@ export class MatchWorld {
    * Throws an authentic DP2 Smoke Grenade (`item_pballsmoke`) if enabled, alive, off cooldown, and carrying smoke.
    */
   throwSmoke(playerId: string): boolean {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return false;
     if (!getEffectiveSmokeGrenadesEnabled(this.settings)) return false;
     const p = this.players.get(playerId);
     if (!p || !p.alive || p.smokeGrenades <= 0 || this.serverTimeMs < p.nextSmokeMs) return false;
@@ -3405,25 +3526,36 @@ export class MatchWorld {
   }
 
   private tryThrowGrenade(p: SimPlayer): void {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return;
     if (!p.wantThrowGrenade) {
-      p.grenadeHeld = false;
+      if (!p.latestThrowGrenade) {
+        p.grenadeHeld = false;
+        p.pendingGrenadeCookMs = 0;
+      }
       return;
     }
     if (!p.grenadeHeld && p.alive && p.grenades > 0 && this.serverTimeMs >= p.nextGrenadeMs) {
       p.grenadeHeld = true;
       this.spawnGrenade(p, p.pendingGrenadeCookMs, 'grenade');
+      p.pendingGrenadeCookMs = 0;
     }
     if (!p.isBot) {
       p.wantThrowGrenade = p.latestThrowGrenade;
       if (!p.latestThrowGrenade) {
         p.grenadeHeld = false;
+        p.pendingGrenadeCookMs = 0;
       }
+    } else {
+      p.pendingGrenadeCookMs = 0;
     }
   }
 
   private tryThrowSmoke(p: SimPlayer): void {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return;
     if (!p.wantThrowSmoke) {
-      p.smokeHeld = false;
+      if (!p.latestThrowSmoke) {
+        p.smokeHeld = false;
+      }
       return;
     }
     if (
@@ -4510,6 +4642,7 @@ export class MatchWorld {
     tickShatterEvents: BreakableShatterEvent[],
     allowRewind: boolean,
   ): boolean {
+    if (this.isPlayInterrupted() || this.roundCountdownMs > 0) return false;
     stepPaintballInto(b.origin, b.velocity, b, dt, b.ageSec, SCRATCH_NEXT_ORIGIN, b.velocity);
     b.ageSec += dt;
 
@@ -4880,47 +5013,45 @@ export class MatchWorld {
         this.roundNumber++;
         this.resetRound();
         if (this.roundNumber > 1 && this.isEliminationStyleMode()) {
-          this.roundCountdownMs = ROUND_COUNTDOWN_MS;
+          this.startRoundCountdown(ROUND_COUNTDOWN_MS);
+        } else {
+          this.pushAnnouncement(`Round ${this.roundNumber} — GO!`, 'neutral', { kind: 'round' });
         }
-        this.pushAnnouncement(`Round ${this.roundNumber} — GO!`, 'neutral', { kind: 'round' });
       }
       return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
     }
 
-    const inCountdown = this.roundCountdownMs > 0;
-    if (inCountdown) {
+    const wasInCountdown = this.roundCountdownMs > 0;
+    if (wasInCountdown) {
       this.roundCountdownMs = Math.max(0, this.roundCountdownMs - SIM_DT * 1000);
-      if (this.roundCountdownMs <= 0) {
-        this.roundStartMs = this.serverTimeMs;
-      }
-      if (
-        this.scrim?.isScrim &&
-        this.scrim.phase === 'halftime' &&
-        this.roundCountdownMs <= 0 &&
-        this.serverTimeMs >= this.halftimeResumeAtMs
-      ) {
+    }
+    const inCountdown = this.roundCountdownMs > 0;
+    const breakoutThisTick = wasInCountdown && !inCountdown;
+    if (breakoutThisTick) {
+      this.roundStartMs = this.serverTimeMs;
+      if (this.scrim?.isScrim && this.scrim.phase === 'halftime') {
         this.scrim.phase = 'live';
         this.halftimeResumeAtMs = 0;
-        this.metaVersion++;
       }
-    } else {
-      if (
-        this.scrim?.isScrim &&
-        this.scrim.phase === 'halftime' &&
-        this.serverTimeMs >= this.halftimeResumeAtMs
-      ) {
-        this.scrim.phase = 'live';
-        this.halftimeResumeAtMs = 0;
-        this.metaVersion++;
-      }
-      if (!this.isScrimWarmup()) {
-        // Track match clock & time limit (only while round is live and not in scrim warmup)
-        this.matchElapsedMs += SIM_DT * 1000;
-        const timeLimitSec = getEffectiveTimeLimitSec(this.settings);
-        if (timeLimitSec > 0 && this.matchElapsedMs >= timeLimitSec * 1000) {
-          this.triggerMatchIntermission('Time limit reached!');
-          return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
-        }
+      this.pushAnnouncement(`Round ${this.roundNumber} — Break!`, 'neutral', { kind: 'round' });
+    } else if (
+      !inCountdown &&
+      this.scrim?.isScrim &&
+      this.scrim.phase === 'halftime' &&
+      this.serverTimeMs >= this.halftimeResumeAtMs
+    ) {
+      this.scrim.phase = 'live';
+      this.halftimeResumeAtMs = 0;
+      this.metaVersion++;
+    }
+
+    if (!inCountdown && !this.isScrimWarmup() && !this.isPlayInterrupted()) {
+      // Track match clock & time limit (only while round is live and not in scrim warmup/halftime)
+      this.matchElapsedMs += SIM_DT * 1000;
+      const timeLimitSec = getEffectiveTimeLimitSec(this.settings);
+      if (timeLimitSec > 0 && this.matchElapsedMs >= timeLimitSec * 1000) {
+        this.triggerMatchIntermission('Time limit reached!');
+        return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
       }
     }
 
@@ -4934,6 +5065,66 @@ export class MatchWorld {
     }
 
     const players = this.playerList;
+
+    // Guarantee zero stray projectiles/grenades/bursts can survive or tag players during an active 3-2-1 freeze
+    if (inCountdown || this.scrim?.phase === 'halftime') {
+      if (this.projectiles.length > 0) this.projectiles.length = 0;
+      if (this.grenades.length > 0) this.grenades.length = 0;
+      if (this.pendingGrenadeBursts.length > 0) this.pendingGrenadeBursts.length = 0;
+    }
+
+    // During scrim halftime freeze, keep velocity & stale action latches cleanly neutralized until Break!
+    if (this.scrim?.isScrim && this.scrim.phase === 'halftime') {
+      for (let i = 0; i < players.length; i++) {
+        const p = players[i];
+        if (!p.isBot && this.serverTimeMs - p.lastHumanInputMs > 300) {
+          p.pendingInput.forward = 0;
+          p.pendingInput.right = 0;
+          p.pendingInput.jump = false;
+          p.firing = false;
+          p.wantJumpLatch = false;
+          p.wantFireLatch = false;
+          p.wantThrowGrenade = false;
+          p.latestThrowGrenade = false;
+          p.pendingGrenadeCookMs = 0;
+          p.grenadeHeld = false;
+          p.wantThrowSmoke = false;
+          p.latestThrowSmoke = false;
+          p.smokeHeld = false;
+        }
+        if (p.alive) {
+          p.pmove.velocity[0] = 0;
+          p.pmove.velocity[1] = 0;
+          if (p.pmove.onGround) p.pmove.velocity[2] = 0;
+          p.pmove.jumpHeld = false;
+          p.pmove.rampSliding = false;
+          p.pmove.crouchSliding = false;
+          p.pmove.waterJumpTime = 0;
+        }
+        p.firing = false;
+        p.prevFireHeld = false;
+        p.prevJumpHeld = false;
+        p.wantJumpLatch = false;
+        p.wantFireLatch = false;
+        p.pendingGrenadeCookMs = 0;
+        if (p.isBot) {
+          p.wantThrowGrenade = false;
+          p.latestThrowGrenade = false;
+          p.grenadeHeld = false;
+          p.wantThrowSmoke = false;
+          p.latestThrowSmoke = false;
+          p.smokeHeld = false;
+        } else {
+          p.grenadeHeld = p.latestThrowGrenade;
+          p.wantThrowGrenade = false;
+          p.smokeHeld = p.latestThrowSmoke;
+          p.wantThrowSmoke = false;
+        }
+      }
+      this.stepAutoDirectors();
+      return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
+    }
+
     const minVoidZ = this.map.bounds.mins[2] - 256;
     const pmoveCfg = PHYSICS_PRESETS[this.settings.physicsPreset];
     const ruleset = this.getRuleset();
@@ -5006,6 +5197,13 @@ export class MatchWorld {
         p.firing = false;
         p.wantJumpLatch = false;
         p.wantFireLatch = false;
+        p.wantThrowGrenade = false;
+        p.latestThrowGrenade = false;
+        p.pendingGrenadeCookMs = 0;
+        p.grenadeHeld = false;
+        p.wantThrowSmoke = false;
+        p.latestThrowSmoke = false;
+        p.smokeHeld = false;
       }
 
       const effectiveJump = p.pendingInput.jump || p.wantJumpLatch;
@@ -5022,16 +5220,66 @@ export class MatchWorld {
       }
 
       if (inCountdown) {
-        // Pre-round countdown freeze: lock XY movement, firing, and grenades cleanly until countdown hits 0
+        // Pre-round 3-2-1 breakout freeze: preserve look yaw/pitch, lock XY cleanly without drift/rubber-band,
+        // and block firing, grenades, pre-cooking, and stale latches until exact-tick Break!
+        const lockedX = p.pmove.origin[0];
+        const lockedY = p.pmove.origin[1];
+        const lockedZ = p.pmove.origin[2];
         p.pmove.velocity[0] = 0;
         p.pmove.velocity[1] = 0;
         SCRATCH_FROZEN_INPUT.yaw = p.yaw;
         SCRATCH_FROZEN_INPUT.pitch = p.pitch;
         stepPmove(this.collider, p.pmove, SCRATCH_FROZEN_INPUT, SIM_DT, pmoveCfg, activeSolids);
+        if (p.pmove.origin[0] !== lockedX || p.pmove.origin[1] !== lockedY) {
+          SCRATCH_PROBE_A[0] = lockedX;
+          SCRATCH_PROBE_A[1] = lockedY;
+          SCRATCH_PROBE_A[2] = p.pmove.origin[2];
+          const maxs = p.pmove.ducked ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS;
+          const stayTr = this.collider.traceBoxInto(
+            PLAYER_MINS,
+            maxs,
+            SCRATCH_PROBE_A,
+            SCRATCH_PROBE_A,
+            MASK_PLAYERSOLID,
+            SCRATCH_WORLD_TR,
+          );
+          if (!stayTr.startsolid && !stayTr.allsolid) {
+            p.pmove.origin[0] = lockedX;
+            p.pmove.origin[1] = lockedY;
+          } else {
+            p.pmove.origin[0] = lockedX;
+            p.pmove.origin[1] = lockedY;
+            p.pmove.origin[2] = lockedZ;
+          }
+        }
+        p.pmove.velocity[0] = 0;
+        p.pmove.velocity[1] = 0;
+        if (p.pmove.onGround) {
+          p.pmove.velocity[2] = 0;
+        }
+        p.pmove.jumpHeld = false;
+        p.pmove.rampSliding = false;
+        p.pmove.crouchSliding = false;
+        p.pmove.waterJumpTime = 0;
+        p.firing = false;
+        p.prevFireHeld = false;
+        p.prevJumpHeld = false;
         p.wantJumpLatch = false;
         p.wantFireLatch = false;
-        p.wantThrowGrenade = false;
-        p.wantThrowSmoke = false;
+        p.pendingGrenadeCookMs = 0;
+        if (p.isBot) {
+          p.wantThrowGrenade = false;
+          p.latestThrowGrenade = false;
+          p.grenadeHeld = false;
+          p.wantThrowSmoke = false;
+          p.latestThrowSmoke = false;
+          p.smokeHeld = false;
+        } else {
+          p.grenadeHeld = p.latestThrowGrenade;
+          p.wantThrowGrenade = false;
+          p.smokeHeld = p.latestThrowSmoke;
+          p.wantThrowSmoke = false;
+        }
         continue;
       }
 
@@ -5075,6 +5323,11 @@ export class MatchWorld {
     }
 
     if (this.isPlayInterrupted()) {
+      return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
+    }
+
+    if (inCountdown) {
+      this.stepAutoDirectors();
       return { tickSplats, tickGrenadeEvents, tickShotEvents, tickShatterEvents };
     }
 
@@ -5127,11 +5380,11 @@ export class MatchWorld {
         this.updateFlags();
       } else if ((this.mode === 'elim' || this.mode === 'duel') && !this.isScrimWarmup()) {
         this.checkEliminationRound();
-      } else if (this.mode === 'koth' && !this.isScrimWarmup() && !inCountdown) {
+      } else if (this.mode === 'koth' && !this.isScrimWarmup()) {
         this.stepKoth();
-      } else if (this.mode === 'siege' && !this.isScrimWarmup() && !inCountdown) {
+      } else if (this.mode === 'siege' && !this.isScrimWarmup()) {
         this.stepSiege();
-      } else if (this.mode === 'pong' && !inCountdown) {
+      } else if (this.mode === 'pong') {
         this.stepPongOrb(SIM_DT);
       }
     }
@@ -5994,10 +6247,8 @@ export class MatchWorld {
       this.roundNumber++;
     }
     this.swapScrimSides();
-    this.roundCountdownMs = ROUND_COUNTDOWN_MS;
-    this.halftimeResumeAtMs = this.serverTimeMs + ROUND_COUNTDOWN_MS;
+    this.startRoundCountdown(ROUND_COUNTDOWN_MS);
     this.pushAnnouncement('HALFTIME — SIDES SWAPPED!', 'neutral', { kind: 'scrim' });
-    this.metaVersion++;
     return true;
   }
 

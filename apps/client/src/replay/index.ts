@@ -20,6 +20,7 @@ import { ReplayUi } from './replayUi.js';
 export * from './demoFormat.js';
 export * from './demoRecorder.js';
 export * from './demoPlayer.js';
+export * from './demoAudioBridge.js';
 export * from './replayUi.js';
 export * from './dm2Parser.js';
 export * from './dm2Converter.js';
@@ -143,6 +144,22 @@ export function resolveDefaultDemoStartMs(header: DemoHeader): number {
   }
   if (!Number.isFinite(earliestMs) || earliestMs <= 12_000) return 0;
   return Math.max(0, Math.min(header.durationMs, earliestMs - 3_000));
+}
+
+/**
+ * Normalizes a player display handle for clean shareable `&pov=` replay deep-links:
+ * strips control chars, collapses/trims whitespace, preserves authentic handles
+ * (`DirtyTaco`, `[eR33t]DirtyTaco`, `Blitz33t`), and limits length to 32 chars.
+ */
+export function formatShareablePovHandle(rawName: string | undefined | null): string | undefined {
+  if (typeof rawName !== 'string') return undefined;
+  const cleaned = rawName
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 32)
+    .trim();
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 /**
@@ -439,12 +456,12 @@ export function createDemoStudio(
       if (!shareUrl) return;
       if (bridge.onCopyShareLink) {
         bridge.onCopyShareLink(shareUrl);
-        bridge.onToast?.('COPIED REPLAY LINK');
+        bridge.onToast?.('Link Copied!');
         return;
       }
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         void navigator.clipboard.writeText(shareUrl).then(
-          () => bridge.onToast?.('COPIED REPLAY LINK'),
+          () => bridge.onToast?.('Link Copied!'),
           () => bridge.onToast?.(shareUrl),
         );
       } else {
@@ -595,7 +612,20 @@ export function createDemoStudio(
         (typeof window !== 'undefined' && window.location
           ? `${window.location.origin}${window.location.pathname}`
           : '/');
-      return buildDemoShareUrl(base, filename, st.currentTimeMs / 1000, st.cameraMode);
+
+      let povHandle: string | undefined;
+      if (st.cameraMode !== 'free') {
+        const rosterEntry = st.povPlayerId
+          ? demo.header.roster?.find((r) => r.id === st.povPlayerId)
+          : undefined;
+        const rawPovName =
+          rosterEntry?.name ||
+          st.povPlayerName ||
+          player.getActivePovPlayer()?.name;
+        povHandle = formatShareablePovHandle(rawPovName);
+      }
+
+      return buildDemoShareUrl(base, filename, st.currentTimeMs / 1000, st.cameraMode, povHandle);
     },
 
     setCameraMode(mode: ReplayPovMode | ReplayCameraMode): ReplayPovMode {

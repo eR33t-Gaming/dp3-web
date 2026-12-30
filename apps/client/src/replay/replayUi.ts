@@ -236,6 +236,12 @@ export const REPLAY_UI_CSS = `
   background: rgba(255, 79, 94, 0.18);
 }
 
+.dp3-rpl-btn.dp3-rpl-copied {
+  border-color: rgba(57, 211, 83, 0.85);
+  background: rgba(57, 211, 83, 0.22);
+  color: #d6ffe0;
+}
+
 .dp3-rpl-file {
   display: none;
 }
@@ -609,6 +615,7 @@ export class ReplayUi {
   private keyListenerBound = false;
   private activeScrubPointerId: number | null = null;
   private touchScrubbing = false;
+  private copyFeedbackTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
   // Dirty-check caches for zero-thrash DOM sync at 180Hz
   private lastPlaying: boolean | null = null;
@@ -744,7 +751,7 @@ export class ReplayUi {
     copyLinkBtn.type = 'button';
     copyLinkBtn.className = 'dp3-rpl-btn dp3-rpl-copy';
     copyLinkBtn.textContent = 'Copy Link';
-    copyLinkBtn.title = 'Copy shareable ?demo= replay URL at current timestamp & camera mode';
+    copyLinkBtn.title = 'Copy shareable ?demo= replay URL with current timestamp, camera & POV';
     copyLinkBtn.style.display = 'none';
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
@@ -914,6 +921,7 @@ export class ReplayUi {
 
     copyLinkBtn.addEventListener('click', () => {
       this.options.onCopyLink?.();
+      this.flashCopyLinkFeedback();
     });
 
     dlBtn.addEventListener('click', () => {
@@ -1016,11 +1024,42 @@ export class ReplayUi {
     this.syncFromPlayer();
   }
 
+  private flashCopyLinkFeedback(): void {
+    if (!this.copyLinkBtnEl || this.disposed) return;
+    if (this.copyFeedbackTimer !== null) {
+      globalThis.clearTimeout(this.copyFeedbackTimer);
+      this.copyFeedbackTimer = null;
+    }
+    this.copyLinkBtnEl.textContent = 'Link Copied!';
+    this.copyLinkBtnEl.classList.add('dp3-rpl-copied');
+    if (typeof globalThis.setTimeout === 'function') {
+      this.copyFeedbackTimer = globalThis.setTimeout(() => {
+        this.copyFeedbackTimer = null;
+        if (this.copyLinkBtnEl && !this.disposed) {
+          this.copyLinkBtnEl.textContent = 'Copy Link';
+          this.copyLinkBtnEl.classList.remove('dp3-rpl-copied');
+        }
+      }, 1800);
+    }
+  }
+
+  private clearCopyLinkFeedback(): void {
+    if (this.copyFeedbackTimer !== null) {
+      globalThis.clearTimeout(this.copyFeedbackTimer);
+      this.copyFeedbackTimer = null;
+    }
+    if (this.copyLinkBtnEl) {
+      this.copyLinkBtnEl.textContent = 'Copy Link';
+      this.copyLinkBtnEl.classList.remove('dp3-rpl-copied');
+    }
+  }
+
   hide(): void {
     if (!this.visible) return;
     this.visible = false;
     this.activeScrubPointerId = null;
     this.touchScrubbing = false;
+    this.clearCopyLinkFeedback();
     this.timelineEl?.classList.remove('dp3-rpl-scrubbing');
     if (this.rootEl) {
       this.rootEl.classList.remove('dp3-replay-visible');
@@ -1148,6 +1187,7 @@ export class ReplayUi {
       if (canCopy !== this.lastCopyVisible) {
         this.lastCopyVisible = canCopy;
         this.copyLinkBtnEl.style.display = canCopy ? 'inline-flex' : 'none';
+        if (!canCopy) this.clearCopyLinkFeedback();
       }
     }
 
@@ -1192,6 +1232,7 @@ export class ReplayUi {
   dispose(): void {
     if (this.disposed) return;
     this.hide();
+    this.clearCopyLinkFeedback();
     this.disposed = true;
 
     this.unsubPlayer?.();

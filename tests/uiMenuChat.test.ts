@@ -1016,8 +1016,9 @@ describe('Wave 2 Phase 1: Original-DP2 HUD Essentials (dp2HudWidgets.ts)', () =>
     expect(formatMatchClock(0)).toBe('00:00');
     expect(formatMatchClock(-500)).toBe('00:00');
 
-    expect(formatPreRoundCountdown(3000)).toBe('ROUND STARTS IN 3');
-    expect(formatPreRoundCountdown(300)).toBe('GO!');
+    expect(formatPreRoundCountdown(3000)).toBe('3');
+    expect(formatPreRoundCountdown(300)).toBe('1');
+    expect(formatPreRoundCountdown(0, true)).toBe('Break!');
     expect(formatPreRoundCountdown(0)).toBe('');
 
     expect(formatCo2TierLabel('12g')).toBe('12g');
@@ -1163,7 +1164,7 @@ describe('Wave 2 Phase 1: Original-DP2 HUD Essentials (dp2HudWidgets.ts)', () =>
       expect(matchClock.classList.contains('urgent')).toBe(true);
       expect(goggleBadge.classList.contains('hidden')).toBe(false);
       expect(goggleLabel.textContent).toBe('YELLOW');
-      expect(preRound.textContent).toBe('ROUND STARTS IN 3');
+      expect(preRound.textContent).toBe('3');
       expect(co2Stat.classList.contains('co2-empty-alert')).toBe(true);
       expect(co2NoAir.classList.contains('hidden')).toBe(false);
       expect(co2NoAir.textContent).toBe('NO AIR');

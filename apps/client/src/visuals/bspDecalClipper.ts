@@ -59,6 +59,60 @@ export const DECAL_FACE_NORMAL_DOT_MIN = -0.15;
 /** Default ring-buffer capacity: 6,144 clipped triangles = 18,432 vertices (~1,000+ wrapped splats in 1 draw call). */
 export const DEFAULT_MAX_DECAL_TRIANGLES = 6144;
 
+/** Seconds a freshly-stamped paint decal holds peak glossy wet clearcoat sheen before curing starts. */
+export const DECAL_WET_HOLD_START_SEC = 8.0;
+
+/** Seconds until a paint decal finishes curing into chalky matte dried paint (`smoothstep(8.0, 25.0, age)`). */
+export const DECAL_DRY_COMPLETE_SEC = 25.0;
+
+export interface DecalCureState {
+  ageSec: number;
+  dryness: number;
+  wetness: number;
+  roughness: number;
+  clearcoat: number;
+  clearcoatRoughness: number;
+  desaturation: number;
+  chalkLift: number;
+}
+
+/**
+ * Pure 1:1 CPU parity helper matching `ClippedPaintDecalLayer`'s wet-to-matte curing TSL curve:
+ * - `0..8s` (holding strong through `0..10s`): glossy wet paint (`roughness 0.10..0.14`, `clearcoat 0.87..0.95`, `clearcoatRoughness 0.08`).
+ * - `8..25s`: smooth ascending `smoothstep(8.0, 25.0, age)` transition to chalky matte dried paint
+ *   (`roughness 0.78..0.84`, `clearcoat 0.05`, `clearcoatRoughness 0.58`, subtle 18% desaturation + 5.5% chalk lift).
+ */
+export function computeDecalCureState(
+  ageSec: number,
+  seed = 0.5,
+  initialClearcoat = 0.91,
+): DecalCureState {
+  const age = Number.isFinite(ageSec) && ageSec > 0 ? ageSec : 0;
+  const s = Number.isFinite(seed) ? Math.max(0, Math.min(1, seed)) : 0.5;
+  const initCc = Number.isFinite(initialClearcoat) ? Math.max(0, Math.min(1, initialClearcoat)) : 0.91;
+
+  const t = Math.max(
+    0,
+    Math.min(1, (age - DECAL_WET_HOLD_START_SEC) / (DECAL_DRY_COMPLETE_SEC - DECAL_WET_HOLD_START_SEC)),
+  );
+  const dryness = t * t * (3 - 2 * t);
+  const wetness = 1 - dryness;
+
+  const wetRough = 0.10 + (0.14 - 0.10) * s;
+  const dryRough = 0.78 + (0.84 - 0.78) * s;
+
+  return {
+    ageSec: age,
+    dryness,
+    wetness,
+    roughness: wetRough + (dryRough - wetRough) * dryness,
+    clearcoat: initCc + (0.05 - initCc) * dryness,
+    clearcoatRoughness: 0.08 + (0.58 - 0.08) * dryness,
+    desaturation: 0.18 * dryness,
+    chalkLift: 0.055 * dryness,
+  };
+}
+
 export type DecalQualityPreset = 'esports' | 'ultra' | 'raw';
 
 type Vec2Node = ReturnType<typeof vec2>;
@@ -236,6 +290,8 @@ export interface AddClippedSplatInput {
   impactVelThree?: readonly [number, number, number] | null;
   /** Optional deterministic seed ID (e.g., `SplatEvent.id`). */
   splatId?: number;
+  /** Optional explicit spawn timestamp in seconds (defaults to current `uTime.value`). */
+  spawnTimeSec?: number;
 }
 
 export interface AddClippedSplatResult {
@@ -1444,10 +1500,10 @@ export class ClippedPaintDecalLayer {
     const lmUv = uv(1);
 
     const age = max(float(0.0), uTime.sub(metaAttr.x));
-    const cureDur = max(float(1.0), metaAttr.z);
-    const cureT = clamp(age.div(cureDur), float(0.0), float(1.0));
-    // Smooth 0..35s wet-to-dry curing factor
-    const dry = smoothstep(float(0.0), float(1.0), pow(cureT, float(0.78)));
+    // Authentic DP2 wet-to-matte paint cure: holds glossy wet sheen through 0–10s,
+    // smoothly curing across 8–25s (strictly ascending smoothstep edges for WGSL + GLSL ES 3.00!)
+    const dry = smoothstep(float(DECAL_WET_HOLD_START_SEC), float(DECAL_DRY_COMPLETE_SEC), age);
+    const wet = float(1.0).sub(dry);
 
     const rel = baseUv.sub(vec2(0.5, 0.5));
     const baseAtlasUv = toAtlasUv(baseUv, metaAttr.y).toVar('dp3DecalBaseUv');
@@ -1463,7 +1519,11 @@ export class ClippedPaintDecalLayer {
       const outNormUv = baseAtlasUv.toVar('dp3DecalNormUv');
 
       const enableLiving = step(float(0.1), uDecalQuality);
-      const vertMask = smoothstep(float(0.45), float(0.12), abs(normalWorld.y)).mul(dirAttr.z).mul(enableLiving);
+      // Strictly ascending smoothstep(0.12, 0.45, |Ny|) inverted cleanly (GLSL ES 3.00 + WGSL spec-safe!)
+      const vertMask = float(1.0)
+        .sub(smoothstep(float(0.12), float(0.45), abs(normalWorld.y)))
+        .mul(dirAttr.z)
+        .mul(enableLiving);
 
       If(vertMask.greaterThan(0.01), () => {
         const dripRamp = smoothstep(float(0.0), float(1.1), age);
@@ -1540,7 +1600,7 @@ export class ClippedPaintDecalLayer {
       alphaTest: 0.24,
       metalness: 0.03,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.05,
+      clearcoatRoughness: 0.08,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
@@ -1551,10 +1611,14 @@ export class ClippedPaintDecalLayer {
     (mat as unknown as { setupLightMap: () => null }).setupLightMap = () => null;
 
     const radialDist = length(rel).mul(2.0);
-    // Fresh wet paint has a deep luminous core + bright crown rim; dries subtly softer
+    // Fresh wet paint has rich saturated pigment + luminous crown rim; cured paint desaturates & lightens slightly chalky
     const wetShade = mix(float(0.86), float(1.14), smoothstep(float(0.12), float(0.80), radialDist));
-    const dryShade = mix(float(0.93), float(1.06), smoothstep(float(0.16), float(0.84), radialDist));
+    const dryShade = mix(float(0.95), float(1.04), smoothstep(float(0.16), float(0.84), radialDist));
     const bodyShade = mix(wetShade, dryShade, dry);
+
+    const paintLuma = dot(colSeedAttr.xyz, vec3(0.2126, 0.7152, 0.0722));
+    const dryDesat = mix(colSeedAttr.xyz, vec3(paintLuma, paintLuma, paintLuma), dry.mul(0.18));
+    const curedPigment = mix(dryDesat, vec3(1.0, 1.0, 1.0), dry.mul(0.055));
 
     // Subtle capillary darkening halo around outer edge alpha band (0.20..0.72), gated by quality
     const capBand = smoothstep(float(0.18), float(0.40), finalAlpha).mul(
@@ -1565,36 +1629,36 @@ export class ClippedPaintDecalLayer {
       float(0.76),
       capBand.mul(mix(float(1.0), float(0.72), dry)).mul(uDecalQuality),
     );
-    const dripShade = mix(float(1.0), float(0.92), isDrip.mul(float(1.0).sub(dry)));
+    const dripShade = mix(float(1.0), float(0.92), isDrip.mul(wet));
 
-    mat.colorNode = colSeedAttr.xyz.mul(bodyShade).mul(capillaryDarken).mul(dripShade).mul(lmShade);
+    mat.colorNode = curedPigment.mul(bodyShade).mul(capillaryDarken).mul(dripShade).mul(lmShade);
 
-    const wetRough = mix(float(0.05), float(0.09), colSeedAttr.w);
-    const dryRough = mix(float(0.48), float(0.57), colSeedAttr.w);
+    const wetRough = mix(float(0.10), float(0.14), colSeedAttr.w);
+    const dryRough = mix(float(0.78), float(0.84), colSeedAttr.w);
     mat.roughnessNode = clamp(
-      mix(wetRough, dryRough, dry).sub(isDrip.mul(0.04).mul(float(1.0).sub(dry))),
-      float(0.04),
-      float(0.62),
+      mix(wetRough, dryRough, dry).sub(isDrip.mul(0.04).mul(wet)),
+      float(0.08),
+      float(0.86),
     );
 
     mat.clearcoatNode = clamp(
-      mix(metaAttr.w, float(0.14), dry)
-        .add(isDrip.mul(0.12).mul(float(1.0).sub(dry)))
+      mix(metaAttr.w, float(0.05), dry)
+        .add(isDrip.mul(0.06).mul(wet))
         .mul(uDecalQuality),
       float(0.0),
       float(1.0),
     );
-    mat.clearcoatRoughnessNode = mix(float(0.04), float(0.42), dry);
+    mat.clearcoatRoughnessNode = mix(float(0.08), float(0.58), dry);
 
-    const normalScaleScalar = mix(float(1.16), float(0.74), dry)
-      .add(isDrip.mul(0.16))
+    const normalScaleScalar = mix(float(1.16), float(0.68), dry)
+      .add(isDrip.mul(0.16).mul(wet))
       .mul(uDecalQuality);
     mat.normalNode = tslNormalMap(blendedAtlasNorm, vec2(normalScaleScalar, normalScaleScalar));
 
     mat.opacityNode = finalAlpha;
 
     // Subtle Lump 7 radiosity bounce matching worldMaterials.ts so decals never look flat under torches
-    mat.emissiveNode = colSeedAttr.xyz.mul(lmSample.rgb).mul(0.16).mul(lmValid).mul(lmStrength);
+    mat.emissiveNode = curedPigment.mul(lmSample.rgb).mul(0.16).mul(lmValid).mul(lmStrength);
 
     this.material = mat;
     this.mesh = new THREE.Mesh(this.geometry, this.material);
@@ -1606,6 +1670,7 @@ export class ClippedPaintDecalLayer {
     this.mesh.updateMatrix();
     this.mesh.userData.dp3NoDynamicShadow = true;
     this.mesh.userData.dp3NoReflectiveOverride = true;
+    this.mesh.userData.dp3NoReflection = true;
   }
 
   /** Number of active clipped vertices currently rendered in the ring buffer. */
@@ -1616,6 +1681,21 @@ export class ClippedPaintDecalLayer {
   /** Number of active clipped triangles currently rendered in the ring buffer. */
   get triangleCount(): number {
     return (this.activeVertexCount / 3) | 0;
+  }
+
+  /** Returns the shared curing clock uniform (`uTime`) driving wet-to-matte transitions with 0 CPU re-uploads. */
+  getTimeUniform(): ReturnType<typeof uniform<number>> {
+    return this.uTime;
+  }
+
+  /** Returns the current curing clock value in seconds. */
+  getTime(): number {
+    return this.uTime.value;
+  }
+
+  /** Returns the total geometry vertex attribute count (strictly `7 <= 7`, under WebGPU's 8-buffer limit!). */
+  getVertexAttributeCount(): number {
+    return Object.keys(this.geometry.attributes).length;
   }
 
   /** Returns the active BSP face grid, or `null` before `setMap` is called. */
@@ -1687,7 +1767,8 @@ export class ClippedPaintDecalLayer {
 
   /** Advances live wet-to-dry & gravity micro-drip shader clock and starts a fresh upload coalescing window. */
   update(dtSec: number): void {
-    const dt = dtSec > 0.05 ? 0.05 : dtSec < 0 ? 0 : dtSec;
+    const safeDt = Number.isFinite(dtSec) ? dtSec : 0;
+    const dt = safeDt > 0.05 ? 0.05 : safeDt < 0 ? 0 : safeDt;
     this.simTime += dt;
     this.uTime.value = this.simTime;
     this.resetDirtyWindow();
@@ -1695,8 +1776,9 @@ export class ClippedPaintDecalLayer {
 
   /** Synchronizes internal clock directly with an external VFX clock and resets the per-frame coalescing window. */
   setTime(simTimeSec: number): void {
-    this.simTime = simTimeSec;
-    this.uTime.value = simTimeSec;
+    const safeTime = Number.isFinite(simTimeSec) ? Math.max(0, simTimeSec) : this.simTime;
+    this.simTime = safeTime;
+    this.uTime.value = safeTime;
     this.resetDirtyWindow();
   }
 
@@ -1786,8 +1868,8 @@ export class ClippedPaintDecalLayer {
     );
 
     const variantIdx = frame.preferObliqueVariant ? 1 : (hash >>> 16) & 3;
-    const cureDurationSec = 28.0 + seed * 7.0; // 28–35s wet-to-dry curing window
-    const initialClearcoat = 0.94 + seed * 0.06;
+    const cureDurationSec = DECAL_DRY_COMPLETE_SEC;
+    const initialClearcoat = 0.87 + seed * 0.08;
     const normalOffset = DEFAULT_DECAL_NORMAL_OFFSET + (seq & 31) * DECAL_STAGGER_STEP;
 
     const hex = typeof input.color === 'number' ? input.color : (TEAM_RGB_HEX[input.color] ?? 0x3ea6ff);
@@ -1795,7 +1877,10 @@ export class ClippedPaintDecalLayer {
     const cr = this.tmpColor.r;
     const cg = this.tmpColor.g;
     const cb = this.tmpColor.b;
-    const birthTime = this.simTime;
+    const birthTime =
+      typeof input.spawnTimeSec === 'number' && Number.isFinite(input.spawnTimeSec)
+        ? Math.max(0, input.spawnTimeSec)
+        : this.uTime.value;
 
     const [ox, oy, oz] = frame.origin;
 

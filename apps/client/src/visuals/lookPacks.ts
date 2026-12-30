@@ -48,6 +48,26 @@ export const SIGNATURE_LOOK_PACK_IDS = [
   'shazam33',
 ] as const;
 
+/**
+ * Canonical Top-12 classic DP2 maps audited in the Wave 10 competitive lighting polish sweep.
+ */
+export const TOP_12_CLASSIC_MAPS = [
+  'pbcup',
+  'castle1',
+  'blitz',
+  'airtime',
+  'propaint1',
+  'midnight2',
+  'pbcup_2fort5',
+  'shazam44',
+  'italy',
+  'siegecastle',
+  'pbcup_renoir',
+  'carpathian',
+] as const;
+
+export type Top12ClassicMapId = (typeof TOP_12_CLASSIC_MAPS)[number];
+
 export type WorldSurfaceClass =
   | 'snow'
   | 'stone'
@@ -146,7 +166,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.68, 0.56, 0.47],
     sunBiasWeight: 0.35,
     hemiSkyColor: 0x84b5f5,
-    hemiGroundColor: 0x3f495c,
+    hemiGroundColor: 0x465266,
     hemiIntensity: 1.04,
     fillColor: 0x6f9ce6,
     fillIntensity: 0.68,
@@ -204,7 +224,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.34, 0.86, 0.38],
     sunBiasWeight: 0.45,
     hemiSkyColor: 0x7398d4,
-    hemiGroundColor: 0x423a32,
+    hemiGroundColor: 0x4c443b,
     hemiIntensity: 1.1,
     fillColor: 0xffb870,
     fillIntensity: 0.76,
@@ -321,7 +341,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.48, 0.76, -0.44],
     sunBiasWeight: 0.38,
     hemiSkyColor: 0x7aa2dc,
-    hemiGroundColor: 0x3a475c,
+    hemiGroundColor: 0x3f4e66,
     hemiIntensity: 1.24,
     fillColor: 0x82ace8,
     fillIntensity: 0.78,
@@ -419,7 +439,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
       agxExposureScale: 0.94,
     },
     surface: {
-      snowLumaCap: 1.0,
+      snowLumaCap: 0.78,
       wetSheen: 0.16,
       dustCrevice: 0.18,
       glintStrength: 0.0,
@@ -437,7 +457,7 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
     sunDirectionBias: [0.58, 0.72, 0.38],
     sunBiasWeight: 0.25,
     hemiSkyColor: 0x9ec6f4,
-    hemiGroundColor: 0x463e36,
+    hemiGroundColor: 0x4c443c,
     hemiIntensity: 1.04,
     fillColor: 0x82ace6,
     fillIntensity: 0.68,
@@ -488,10 +508,11 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
 });
 
 /**
- * Resolves a DP2 map name across all Top-12 tournament maps & classic variants
- * (`pbcup`, `pbcup_sassault`, `pbcup_2fort5`, `icecap`, `blitz`, `kaos`, `midnight`,
- * `midnight2`, `castle1`, `italy`, `propaint1`, `shazam33`, `shazam44`, `airtime`,
- * plus `builtin_speedball` fallback) to its Look Pack 2.0 competitive lighting recipe.
+ * Resolves a DP2 map name across all Top-12 classic tournament maps & variants
+ * (`pbcup`, `castle1`, `blitz`, `airtime`, `propaint1`, `midnight2`, `pbcup_2fort5`,
+ * `shazam44`, `italy`, `siegecastle`, `pbcup_renoir`, `carpathian`, plus `shazam33`,
+ * `midnight`, `pbcup_sassault`, `kaos`, `icecap`, and `builtin_speedball` fallback)
+ * to its Look Pack 2.0 competitive lighting recipe.
  */
 export function resolveLookPack(mapName: string): MapLookPack {
   const raw = (mapName || '').trim().replace(/\\/g, '/').toLowerCase();
@@ -499,8 +520,15 @@ export function resolveLookPack(mapName: string): MapLookPack {
   const base = slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
   const n = base.endsWith('.bsp') ? base.slice(0, -4) : base;
 
-  // Arctic / snow-capped maps (strict snowLumaCap <= 0.78 & disciplined micro-glint)
-  if (n.includes('pbcup') || n.includes('icecap') || n.includes('arctic') || n.includes('snow')) {
+  // Arctic / snow-capped & alpine fortress maps (strict snowLumaCap <= 0.78 & disciplined micro-glint)
+  if (
+    n.includes('pbcup') ||
+    n.includes('renoir') ||
+    n.includes('carpathian') ||
+    n.includes('icecap') ||
+    n.includes('arctic') ||
+    n.includes('snow')
+  ) {
     return LOOK_PACKS.pbcup;
   }
   // Moonlit / dark gorge night maps (lifted competitive ambient floor + crisp water reflections)
@@ -511,11 +539,16 @@ export function resolveLookPack(mapName: string): MapLookPack {
   if (n.includes('blitz') || n.includes('kaos')) {
     return LOOK_PACKS.blitz;
   }
-  // Mediterranean sandstone / fortress / village / paint-arena maps (lifted arch bounce, zero washed highlights)
-  if (n.includes('castle') || n.includes('italy') || n.includes('propaint')) {
+  // Mediterranean sandstone / fortress / siege / village / paint-arena maps (lifted arch bounce, zero crushed archways)
+  if (
+    n.includes('castle') ||
+    n.includes('siege') ||
+    n.includes('italy') ||
+    n.includes('propaint')
+  ) {
     return LOOK_PACKS.castle1;
   }
-  // Daylight tournament speedball / industrial steel arenas (crisp competitive figure-ground contrast)
+  // Daylight tournament speedball / industrial steel arenas (glare-capped snowLumaCap <= 0.78 + crisp figure-ground contrast)
   if (n.includes('shazam') || n.includes('airtime')) {
     return LOOK_PACKS.shazam33;
   }
