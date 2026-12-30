@@ -13,7 +13,7 @@ import {
   CrosshairCanvasRenderer,
   type CrosshairStyleId,
 } from '../console/crosshairCanvas.js';
-import type { CvarRegistry } from '../console/cvarRegistry.js';
+import { DEFAULT_Q2_M_PITCH, type CvarRegistry } from '../console/cvarRegistry.js';
 import {
   KeybindStore,
   formatKeyLabel,
@@ -232,6 +232,29 @@ const CONTROLS_FALLBACK_CSS = `
   display: inline-flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+.dp3-ctrl-mouse-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.dp3-ctrl-mouse-toggle:hover {
+  border-color: rgba(57, 211, 83, 0.55);
+  background: rgba(57, 211, 83, 0.1);
+}
+.dp3-ctrl-mouse-toggle input[type='checkbox'] {
+  margin: 0;
+  accent-color: #39d353;
+  cursor: pointer;
 }
 .dp3-ctrl-btn {
   cursor: pointer;
@@ -608,6 +631,7 @@ export class ControlsPanelController {
   private keybindsSectionEl: HTMLElement | null = null;
   private crosshairSectionEl: HTMLElement | null = null;
   private noticeEl: HTMLElement | null = null;
+  private invertMouseInputEl: HTMLInputElement | null = null;
   private keycapRefs: KeycapSlotRef[] = [];
 
   // Crosshair editor DOM refs
@@ -640,6 +664,7 @@ export class ControlsPanelController {
   private captureCleanups: (() => void)[] = [];
   private unsubKeybinds: (() => void) | null = null;
   private unsubCrosshairCvars: (() => void) | null = null;
+  private unsubMouseCvars: (() => void) | null = null;
 
   constructor(options: ControlsPanelOptions) {
     this.keybinds = options.keybinds;
@@ -718,6 +743,32 @@ export class ControlsPanelController {
 
     const toolbar = document.createElement('div');
     toolbar.className = 'dp3-ctrl-toolbar';
+
+    const invertWrap = document.createElement('label');
+    invertWrap.className = 'dp3-ctrl-mouse-toggle';
+    invertWrap.setAttribute('for', 'dp3-ctrl-invert-mouse');
+    const invertCb = document.createElement('input');
+    invertCb.id = 'dp3-ctrl-invert-mouse';
+    invertCb.type = 'checkbox';
+    const invertLabel = document.createElement('span');
+    invertLabel.textContent = 'Invert Mouse (Y-Axis)';
+    const onInvertChange = () => {
+      const enabled = Boolean(invertCb.checked);
+      const curPitch = this.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+      const absPitch = Math.abs(curPitch) >= 0.001 ? Math.abs(curPitch) : DEFAULT_Q2_M_PITCH;
+      this.cvars.set('m_pitch', enabled ? -absPitch : absPitch, { archive: true, silent: true });
+      this.cvars.set('m_invert', enabled, { archive: true });
+      this.setNotice(
+        enabled ? 'Invert Mouse (Y-Axis) enabled (m_invert 1).' : 'Invert Mouse (Y-Axis) disabled (m_invert 0).',
+        'ok',
+      );
+    };
+    invertCb.addEventListener('change', onInvertChange);
+    this.cleanups.push(() => invertCb.removeEventListener('change', onInvertChange));
+    invertWrap.appendChild(invertCb);
+    invertWrap.appendChild(invertLabel);
+    toolbar.appendChild(invertWrap);
+    this.invertMouseInputEl = invertCb;
 
     const toolbarActions = document.createElement('div');
     toolbarActions.className = 'dp3-ctrl-toolbar-actions';
@@ -872,10 +923,14 @@ export class ControlsPanelController {
       this.syncCrosshairControls();
       this.previewRenderer?.renderIfDirty();
     });
+    this.unsubMouseCvars = this.cvars.onChange('m_*', () => {
+      this.syncMouseControls();
+    });
 
     this.syncSubTabDom();
     this.syncBackdropDom();
     this.syncKeybindRows();
+    this.syncMouseControls();
     this.syncCrosshairControls();
     this.previewRenderer?.renderIfDirty();
     return true;
@@ -1365,6 +1420,13 @@ export class ControlsPanelController {
     }
   }
 
+  syncMouseControls(): void {
+    if (!this.invertMouseInputEl) return;
+    const invFlag = Boolean(this.cvars.getBoolean('m_invert') ?? false);
+    const mPitch = this.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+    this.invertMouseInputEl.checked = invFlag || mPitch < 0;
+  }
+
   syncCrosshairControls(): void {
     const style = Math.round(this.cvars.getNumber('cl_crosshair_style') ?? 2);
     const color = (this.cvars.getString('cl_crosshair_color') ?? '#39ff88').toLowerCase();
@@ -1504,6 +1566,8 @@ export class ControlsPanelController {
     this.unsubKeybinds = null;
     this.unsubCrosshairCvars?.();
     this.unsubCrosshairCvars = null;
+    this.unsubMouseCvars?.();
+    this.unsubMouseCvars = null;
     this.previewRenderer?.dispose();
     this.previewRenderer = null;
     for (let i = 0; i < this.cleanups.length; i++) {
@@ -1518,6 +1582,7 @@ export class ControlsPanelController {
     this.keybindsSectionEl = null;
     this.crosshairSectionEl = null;
     this.noticeEl = null;
+    this.invertMouseInputEl = null;
     this.keycapRefs = [];
     this.previewStageEl = null;
     this.previewCanvasEl = null;

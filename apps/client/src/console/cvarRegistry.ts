@@ -77,6 +77,22 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     description: 'Mouse look sensitivity multiplier (0.1-10.0).',
   },
   {
+    name: 'm_invert',
+    type: 'boolean',
+    defaultValue: false,
+    archive: true,
+    description: 'Invert vertical (Y-axis) mouse look (1/0).',
+  },
+  {
+    name: 'm_pitch',
+    type: 'number',
+    defaultValue: 0.022,
+    min: -0.25,
+    max: 0.25,
+    archive: true,
+    description: 'Classic Quake 2 vertical mouse pitch scale (negative inverts Y-axis, e.g. -0.022).',
+  },
+  {
     name: 'name',
     type: 'string',
     defaultValue: 'Blitz',
@@ -875,6 +891,27 @@ export class CvarRegistry {
       }
     }
   }
+}
+
+export const DEFAULT_Q2_M_PITCH = 0.022;
+
+/**
+ * Computes signed vertical pitch delta (radians) from raw mouse `dy`, honoring
+ * `m_invert` and classic Quake 2 / DP2 `m_pitch` (where `-0.022` inverts Y-axis).
+ */
+export function computeVerticalPitchDelta(
+  dy: number,
+  mouseSensRad: number,
+  invertMouse: boolean,
+  mPitch: number = DEFAULT_Q2_M_PITCH,
+): number {
+  if (!Number.isFinite(dy) || !Number.isFinite(mouseSensRad) || dy === 0 || mouseSensRad === 0) {
+    return 0;
+  }
+  const absPitch = Number.isFinite(mPitch) ? Math.abs(mPitch) : DEFAULT_Q2_M_PITCH;
+  const pitchScale = absPitch >= 0.001 ? absPitch / DEFAULT_Q2_M_PITCH : 1.0;
+  const sign = invertMouse ? -1 : 1;
+  return -dy * mouseSensRad * pitchScale * sign;
 }
 
 export function createDefaultCvarRegistry(storage?: StorageLike | null): CvarRegistry {

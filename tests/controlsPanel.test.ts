@@ -9,6 +9,8 @@ import {
 import {
   CvarRegistry,
   DEFAULT_CVAR_DEFS,
+  DEFAULT_Q2_M_PITCH,
+  computeVerticalPitchDelta,
   type StorageLike,
 } from '../apps/client/src/console/cvarRegistry.js';
 import {
@@ -848,6 +850,60 @@ describe('Wave 5 Phase 1: Visual Controls Panel & Live Crosshair Editor (control
       expect(CROSSHAIR_CVAR_NAMES.length).toBe(7);
 
       reloadedPanel.dispose();
+    });
+  });
+
+  it('supports Invert Mouse (Y-Axis) via Settings UI, Controls toolbar, m_invert & classic Q2 m_pitch -0.022', async () => {
+    const sens = 0.0021;
+    // Normal mouse: pushing forward (dy < 0) looks UP (+pitch)
+    expect(computeVerticalPitchDelta(-20, sens, false, DEFAULT_Q2_M_PITCH)).toBeCloseTo(20 * sens, 8);
+    // Inverted mouse: pushing forward (dy < 0) looks DOWN (-pitch), pulling back (dy > 0) looks UP (+pitch)
+    expect(computeVerticalPitchDelta(-20, sens, true, -DEFAULT_Q2_M_PITCH)).toBeCloseTo(-20 * sens, 8);
+    expect(computeVerticalPitchDelta(20, sens, true, -DEFAULT_Q2_M_PITCH)).toBeCloseTo(20 * sens, 8);
+    // Custom vertical pitch scale (2x default m_pitch)
+    expect(computeVerticalPitchDelta(10, sens, true, -0.044)).toBeCloseTo(20 * sens, 8);
+
+    await withFakeDomEnv(async ({ body }) => {
+      const storage = createMemoryStorage();
+      const keybinds = new KeybindStore({ storage });
+      const cvars = createDefaultCvarRegistry(storage);
+
+      expect(cvars.getBoolean('m_invert')).toBe(false);
+      expect(cvars.getNumber('m_pitch')).toBeCloseTo(DEFAULT_Q2_M_PITCH, 6);
+
+      const host = new FakeElement('div');
+      body.appendChild(host);
+      const panel = new ControlsPanelController({ keybinds, cvars });
+      expect(panel.mount(host as unknown as HTMLElement)).toBe(true);
+
+      const invertCb = host.querySelector('#dp3-ctrl-invert-mouse')!;
+      expect(invertCb).not.toBeNull();
+      expect(invertCb.checked).toBe(false);
+
+      // Toggle ON in Controls UI -> archives m_invert true & m_pitch -0.022
+      invertCb.checked = true;
+      invertCb.dispatchEvent('change');
+      expect(cvars.getBoolean('m_invert')).toBe(true);
+      expect(cvars.getNumber('m_pitch')).toBeCloseTo(-DEFAULT_Q2_M_PITCH, 6);
+
+      const cfg = buildAutoexecConfig(keybinds, cvars);
+      expect(cfg).toContain('seta m_invert 1');
+      expect(cfg).toContain('seta m_pitch -0.022');
+
+      // Console change `m_invert 0` + `m_pitch 0.022` live-syncs Controls checkbox OFF
+      cvars.set('m_invert', false, { archive: true });
+      cvars.set('m_pitch', DEFAULT_Q2_M_PITCH, { archive: true });
+      expect(invertCb.checked).toBe(false);
+
+      // Classic Quake 2 `m_pitch -0.022` live-syncs Controls checkbox ON
+      cvars.set('m_pitch', -DEFAULT_Q2_M_PITCH, { archive: true });
+      expect(invertCb.checked).toBe(true);
+
+      // Persistence across reload (zero login!)
+      const reloadedCvars = createDefaultCvarRegistry(storage);
+      expect(reloadedCvars.getNumber('m_pitch')).toBeCloseTo(-DEFAULT_Q2_M_PITCH, 6);
+
+      panel.dispose();
     });
   });
 

@@ -86,7 +86,9 @@ import type { ArmoryBenchController } from './render/armory/armoryBench.js';
 import { PaintVfxSystem, TEAM_CSS, TEAM_HEX } from './render/paintVfx.js';
 import { PballAssetLoader } from './render/textures.js';
 import {
+  DEFAULT_Q2_M_PITCH,
   attachDp2Console,
+  computeVerticalPitchDelta,
   keyboardCodeToQ2Key,
   mouseButtonToQ2Key,
   type ConsoleDropGearKind,
@@ -285,6 +287,7 @@ interface RemoteInterp {
 interface UserSettings {
   callsign: string;
   sensitivity: number;
+  invertMouse: boolean;
   fov: number;
   volume: number;
   preset: QualityPreset;
@@ -323,6 +326,7 @@ function loadSettings(): UserSettings {
   const defaults: UserSettings = {
     callsign: 'Blitz',
     sensitivity: 1.0,
+    invertMouse: false,
     fov: 98,
     volume: 0.85,
     preset: 'esports',
@@ -355,6 +359,7 @@ function loadSettings(): UserSettings {
     return {
       callsign: typeof parsed.callsign === 'string' && parsed.callsign.trim() ? parsed.callsign.trim().slice(0, 18) : defaults.callsign,
       sensitivity: typeof parsed.sensitivity === 'number' && Number.isFinite(parsed.sensitivity) ? clampNum(parsed.sensitivity, 0.25, 3.0) : defaults.sensitivity,
+      invertMouse: typeof parsed.invertMouse === 'boolean' ? parsed.invertMouse : defaults.invertMouse,
       fov: typeof parsed.fov === 'number' && Number.isFinite(parsed.fov) ? clampNum(Math.round(parsed.fov), 80, 115) : defaults.fov,
       volume: typeof parsed.volume === 'number' && Number.isFinite(parsed.volume) ? clampNum(parsed.volume, 0, 1) : defaults.volume,
       preset,
@@ -588,6 +593,7 @@ class Dp3WebApp {
   private readonly presetBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('#preset-group .preset-btn'));
   private readonly sensSlider = document.getElementById('sens-slider') as HTMLInputElement;
   private readonly sensValEl = document.getElementById('sens-val')!;
+  private readonly invertMouseToggle = document.getElementById('invert-mouse-toggle') as HTMLInputElement | null;
   private readonly fovSlider = document.getElementById('fov-slider') as HTMLInputElement;
   private readonly fovValEl = document.getElementById('fov-val')!;
   private readonly volSlider = document.getElementById('vol-slider') as HTMLInputElement;
@@ -2914,6 +2920,7 @@ class Dp3WebApp {
     this.mouseSensRad = BASE_MOUSE_SENS * this.settings.sensitivity;
     this.sensSlider.value = this.settings.sensitivity.toFixed(2);
     this.sensValEl.textContent = `${this.settings.sensitivity.toFixed(2)}×`;
+    if (this.invertMouseToggle) this.invertMouseToggle.checked = this.settings.invertMouse;
 
     this.fovSlider.value = String(this.settings.fov);
     this.fovValEl.textContent = `${this.settings.fov}°`;
@@ -3085,6 +3092,10 @@ class Dp3WebApp {
     const cv = this.dp2Console.cvars;
     cv.set('fov', this.settings.fov, { silent: true });
     cv.set('sensitivity', this.settings.sensitivity, { silent: true });
+    cv.set('m_invert', this.settings.invertMouse, { silent: true });
+    const curMPitch = cv.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+    const absMPitch = Math.abs(curMPitch) >= 0.001 ? Math.abs(curMPitch) : DEFAULT_Q2_M_PITCH;
+    cv.set('m_pitch', this.settings.invertMouse ? -absMPitch : absMPitch, { silent: true });
     cv.set('name', this.settings.callsign, { silent: true });
     cv.set('cl_showfps', this.settings.showGraph, { silent: true });
     cv.set('cl_camera_feel', this.settings.cameraFeel, { silent: true });
@@ -3121,6 +3132,30 @@ class Dp3WebApp {
         this.sensSlider.value = this.settings.sensitivity.toFixed(2);
         this.sensValEl.textContent = `${val.toFixed(2)}×`;
         saveSettings(this.settings);
+        break;
+      }
+      case 'm_invert': {
+        const enabled = Boolean(value);
+        this.settings.invertMouse = enabled;
+        if (this.invertMouseToggle) this.invertMouseToggle.checked = enabled;
+        const curPitch = this.dp2Console.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+        const absPitch = Math.abs(curPitch) >= 0.001 ? Math.abs(curPitch) : DEFAULT_Q2_M_PITCH;
+        this.dp2Console.cvars.set('m_pitch', enabled ? -absPitch : absPitch, {
+          silent: true,
+          archive: true,
+        });
+        saveSettings(this.settings);
+        break;
+      }
+      case 'm_pitch': {
+        const pitchVal = Number(value);
+        if (Number.isFinite(pitchVal)) {
+          const enabled = pitchVal < 0;
+          this.settings.invertMouse = enabled;
+          if (this.invertMouseToggle) this.invertMouseToggle.checked = enabled;
+          this.dp2Console.cvars.set('m_invert', enabled, { silent: true, archive: true });
+          saveSettings(this.settings);
+        }
         break;
       }
       case 'name': {
@@ -3678,6 +3713,19 @@ class Dp3WebApp {
       saveSettings(this.settings);
     });
 
+    this.invertMouseToggle?.addEventListener('change', () => {
+      const enabled = Boolean(this.invertMouseToggle!.checked);
+      this.settings.invertMouse = enabled;
+      const curPitch = this.dp2Console.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+      const absPitch = Math.abs(curPitch) >= 0.001 ? Math.abs(curPitch) : DEFAULT_Q2_M_PITCH;
+      this.dp2Console.cvars.set('m_pitch', enabled ? -absPitch : absPitch, {
+        archive: true,
+        silent: true,
+      });
+      this.dp2Console.cvars.set('m_invert', enabled, { archive: true });
+      saveSettings(this.settings);
+    });
+
     this.fovSlider.addEventListener('input', () => {
       const fov = clampNum(Math.round(parseFloat(this.fovSlider.value) || 98), 80, 115);
       this.settings.fov = fov;
@@ -3986,13 +4034,16 @@ class Dp3WebApp {
 
   private applyMouseDelta(dx: number, dy: number): void {
     this.yaw -= dx * this.mouseSensRad;
-    const nextPitch = this.pitch - dy * this.mouseSensRad;
+    const mPitch = this.dp2Console.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+    const pitchDelta = computeVerticalPitchDelta(dy, this.mouseSensRad, this.settings.invertMouse, mPitch);
+    const nextPitch = this.pitch + pitchDelta;
     this.pitch = nextPitch < -1.46 ? -1.46 : nextPitch > 1.46 ? 1.46 : nextPitch;
-    this.cameraJuice.pushMouseDelta(dx, dy);
+    const pitchSign = this.settings.invertMouse ? -1 : 1;
+    this.cameraJuice.pushMouseDelta(dx, dy * pitchSign);
     const swayScale =
       this.settings.cameraFeel === 'pure_q2' ? 0 : this.settings.cameraFeel === 'subtle' ? 0.5 : 1.0;
     if (swayScale > 0) {
-      this.fpRig.pushLookDelta?.(dx * swayScale, dy * swayScale);
+      this.fpRig.pushLookDelta?.(dx * swayScale, dy * pitchSign * swayScale);
     }
   }
 
@@ -5009,7 +5060,10 @@ class Dp3WebApp {
       if (this.demoStudio?.isReplaying()) {
         if (this.replayDragLooking && this.demoStudio.player.getState().povMode === 'free') {
           this.replayFreeYaw -= e.movementX * this.mouseSensRad;
-          const nextP = this.replayFreePitch - e.movementY * this.mouseSensRad;
+          const mPitch = this.dp2Console.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+          const nextP =
+            this.replayFreePitch +
+            computeVerticalPitchDelta(e.movementY, this.mouseSensRad, this.settings.invertMouse, mPitch);
           this.replayFreePitch = clampNum(nextP, -1.46, 1.46);
         }
         return;

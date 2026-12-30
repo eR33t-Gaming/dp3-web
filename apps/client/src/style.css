@@ -2110,6 +2110,21 @@ body.hud-clean-mode #dp3-chat-hud {
   gap: 10px;
 }
 
+.mouse-options-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.mouse-options-row .toggle-row {
+  margin-top: 0;
+}
+
 .slider-field {
   display: flex;
   flex-direction: column;
