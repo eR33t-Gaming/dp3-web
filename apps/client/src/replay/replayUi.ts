@@ -476,12 +476,53 @@ export function formatPlaybackSpeed(speed: number): string {
 }
 
 /**
- * Pure helper formatting replay camera mode labels cleanly (`1P POV`, `3P CHASE`, `FREE CAM`).
+ * Pure helper formatting replay camera mode labels cleanly (`1P POV`, `3P Chase`, `Free Cam`).
  */
 export function formatCameraModeLabel(mode: ReplayPovMode): string {
-  if (mode === 'third_person') return '3P CHASE';
-  if (mode === 'free') return 'FREE CAM';
+  if (mode === 'third_person') return '3P Chase';
+  if (mode === 'free') return 'Free Cam';
   return '1P POV';
+}
+
+const REPLAY_BRAND_CASING: Readonly<Record<string, string>> = Object.freeze({
+  er33t: 'eR33t',
+  dop: 'dOp',
+  pbcup: 'PBCup',
+  dp2: 'DP2',
+  dp3: 'DP3',
+  ctf: 'CTF',
+  tdm: 'TDM',
+  koth: 'KOTH',
+  co2: 'CO₂',
+  vs: 'vs',
+});
+
+function formatReplayDemoName(raw: string): string {
+  const clean = raw.trim().replace(/\.(?:dm2|dp3demo)$/i, '');
+  const tokens = clean.split(/[_\-\s]+/).filter(Boolean);
+  if (tokens.length === 0) return clean;
+  let start = 0;
+  if (/^reel\d+$/i.test(tokens[0]) && tokens.length > 1) start = 1;
+  let matchSuffix = '';
+  const words: string[] = [];
+  for (let i = start; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const m = /^m(\d+)$/i.exec(tok);
+    if (m && i === tokens.length - 1 && words.length > 0) {
+      matchSuffix = `Match ${m[1]}`;
+      continue;
+    }
+    const branded = REPLAY_BRAND_CASING[tok.toLowerCase()];
+    words.push(branded ?? (tok.charAt(0).toUpperCase() + tok.slice(1).toLowerCase()));
+  }
+  const base = words.join(' ').trim() || clean;
+  return matchSuffix ? `${base} · ${matchSuffix}` : base;
+}
+
+function formatReplayMapName(mapName: string): string {
+  const low = mapName.trim().toLowerCase();
+  if (low === 'pbcup') return 'PBCup';
+  return mapName.trim();
 }
 
 /**
@@ -627,7 +668,7 @@ export class ReplayUi {
     const dot = document.createElement('span');
     dot.className = 'dp3-rpl-dot';
     const titleEl = document.createElement('span');
-    titleEl.textContent = 'REPLAY STUDIO';
+    titleEl.textContent = 'Replay Studio';
     badge.appendChild(dot);
     badge.appendChild(titleEl);
     const timeEl = document.createElement('span');
@@ -661,7 +702,7 @@ export class ReplayUi {
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.className = 'dp3-rpl-btn primary';
-    playBtn.textContent = '▶ PLAY';
+    playBtn.textContent = '▶ Play';
     const speedBtn = document.createElement('button');
     speedBtn.type = 'button';
     speedBtn.className = 'dp3-rpl-btn speed';
@@ -680,7 +721,7 @@ export class ReplayUi {
     const povBtn = document.createElement('button');
     povBtn.type = 'button';
     povBtn.className = 'dp3-rpl-btn pov';
-    povBtn.textContent = 'POV · FREE';
+    povBtn.textContent = 'Free Cam';
     povBtn.title = 'Cycle camera mode (1P POV / 3P Chase / Free Cam)';
     const nextPovBtn = document.createElement('button');
     nextPovBtn.type = 'button';
@@ -702,17 +743,17 @@ export class ReplayUi {
     const copyLinkBtn = document.createElement('button');
     copyLinkBtn.type = 'button';
     copyLinkBtn.className = 'dp3-rpl-btn dp3-rpl-copy';
-    copyLinkBtn.textContent = 'COPY LINK';
+    copyLinkBtn.textContent = 'Copy Link';
     copyLinkBtn.title = 'Copy shareable ?demo= replay URL at current timestamp & camera mode';
     copyLinkBtn.style.display = 'none';
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
     dlBtn.className = 'dp3-rpl-btn dp3-rp-desktop-only';
-    dlBtn.textContent = 'SAVE .DP3DEMO';
+    dlBtn.textContent = 'Save .dp3demo';
     const loadBtn = document.createElement('button');
     loadBtn.type = 'button';
     loadBtn.className = 'dp3-rpl-btn dp3-rp-desktop-only';
-    loadBtn.textContent = 'LOAD';
+    loadBtn.textContent = 'Load';
     loadBtn.title = 'Load .dp3demo or classic DP2 .dm2 demo file (or drag & drop onto bar)';
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
@@ -721,7 +762,7 @@ export class ReplayUi {
     const exitBtn = document.createElement('button');
     exitBtn.type = 'button';
     exitBtn.className = 'dp3-rpl-btn exit';
-    exitBtn.textContent = 'EXIT [ESC]';
+    exitBtn.textContent = 'Exit [Esc]';
     rightGroup.appendChild(copyLinkBtn);
     rightGroup.appendChild(dlBtn);
     rightGroup.appendChild(loadBtn);
@@ -1036,14 +1077,17 @@ export class ReplayUi {
     const demo = this.player.getDemo();
 
     if (this.titleEl) {
-      const mapLabel = st.mapName ? `${st.mapName.toUpperCase()} · ${st.mode.toUpperCase()}` : 'NO DEMO';
+      const demoLabel = demo?.header.sourceFilename
+        ? formatReplayDemoName(demo.header.sourceFilename)
+        : '';
+      const mapLabel = st.mapName ? `${formatReplayMapName(st.mapName)} · ${st.mode.toUpperCase()}` : 'No Demo';
       const prefix =
         demo?.header.sourceFormat === 'dm2'
           ? 'DM2'
           : demo?.header.isHighlight
-            ? 'HIGHLIGHT'
-            : 'REPLAY';
-      const titleText = `${prefix} · ${mapLabel}`;
+            ? 'Highlight'
+            : 'Replay';
+      const titleText = demoLabel ? `${prefix} · ${demoLabel} · ${mapLabel}` : `${prefix} · ${mapLabel}`;
       if (titleText !== this.lastTitleText) {
         this.lastTitleText = titleText;
         this.titleEl.textContent = titleText;
@@ -1052,7 +1096,7 @@ export class ReplayUi {
 
     if (this.playBtnEl && this.lastPlaying !== st.playing) {
       this.lastPlaying = st.playing;
-      this.playBtnEl.textContent = st.playing ? '⏸ PAUSE' : '▶ PLAY';
+      this.playBtnEl.textContent = st.playing ? '⏸ Pause' : '▶ Play';
     }
 
     if (this.timeEl) {
@@ -1083,8 +1127,8 @@ export class ReplayUi {
       const povPrefix = st.povMode === 'third_person' ? '3P' : 'POV';
       const povText =
         st.povMode === 'free'
-          ? 'FREE CAM'
-          : `${povPrefix} · ${st.povPlayerName || st.povPlayerId || 'NONE'}`;
+          ? 'Free Cam'
+          : `${povPrefix} · ${st.povPlayerName || st.povPlayerId || 'None'}`;
       if (povText !== this.lastPovText) {
         this.lastPovText = povText;
         this.povBtnEl.textContent = povText;

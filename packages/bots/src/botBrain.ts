@@ -31,9 +31,11 @@ import {
   BunkerSnapInput,
   BunkerSnapOutput,
   BunkerSnapState,
+  EndgameUrgencyOutput,
   EscortGoalOutput,
   FriendlySeparationOutput,
   HumanAimSpreadOutput,
+  HumanFlagYieldOutput,
   OPENING_ROLLOUT_DURATION_MS,
   OpenBurstState,
   RolloutTargetKind,
@@ -44,6 +46,8 @@ import {
   computeHumanAimSpreadInto,
   computeHumanReactionMs,
   computeStrafeJumpRolloutInto,
+  evaluateEndgameUrgencyInto,
+  evaluateHumanFlagYieldInto,
   evaluateSuppressionEconomy,
   findRolloutPowerPickupInto,
   isScrimOrMatchStandDown,
@@ -166,6 +170,24 @@ const SCRATCH_SEP_OUT: FriendlySeparationOutput = {
   sepRight: 0,
   active: false,
   neighborCount: 0,
+  humanCrosshairYield: false,
+};
+
+const SCRATCH_ENDGAME: EndgameUrgencyOutput = {
+  active: false,
+  remainingMs: 0,
+  teamScore: 0,
+  bestEnemyScore: 0,
+  scoreDeficit: 0,
+};
+
+const SCRATCH_FLAG_YIELD: HumanFlagYieldOutput = {
+  shouldYield: false,
+  humanId: null,
+  goalX: 0,
+  goalY: 0,
+  goalZ: 0,
+  priorityThreatId: null,
 };
 
 const STUCK_WINDOW_MS = 800;
@@ -2250,6 +2272,9 @@ interface BotMemory {
   tacticalSmokeX: number;
   tacticalSmokeY: number;
   tacticalSmokeZ: number;
+  // Wave 9: Human-aware flag yield & final-60s endgame urgency state
+  endgameUrgent: boolean;
+  yieldingFlagToHumanId: string | null;
 }
 
 function wrapAngleDelta(delta: number): number {
@@ -2351,6 +2376,8 @@ export class BotDirector {
       suppressing: mem.wasSuppressing,
       suppressBallsRemaining: mem.suppressBallsRemaining,
       escortingCarrierId: mem.escortCarrierId,
+      endgameUrgent: mem.endgameUrgent,
+      yieldingFlagToHumanId: mem.yieldingFlagToHumanId,
     };
   }
 
@@ -2474,6 +2501,8 @@ export class BotDirector {
         tacticalSmokeX: 0,
         tacticalSmokeY: 0,
         tacticalSmokeZ: 0,
+        endgameUrgent: false,
+        yieldingFlagToHumanId: null,
       };
       this.memories.set(bot.id, mem);
     }
@@ -2737,6 +2766,9 @@ export class BotDirector {
     mem.detourActive = false;
     mem.tacticalGrenadeActive = false;
     mem.tacticalSmokeActive = false;
+    mem.yieldingFlagToHumanId = null;
+    const endgameUrgent = evaluateEndgameUrgencyInto(this.world, team, SCRATCH_ENDGAME);
+    mem.endgameUrgent = endgameUrgent;
 
     // 1. Carrying flag -> sprint home to OUR team's base to capture!
     if (bot.carryingFlagId) {
@@ -2783,7 +2815,9 @@ export class BotDirector {
       if (SCRATCH_WAVE6_GOAL.handled) {
         mem.wave6Role = SCRATCH_WAVE6_GOAL.modeRole;
         mem.wave6LanePref = SCRATCH_WAVE6_GOAL.preferredLane;
-        mem.wave6RepathMs = SCRATCH_WAVE6_GOAL.repathIntervalMs;
+        mem.wave6RepathMs = endgameUrgent
+          ? Math.max(260, Math.round(SCRATCH_WAVE6_GOAL.repathIntervalMs * 0.75))
+          : SCRATCH_WAVE6_GOAL.repathIntervalMs;
         mem.priorityThreatId = SCRATCH_WAVE6_GOAL.priorityEnemyId;
         if (SCRATCH_WAVE6_GOAL.grenadeTargetActive) {
           mem.tacticalGrenadeActive = true;
@@ -2797,6 +2831,69 @@ export class BotDirector {
           mem.tacticalSmokeY = SCRATCH_WAVE6_GOAL.smokeTargetY;
           mem.tacticalSmokeZ = SCRATCH_WAVE6_GOAL.smokeTargetZ;
         }
+        // Wave 9 Final-60s Endgame Urgency: pull passive anchors/pickup shoppers directly onto objective!
+        if (
+          endgameUrgent &&
+          wave6Kind === 'koth' &&
+          wave6State?.hillOrigin &&
+          (wave6State.hillOwnerTeam !== team || wave6State.hillContested === true) &&
+          SCRATCH_WAVE6_GOAL.modeRole === 'perimeter_anchor'
+        ) {
+          mem.wave6Role = 'hill_rusher';
+          mem.wave6LanePref = 99;
+          this.setGoal(
+            mem,
+            wave6State.hillOrigin[0],
+            wave6State.hillOrigin[1],
+            wave6State.hillOrigin[2],
+          );
+          return;
+        }
+        if (
+          endgameUrgent &&
+          wave6Kind === 'siege' &&
+          wave6State?.siegeObjectiveOrigin &&
+          wave6State.attackerTeam === team &&
+          SCRATCH_WAVE6_GOAL.modeRole === 'siege_attacker'
+        ) {
+          mem.wave6Role = 'siege_breacher';
+          mem.wave6LanePref = 99;
+          this.setGoal(
+            mem,
+            wave6State.siegeObjectiveOrigin[0],
+            wave6State.siegeObjectiveOrigin[1],
+            wave6State.siegeObjectiveOrigin[2],
+          );
+          return;
+        }
+        if (
+          endgameUrgent &&
+          wave6Kind === 'tdm' &&
+          SCRATCH_WAVE6_GOAL.modeRole === 'pickup_opportunist'
+        ) {
+          let urgentEnemy: SimPlayer | null = null;
+          let urgentDistSq = Infinity;
+          for (let i = 0; i < players.length; i++) {
+            const p = players[i];
+            if (!p.alive || p.isSpectator || p.team === team) continue;
+            const dSq = (p.pmove.origin[0] - bx) ** 2 + (p.pmove.origin[1] - by) ** 2;
+            if (dSq < urgentDistSq) {
+              urgentDistSq = dSq;
+              urgentEnemy = p;
+            }
+          }
+          if (urgentEnemy) {
+            mem.wave6Role = 'lane_hunter';
+            mem.wave6LanePref = 99;
+            this.setGoal(
+              mem,
+              urgentEnemy.pmove.origin[0],
+              urgentEnemy.pmove.origin[1],
+              urgentEnemy.pmove.origin[2],
+            );
+            return;
+          }
+        }
         this.setGoal(mem, SCRATCH_WAVE6_GOAL.goalX, SCRATCH_WAVE6_GOAL.goalY, SCRATCH_WAVE6_GOAL.goalZ);
         return;
       }
@@ -2804,8 +2901,8 @@ export class BotDirector {
       mem.wave6Role = null;
     }
 
-    // 1c. Opportunistic nearby safe dropped upgrade / needed CO2 within ~160u
-    if (!isInstagib && !mem.targetId && this.findNearbyDroppedGearGoal(bot, now, SCRATCH_GOAL)) {
+    // 1c. Opportunistic nearby safe dropped upgrade / needed CO2 within ~160u (skipped during final-60s urgency!)
+    if (!endgameUrgent && !isInstagib && !mem.targetId && this.findNearbyDroppedGearGoal(bot, now, SCRATCH_GOAL)) {
       mem.detourActive = true;
       this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
       return;
@@ -2893,12 +2990,12 @@ export class BotDirector {
         return;
       }
 
-      // 2d. Opening Strafe-Jump Rollout (first 3.6s off spawn):
+      // 2d. Opening Strafe-Jump Rollout (first 3.6s off spawn; bypassed during final-60s endgame urgency!):
       //     Flankers & Escorts race for midfield power markers (Carbine/Automag/Autococker) or wing bunkers;
       //     Anchors burst to forward home bunkers; Runners blast down lane toward center/enemy flag!
       const timeAliveMs = now - mem.spawnTimeMs;
       const isCenterFlag = this.world.flags.length === 1 && this.world.flags[0].team === 0;
-      if (timeAliveMs < OPENING_ROLLOUT_DURATION_MS) {
+      if (!endgameUrgent && timeAliveMs < OPENING_ROLLOUT_DURATION_MS) {
         const myNodeRoll = this.nav.nearestNode(bot.pmove.origin);
         const myCompRoll = myNodeRoll >= 0 ? this.nav.componentId[myNodeRoll] : this.nav.mainComponent;
         if (
@@ -2941,34 +3038,38 @@ export class BotDirector {
         mem.rolloutKind = 'flag_lane';
       }
 
-      // 2e. Anchor pushes to forward midfield bunker (NEVER camps spawn!) and collapses if ANY enemy threatens base
+      // 2e. Anchor pushes to forward midfield bunker (NEVER camps spawn!) and collapses if ANY enemy threatens base.
+      //     During final-60s endgame urgency (tied/trailing), anchors skip passive bunker cycling and commit to the flag push!
       if (mem.role === 'anchor') {
         const ownBase = this.teamBaseCenters[team];
+        const intruderRadius = endgameUrgent ? 520 : 950;
         if (ownBase) {
           for (let i = 0; i < players.length; i++) {
             const p = players[i];
             if (!p.alive || p.isSpectator || p.team === team) continue;
             const dBase = Math.hypot(p.pmove.origin[0] - ownBase[0], p.pmove.origin[1] - ownBase[1]);
-            if (dBase < 950) {
+            if (dBase < intruderRadius) {
               this.setGoal(mem, p.pmove.origin[0], p.pmove.origin[1], p.pmove.origin[2]);
               return;
             }
           }
         }
-        // Push to contested midfield/forward bunker node (cycles every 9s to stay active!)
-        const zone = this.nav.defenseNodes[team];
-        const cycle = Math.floor(now / 9000) + bot.slot;
-        const idx =
-          cycle % 2 === 0 || zone.length === 0
-            ? this.pickMidfieldNode(mem.lane, cycle)
-            : zone[cycle % Math.min(zone.length, 8)];
-        if (idx >= 0) {
-          this.setGoal(mem, this.nav.nodeX[idx], this.nav.nodeY[idx], this.nav.nodeZ[idx]);
-          return;
+        if (!endgameUrgent) {
+          // Push to contested midfield/forward bunker node (cycles every 9s to stay active!)
+          const zone = this.nav.defenseNodes[team];
+          const cycle = Math.floor(now / 9000) + bot.slot;
+          const idx =
+            cycle % 2 === 0 || zone.length === 0
+              ? this.pickMidfieldNode(mem.lane, cycle)
+              : zone[cycle % Math.min(zone.length, 8)];
+          if (idx >= 0) {
+            this.setGoal(mem, this.nav.nodeX[idx], this.nav.nodeY[idx], this.nav.nodeZ[idx]);
+            return;
+          }
         }
       }
 
-      // 2f. Runners, Escorts (pre-pickup) & Flankers push nearest REACHABLE enemy or neutral center flag!
+      // 2f. Runners, Escorts (pre-pickup), Flankers (& urgent Anchors) push nearest REACHABLE enemy or neutral center flag!
       const myNode = this.nav.nearestNode(bot.pmove.origin);
       const myComp = myNode >= 0 ? this.nav.componentId[myNode] : this.nav.mainComponent;
       const bzGoal = bot.pmove.origin[2];
@@ -2989,6 +3090,22 @@ export class BotDirector {
       }
       if (bestFlagIdx >= 0 && bestFlagScore < 100000) {
         const fl = this.world.flags[bestFlagIdx];
+        // Wave 9 Human Flag-Yield Courtesy: if an alive human teammate is closer or within ~140u
+        // moving toward this flag, yield the grab cleanly and flank/cover their approach lane!
+        if (
+          evaluateHumanFlagYieldInto(
+            bot,
+            fl.origin,
+            players,
+            this.teamBaseCenters[team] ?? this.nav.teamAnchors[team],
+            SCRATCH_FLAG_YIELD,
+          )
+        ) {
+          mem.yieldingFlagToHumanId = SCRATCH_FLAG_YIELD.humanId;
+          mem.priorityThreatId = SCRATCH_FLAG_YIELD.priorityThreatId;
+          this.setGoal(mem, SCRATCH_FLAG_YIELD.goalX, SCRATCH_FLAG_YIELD.goalY, SCRATCH_FLAG_YIELD.goalZ);
+          return;
+        }
         this.setGoal(mem, fl.origin[0], fl.origin[1], fl.origin[2]);
         return;
       }
@@ -3051,7 +3168,7 @@ export class BotDirector {
         }
         const ownZone = this.nav.defenseNodes[team];
         const cycle = Math.floor(now / 9500) + bot.slot;
-        if ((mem.role === 'anchor' && timeAliveMs < 16000) || timeAliveMs < 3800) {
+        if (!endgameUrgent && ((mem.role === 'anchor' && timeAliveMs < 16000) || timeAliveMs < 3800)) {
           const defIdx =
             ownZone.length > 0
               ? this.pickCoverNode(ownZone, cycle)
@@ -3061,8 +3178,14 @@ export class BotDirector {
             return;
           }
         }
-        // Mid-round: hold covered midfield bunker positions; after 12s (or 20s for anchors) push deliberately to finish round
-        const pushDelayMs = mem.role === 'anchor' ? 20000 : 12000;
+        // Mid-round: hold covered midfield bunker positions; shorten push delay during final-60s endgame urgency!
+        const pushDelayMs = endgameUrgent
+          ? mem.role === 'anchor'
+            ? 6000
+            : 3500
+          : mem.role === 'anchor'
+            ? 20000
+            : 12000;
         if (timeAliveMs < pushDelayMs || !closestEnemy) {
           const coverIdx = this.pickCoverNode(this.nav.midfieldByLane[mem.lane], cycle);
           if (coverIdx >= 0) {
@@ -3209,6 +3332,8 @@ export class BotDirector {
           mem.openBurstState.shotsRemaining = 4;
           mem.openBurstState.pauseUntilMs = 0;
           mem.rolloutKind = 'none';
+          mem.endgameUrgent = false;
+          mem.yieldingFlagToHumanId = null;
           mem.stuckCount = 0;
           mem.unstuckUntilMs = 0;
           mem.padFlightUntilMs = 0;
@@ -3302,6 +3427,8 @@ export class BotDirector {
         mem.snapState.phase = 'open';
         mem.rolloutKind = 'none';
         mem.priorityThreatId = null;
+        mem.endgameUrgent = false;
+        mem.yieldingFlagToHumanId = null;
         mem.padFlightUntilMs = 0;
         mem.doorWaitStartMs = 0;
         mem.breakTargetActive = false;
@@ -3341,6 +3468,8 @@ export class BotDirector {
         mem.openBurstState.burstsCompleted = 0;
         mem.rolloutKind = 'none';
         mem.priorityThreatId = null;
+        mem.endgameUrgent = false;
+        mem.yieldingFlagToHumanId = null;
         mem.checkX = bot.pmove.origin[0];
         mem.checkY = bot.pmove.origin[1];
         mem.checkZ = bot.pmove.origin[2];
@@ -3527,6 +3656,7 @@ export class BotDirector {
       if (
         !target &&
         !bot.carryingFlagId &&
+        !mem.endgameUrgent &&
         !bot.noAir &&
         !isInstagib &&
         !mem.detourActive &&
@@ -3539,6 +3669,38 @@ export class BotDirector {
         mem.pathLen = 0;
         mem.pathIdx = 0;
         mem.nextRepathMs = now + 750;
+      }
+
+      // Fast 16Hz Human Flag-Yield check: if bot is currently heading directly onto an enemy/neutral
+      // flag and a human teammate catches up within yield range, pivot to cover immediately before touching it!
+      if (
+        mode === 'ctf' &&
+        !bot.carryingFlagId &&
+        !mem.yieldingFlagToHumanId &&
+        now < mem.nextRepathMs &&
+        this.world.flags.length > 0 &&
+        ((tick + mem.stagger) & 3) === 0
+      ) {
+        for (let fi = 0; fi < this.world.flags.length; fi++) {
+          const fl = this.world.flags[fi];
+          if (fl.team === bot.team || fl.state === 'carried') continue;
+          const gdx = mem.goalX - fl.origin[0];
+          const gdy = mem.goalY - fl.origin[1];
+          if (gdx * gdx + gdy * gdy <= 48 * 48) {
+            if (
+              evaluateHumanFlagYieldInto(
+                bot,
+                fl.origin,
+                players,
+                this.teamBaseCenters[bot.team] ?? this.nav.teamAnchors[bot.team],
+                SCRATCH_FLAG_YIELD,
+              )
+            ) {
+              mem.nextRepathMs = 0;
+            }
+            break;
+          }
+        }
       }
 
       if (now >= mem.nextRepathMs || (mem.pathLen === 0 && !mem.detourActive)) {
@@ -3561,16 +3723,21 @@ export class BotDirector {
             mem.wave6LanePref,
           );
           mem.pathIdx = 0;
-          const jitterMod = wave6Kind === 'pong' ? 140 : 360;
+          const jitterMod = wave6Kind === 'pong' ? 140 : mem.endgameUrgent ? 260 : 360;
           mem.nextRepathMs = now + mem.wave6RepathMs + ((bot.slot * 173 + tick * 7) % jitterMod);
         } else {
-          // Runners carrying flags, active escorts, noAir CO2 sprints & 1v1 duelists take fastest route; else lane cohesion
-          const activelyEscorting = mem.role === 'escort' && mem.escortCarrierId !== null;
-          const lanePref = bot.carryingFlagId || activelyEscorting || bot.noAir || isDuel ? 99 : mem.lane;
+          // Runners carrying flags, active escorts/human-yield cover, noAir CO2 sprints & 1v1 duelists take fastest route; else lane cohesion
+          const activelyEscorting =
+            (mem.role === 'escort' && mem.escortCarrierId !== null) ||
+            mem.yieldingFlagToHumanId !== null;
+          const lanePref =
+            bot.carryingFlagId || activelyEscorting || bot.noAir || isDuel || mem.endgameUrgent
+              ? 99
+              : mem.lane;
           mem.pathLen = this.nav.findPathInto(bot.pmove.origin, SCRATCH_P0, mem.pathIds, mem.pathFlags, lanePref);
           mem.pathIdx = 0;
-          // Stagger repath intervals so multiple bots never spike A* on the same tick (escorts track carrier tightly!)
-          const baseRepath = activelyEscorting
+          // Stagger repath intervals so multiple bots never spike A* on the same tick (escorts & final-60s urgency track tightly!)
+          let baseRepath = activelyEscorting
             ? 440
             : this.nav.nodes.length > 1000
               ? isDuel || isInstagib
@@ -3579,7 +3746,11 @@ export class BotDirector {
               : isDuel || isInstagib
                 ? 850
                 : 1100;
-          const jitterMod = activelyEscorting ? 160 : 600;
+          let jitterMod = activelyEscorting ? 160 : 600;
+          if (mem.endgameUrgent && !activelyEscorting) {
+            baseRepath = Math.max(360, Math.round(baseRepath * 0.75));
+            jitterMod = Math.max(160, Math.round(jitterMod * 0.75));
+          }
           mem.nextRepathMs = now + baseRepath + ((bot.slot * 173 + tick * 7) % jitterMod);
         }
       }
@@ -4331,8 +4502,9 @@ export class BotDirector {
 
       if (needClimb) wantJump = true;
 
-      // Lightweight friendly anti-clumping separation (`minSep = 68u`) so teammates fan out cleanly
-      // across lanes, doorways & bunkers instead of stacking (flag carriers keep lane priority!).
+      // Lightweight friendly anti-clumping separation (`minSep = 68u` bot-bot, `>= 96u` around human
+      // teammates + forward crosshair corridor sidestep) so teammates fan out cleanly across lanes,
+      // doorways & bunkers without body-blocking peeks or walking into a human's line of fire!
       if (
         !isRidingPlat &&
         !isJumpPadAirborne &&
@@ -4341,7 +4513,11 @@ export class BotDirector {
       ) {
         computeFriendlySeparationInto(bot, players, lookYaw, SCRATCH_SEP_OUT);
         if (SCRATCH_SEP_OUT.active) {
-          const sepWeight = bot.carryingFlagId ? 0.35 : 0.80;
+          const sepWeight = bot.carryingFlagId
+            ? 0.35
+            : SCRATCH_SEP_OUT.humanCrosshairYield
+              ? 0.95
+              : 0.80;
           forward += SCRATCH_SEP_OUT.sepForward * sepWeight;
           right += SCRATCH_SEP_OUT.sepRight * sepWeight;
         }

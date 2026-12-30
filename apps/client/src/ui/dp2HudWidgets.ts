@@ -620,14 +620,14 @@ export class Dp2HudWidgets {
     if (this.gearHintEl) {
       this.gearHintEl.classList.toggle('urgent', state.noAir && !state.swapping);
       if (state.swapping) {
-        this.gearHintEl.textContent = 'Swapping fresh CO2 tank...';
+        this.gearHintEl.textContent = 'Swapping fresh CO₂ tank...';
       } else if (state.noAir) {
         this.gearHintEl.textContent =
           state.spareCount > 0
-            ? 'NO AIR · type emptyco2 to swap spare'
-            : 'NO AIR · pick up CO2 or type emptyco2';
+            ? 'No Air · Press N to swap spare CO₂'
+            : 'No Air · Pick up CO₂ or press N';
       } else {
-        this.gearHintEl.textContent = '~ dropgun · dropflag · emptyco2';
+        this.gearHintEl.textContent = 'Drop: J Flag · B Marker · N CO₂';
       }
     }
     return state;

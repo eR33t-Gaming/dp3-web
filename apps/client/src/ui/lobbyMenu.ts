@@ -271,6 +271,62 @@ export function buildReplayShareUrl(
   return `${normalizedBase}?${params.toString()}`;
 }
 
+const BRAND_TOKEN_CASING: Readonly<Record<string, string>> = Object.freeze({
+  er33t: 'eR33t',
+  dop: 'dOp',
+  pbcup: 'PBCup',
+  dp2: 'DP2',
+  dp3: 'DP3',
+  ctf: 'CTF',
+  tdm: 'TDM',
+  koth: 'KOTH',
+  co2: 'CO₂',
+  vs: 'vs',
+});
+
+/**
+ * Humanizes classic DP2/DP3 demo filenames and catalog titles using eR33t Gaming house casing
+ * (e.g., `reel1_dop_vs_er33t_m1.dm2` -> `dOp vs eR33t · Match 1`).
+ */
+export function formatDemoDisplayTitle(rawNameOrFilename: string): string {
+  const trimmed = typeof rawNameOrFilename === 'string' ? rawNameOrFilename.trim() : '';
+  if (!trimmed) return 'Classic Demo';
+
+  const stripped = trimmed.replace(/\.(?:dm2|dp3demo)$/i, '');
+  const tokens = stripped.split(/[_\-\s]+/).filter(Boolean);
+  if (tokens.length === 0) return trimmed;
+
+  let startIdx = 0;
+  let reelLabel = '';
+  if (/^reel\d+$/i.test(tokens[0]) && tokens.length > 1) {
+    reelLabel = `Reel ${tokens[0].slice(4)}`;
+    startIdx = 1;
+  }
+
+  let matchSuffix = '';
+  const bodyWords: string[] = [];
+  for (let i = startIdx; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const low = tok.toLowerCase();
+    const matchNum = /^m(\d+)$/i.exec(tok);
+    if (matchNum && i === tokens.length - 1 && bodyWords.length > 0) {
+      matchSuffix = `Match ${matchNum[1]}`;
+      continue;
+    }
+    const branded = BRAND_TOKEN_CASING[low];
+    if (branded) {
+      bodyWords.push(branded);
+    } else if (/^\d+$/.test(tok)) {
+      bodyWords.push(tok);
+    } else {
+      bodyWords.push(tok.charAt(0).toUpperCase() + tok.slice(1).toLowerCase());
+    }
+  }
+
+  const mainTitle = bodyWords.join(' ').trim() || reelLabel || stripped;
+  return matchSuffix ? `${mainTitle} · ${matchSuffix}` : mainTitle;
+}
+
 export function formatDemoFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -898,11 +954,11 @@ export class LobbyMenuController {
       if (featured) {
         const classicBadge = document.createElement('span');
         classicBadge.className = 'demo-classic-badge';
-        classicBadge.textContent = 'CLASSIC';
+        classicBadge.textContent = 'Classic';
         titleLine.appendChild(classicBadge);
       }
       const nameSpan = document.createElement('span');
-      nameSpan.textContent = demo.name || demo.filename;
+      nameSpan.textContent = formatDemoDisplayTitle(demo.name || demo.filename);
       titleLine.appendChild(nameSpan);
 
       const metaLine = document.createElement('div');
@@ -956,9 +1012,9 @@ export class LobbyMenuController {
       const watchBtn = document.createElement('button');
       watchBtn.type = 'button';
       watchBtn.className = 'btn-secondary demo-watch-btn';
-      watchBtn.textContent = 'WATCH';
+      watchBtn.textContent = 'Watch';
       watchBtn.addEventListener('click', () => {
-        this.setReplaysStatus(`Loading ${demo.name || demo.filename}...`, 'info');
+        this.setReplaysStatus(`Loading ${formatDemoDisplayTitle(demo.name || demo.filename)}...`, 'info');
         this.replaysCallbacks.onLoadDemoUrl?.(demo);
       });
 

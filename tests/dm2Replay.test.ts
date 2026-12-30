@@ -34,6 +34,8 @@ import {
   isSupportedDemoFilename,
   loadDemoFromUrl,
   parseDemoDeepLink,
+  resolveDefaultDemoStartMs,
+  resolveDemoPovPlayerId,
   parseDm2,
   peekDm2Meta,
   stripDp2FormatCodes,
@@ -825,4 +827,41 @@ describe('Wave 2 Team 4: Conditional real DP2 .dm2 demo corpus smoke tests', () 
       expect(snapMid.players.length).toBeGreaterThanOrEqual(1);
     }
   }, 20_000);
+
+  it('supports &pov=<name>, auto-skip >12s dead warmup, and deferred playback on demo deep-links', () => {
+    const parsed = parseDemoDeepLink('?demo=reel3_er33t_vs_dop.dm2&t=450&cam=third&pov=DirtyTaco');
+    expect(parsed).not.toBeNull();
+    expect(parsed!.filename).toBe('reel3_er33t_vs_dop.dm2');
+    expect(parsed!.timeSec).toBe(450);
+    expect(parsed!.cam).toBe('third');
+    expect(parsed!.pov).toBe('DirtyTaco');
+
+    const mockHeader = {
+      durationMs: 1_600_000,
+      roster: [
+        { id: 'dm2_p0', name: '[Devilz]Matze', team: 2 as const, isBot: false },
+        { id: 'dm2_p2', name: '[eR33t]DirtyTaco', team: 1 as const, isBot: false },
+        { id: 'dm2_p3', name: '[eR33t]', team: 2 as const, isBot: false },
+      ],
+      markers: [
+        { timeMs: 87_000, tick: 870, frameIndex: 870, kind: 'round' as const, label: 'Round started...' },
+        { timeMs: 94_000, tick: 940, frameIndex: 940, kind: 'elim' as const, label: 'First elim' },
+      ],
+    } as unknown as Parameters<typeof resolveDemoPovPlayerId>[0];
+
+    expect(resolveDemoPovPlayerId(mockHeader, 'DirtyTaco')).toBe('dm2_p2');
+    expect(resolveDemoPovPlayerId(mockHeader, 'dirtytaco')).toBe('dm2_p2');
+    expect(resolveDemoPovPlayerId(mockHeader, 'dm2_p0')).toBe('dm2_p0');
+    expect(resolveDemoPovPlayerId(mockHeader, 'nonexistent')).toBeNull();
+
+    // Skips 87s dead warmup -> starts at 84s (3s before Round 1 breakout)
+    expect(resolveDefaultDemoStartMs(mockHeader)).toBe(84_000);
+
+    // Keeps fast-starting demos (<=12s first marker) at 0s
+    const fastHeader = {
+      ...mockHeader,
+      markers: [{ timeMs: 3_000, tick: 30, frameIndex: 30, kind: 'elim' as const, label: 'Instant action' }],
+    };
+    expect(resolveDefaultDemoStartMs(fastHeader)).toBe(0);
+  });
 });

@@ -58,6 +58,22 @@ export interface CvarSetOptions {
 
 export const CVAR_STORAGE_KEY = 'dp3_q2_cvars_v1';
 
+/** UI mouse sensitivity slider bounds (console `sensitivity` allows 0.1–10.0). */
+export const UI_SENS_MIN = 0.1;
+export const UI_SENS_MAX = 8.0;
+
+/** Classic Q2/DP2 viewmodel handedness modes: 0=Right, 1=Left, 2=Hidden. */
+export type ViewmodelHandMode = 0 | 1 | 2;
+
+export const VIEWMODEL_HAND_LABELS: Readonly<Record<ViewmodelHandMode, string>> = Object.freeze({
+  0: 'Right',
+  1: 'Left',
+  2: 'Hidden',
+});
+
+export const GAMMA_MIN = 0.75;
+export const GAMMA_MAX = 1.45;
+
 export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
   // Camera & Input
   {
@@ -74,7 +90,7 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     defaultValue: 1.0,
     min: 0.1,
     max: 10.0,
-    description: 'Mouse look sensitivity multiplier (0.1-10.0).',
+    description: 'Mouse look sensitivity multiplier (0.1-10.0; UI slider 0.10-8.00).',
   },
   {
     name: 'm_invert',
@@ -91,6 +107,23 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     max: 0.25,
     archive: true,
     description: 'Classic Quake 2 vertical mouse pitch scale (negative inverts Y-axis, e.g. -0.022).',
+  },
+  {
+    name: 'hand',
+    type: 'number',
+    defaultValue: 0,
+    min: 0,
+    max: 2,
+    integer: true,
+    archive: true,
+    description: 'Viewmodel handedness: 0=Right, 1=Left, 2=Hidden.',
+  },
+  {
+    name: 'cl_toggle_crouch',
+    type: 'boolean',
+    defaultValue: false,
+    archive: true,
+    description: 'Toggle crouch/slide instead of holding crouch key (1/0).',
   },
   {
     name: 'name',
@@ -203,6 +236,15 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     type: 'boolean',
     defaultValue: false,
     description: 'Enable half-res Ground-Truth Ambient Occlusion in ULTRA preset.',
+  },
+  {
+    name: 'r_gamma',
+    type: 'number',
+    defaultValue: 1.0,
+    min: GAMMA_MIN,
+    max: GAMMA_MAX,
+    archive: true,
+    description: 'Display brightness/exposure multiplier for dark maps on dim monitors (0.75-1.45).',
   },
   {
     name: 'r_atmosphere',

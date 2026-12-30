@@ -1,7 +1,6 @@
 import * as THREE from 'three/webgpu';
 import { isTeamId, type TeamColorsMap, type TeamId, type Vec3 } from '@dp3/bsp';
 import { Q2_TO_M } from '../render/bspMesh.js';
-import { q2PointToThree } from './practiceVfx.js';
 import {
   DEFAULT_TEAM_PALETTE_MODE,
   resolveTeamDisplayHex,
@@ -71,6 +70,10 @@ function tagGamemodeObject<T extends THREE.Object3D>(obj: T): T {
   obj.castShadow = false;
   obj.receiveShadow = false;
   return obj;
+}
+
+function q2PointToThree(v: Vec3, out: THREE.Vector3): THREE.Vector3 {
+  return out.set(v[0] * Q2_TO_M, v[2] * Q2_TO_M, -v[1] * Q2_TO_M);
 }
 
 function clamp01(v: number | undefined): number {

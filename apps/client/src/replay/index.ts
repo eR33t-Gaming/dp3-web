@@ -46,6 +46,7 @@ export interface DemoDeepLink {
   assetUrl: string;
   timeSec?: number;
   cam?: ReplayCameraMode;
+  pov?: string;
 }
 
 export interface DemoStudioBridge {
@@ -69,6 +70,8 @@ export interface LoadDemoOptions {
   autoPlay?: boolean;
   showUi?: boolean;
   filename?: string;
+  /** When true and no explicit seek time is provided, skip >12s pre-match warmup cleanly. */
+  skipWarmup?: boolean;
 }
 
 export interface DemoStudioHandle {
@@ -119,7 +122,55 @@ function parseDeepLinkCamera(raw: string | null): ReplayCameraMode | undefined {
 }
 
 /**
- * Parses shareable replay deep-links from a query string (e.g. `?demo=reel1_dop_vs_er33t_m1.dm2&t=42&cam=third`
+ * Computes a smart initial seek time (ms) that skips long pre-match dead warmups (> 12s)
+ * by starting 3s before the first round/elim/grab/capture marker.
+ */
+export function resolveDefaultDemoStartMs(header: DemoHeader): number {
+  const markers = header.markers;
+  if (!Array.isArray(markers) || markers.length === 0) return 0;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    if (
+      m &&
+      (m.kind === 'round' || m.kind === 'elim' || m.kind === 'grab' || m.kind === 'capture') &&
+      Number.isFinite(m.timeMs) &&
+      m.timeMs >= 0 &&
+      m.timeMs < earliestMs
+    ) {
+      earliestMs = m.timeMs;
+    }
+  }
+  if (!Number.isFinite(earliestMs) || earliestMs <= 12_000) return 0;
+  return Math.max(0, Math.min(header.durationMs, earliestMs - 3_000));
+}
+
+/**
+ * Resolves a human-friendly `&pov=<name>` query (e.g. `DirtyTaco`, `Blitz`, `dm2_p2`)
+ * against the demo's roster (exact id/name first, then case-insensitive substring).
+ */
+export function resolveDemoPovPlayerId(header: DemoHeader, povQuery: string): string | null {
+  if (typeof povQuery !== 'string') return null;
+  const needle = povQuery.trim().toLowerCase();
+  if (needle.length === 0) return null;
+  const roster = header.roster ?? [];
+  for (let i = 0; i < roster.length; i++) {
+    const r = roster[i];
+    if (r.id.toLowerCase() === needle || r.name.toLowerCase() === needle) {
+      return r.id;
+    }
+  }
+  for (let i = 0; i < roster.length; i++) {
+    const r = roster[i];
+    if (r.name.toLowerCase().includes(needle)) {
+      return r.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses shareable replay deep-links from a query string (e.g. `?demo=reel3_er33t_vs_dop.dm2&t=450&cam=third&pov=DirtyTaco`
  * or `?watch=reel2_dop_vs_er33t_m3.dm2`). Returns `null` if missing or unsafe.
  */
 export function parseDemoDeepLink(search: string): DemoDeepLink | null {
@@ -164,11 +215,19 @@ export function parseDemoDeepLink(search: string): DemoDeepLink | null {
     out.cam = cam;
   }
 
+  const rawPov = params.get('pov');
+  if (rawPov !== null) {
+    const cleanedPov = rawPov.replace(/[\0-\x1f]/g, '').trim().slice(0, 48);
+    if (cleanedPov.length > 0) {
+      out.pov = cleanedPov;
+    }
+  }
+
   return out;
 }
 
 /**
- * Builds a clean shareable `?demo=<filename>` URL with optional `&t=<roundedSec>` (> 0) and `&cam=<first|third|free>`.
+ * Builds a clean shareable `?demo=<filename>` URL with optional `&t=<roundedSec>` (> 0), `&cam=<first|third|free>`, and `&pov=<name>`.
  * Returns `null` if `filename` fails `isSafeDemoFilename`.
  */
 export function buildDemoShareUrl(
@@ -176,6 +235,7 @@ export function buildDemoShareUrl(
   filename: string,
   timeSec?: number,
   cam?: ReplayCameraMode | ReplayPovMode,
+  pov?: string,
 ): string | null {
   if (!isSafeDemoFilename(filename)) return null;
   const cleanName = filename.trim();
@@ -189,6 +249,12 @@ export function buildDemoShareUrl(
   }
   if (cam !== undefined) {
     parts.push(`cam=${toReplayCameraMode(cam)}`);
+  }
+  if (typeof pov === 'string') {
+    const cleanPov = pov.replace(/[\0-\x1f]/g, '').trim().slice(0, 48);
+    if (cleanPov.length > 0) {
+      parts.push(`pov=${encodeURIComponent(cleanPov)}`);
+    }
   }
 
   const base = (originOrBaseUrl || '').split('?')[0].split('#')[0].trim();
@@ -451,7 +517,8 @@ export function createDemoStudio(
 
       bridge.onReplayStart?.(header);
 
-      const initialSnap = player.seekTime(0);
+      const initialMs = opts.skipWarmup ? resolveDefaultDemoStartMs(header) : 0;
+      const initialSnap = player.seekTime(initialMs);
       if (initialSnap) {
         const st = player.getState();
         bridge.onReplayFrame?.(initialSnap, st.povPlayerId, st.povMode);
@@ -493,13 +560,23 @@ export function createDemoStudio(
       const header = await handle.loadDemoUrl(link.assetUrl, {
         ...opts,
         filename: link.filename,
+        skipWarmup: false,
       });
+      const targetMs =
+        link.timeSec !== undefined && Number.isFinite(link.timeSec)
+          ? Math.max(0, Math.min(header.durationMs, link.timeSec * 1000))
+          : resolveDefaultDemoStartMs(header);
+      if (targetMs > 0) {
+        player.seekTime(targetMs);
+      }
+      if (link.pov) {
+        const matchedPovId = resolveDemoPovPlayerId(header, link.pov);
+        if (matchedPovId) {
+          player.setPovPlayer(matchedPovId);
+        }
+      }
       if (link.cam) {
         player.setCameraMode(link.cam);
-      }
-      if (link.timeSec !== undefined && Number.isFinite(link.timeSec) && link.timeSec > 0) {
-        const targetMs = Math.max(0, Math.min(header.durationMs, link.timeSec * 1000));
-        player.seekTime(targetMs);
       }
       emitCurrentFrame();
       if (ui.isVisible()) {

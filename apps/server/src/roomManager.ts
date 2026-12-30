@@ -8,9 +8,12 @@ import {
   GameMode,
   GrenadeEvent,
   MatchWorld,
+  PUBLIC_ROOM_TIME_LIMIT_SEC,
+  PUBLIC_SCORE_LIMITS,
   PlayerInputPacket,
   RoomSettings,
   RoomSummary,
+  SCRIM_TIME_LIMIT_SEC,
   SIM_TICK_RATE,
   ScrimConfigUpdate,
   ScrimState,
@@ -20,8 +23,11 @@ import {
   SplatEvent,
   TeamId,
   WorldSnapshot,
+  buildPublicRoomSettings,
+  buildScrimRoomSettings,
   encodeBinarySnapshot,
   getEffectiveScoreLimit,
+  getPublicScoreLimit,
   isGameMode,
   isLagCompMode,
   isPhysicsPresetId,
@@ -54,6 +60,7 @@ const CHAT_RATE_LIMIT_WINDOW_MS = 4000;
 const SAFE_MAP_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const CALLVOTE_PRESET_ALIASES = new Set(['q2', 'pure', 'golden', 'classic', 'museum', 'b48']);
 export const SCRIM_IDLE_REAP_MS = 120_000;
+export { PUBLIC_ROOM_TIME_LIMIT_SEC, PUBLIC_SCORE_LIMITS, SCRIM_TIME_LIMIT_SEC };
 
 export interface GameRoomScrimOptions {
   slug: string;
@@ -102,6 +109,7 @@ export class GameRoom {
     maxPlayers = 8,
     scrimOpts?: GameRoomScrimOptions,
     private readonly onMatchComplete?: (summary: MatchSummaryRecord) => void,
+    initialSettings?: Partial<RoomSettings>,
   ) {
     this.id = id;
     this.name = name;
@@ -120,7 +128,10 @@ export class GameRoom {
       map = maps.getMap('builtin_speedball');
     }
     const safeMode: GameMode = isGameMode(mode) ? mode : 'ctf';
-    this.world = new MatchWorld(id, name, map, safeMode);
+    const resolvedSettings = scrimOpts
+      ? buildScrimRoomSettings(safeMode, initialSettings)
+      : buildPublicRoomSettings(safeMode, initialSettings);
+    this.world = new MatchWorld(id, name, map, safeMode, resolvedSettings);
     this.world.setMapPool(maps.listCatalog());
     if (scrimOpts) {
       this.world.enableScrim(scrimOpts.slug, {
@@ -317,12 +328,43 @@ export class GameRoom {
     return { activeTotal, activeHumans, teamCounts, botCounts };
   }
 
+  getTeamHumanCap(): number {
+    if (this.world.mode === 'duel') {
+      return Math.max(1, Math.floor(Math.min(4, this.maxPlayers) / 2));
+    }
+    return Math.max(1, Math.floor(this.maxPlayers / this.world.activeTeamCount));
+  }
+
+  private chooseHumanJoinTeam(): TeamId {
+    const numTeams = this.world.activeTeamCount;
+    const teamCap = this.getTeamHumanCap();
+    const stats = this.getActiveTeamStats();
+    let best: TeamId | null = null;
+    let bestHumans = Infinity;
+    let bestTotal = Infinity;
+    for (let t = 1 as TeamId; t <= numTeams; t = (t + 1) as TeamId) {
+      const humansOnTeam = stats.teamCounts[t] - stats.botCounts[t];
+      if (humansOnTeam >= teamCap) continue;
+      if (
+        best === null ||
+        humansOnTeam < bestHumans ||
+        (humansOnTeam === bestHumans && stats.teamCounts[t] < bestTotal)
+      ) {
+        best = t;
+        bestHumans = humansOnTeam;
+        bestTotal = stats.teamCounts[t];
+      }
+    }
+    return best ?? this.world.chooseBalancedTeam();
+  }
+
   /**
    * Always keeps the room alive at target roster size across all 8 modes
    * (e.g. 4v4 = 8 on 2-team, 2v2v2v2 = 8 on 4-team maps, or 1v1/2v2 in duel):
    * - As humans join, bots retire cleanly one-for-one until pure humans.
    * - As humans leave or move to voluntary spectator (incl. Auto-Director), bots smoothly backfill!
-   * - After team switches, bots rebalance evenly across all active teams (1..activeTeamCount)!
+   * - After team switches (including friends stacking on a bot-padded team), bots rebalance
+   *   evenly across all active teams (1..activeTeamCount)!
    * - Respects scrim `botsEnabled: false` by retiring all bots cleanly.
    */
   rebalanceBots(): void {
@@ -335,17 +377,25 @@ export class GameRoom {
 
     const numTeams = this.world.activeTeamCount;
     const initial = this.getActiveTeamStats();
+    let maxTeamHumans = 0;
+    for (let t = 1 as TeamId; t <= numTeams; t = (t + 1) as TeamId) {
+      const teamHumans = initial.teamCounts[t] - initial.botCounts[t];
+      if (teamHumans > maxTeamHumans) maxTeamHumans = teamHumans;
+    }
     const targetTotal =
       this.world.mode === 'duel'
         ? Math.max(
             2,
             Math.min(
-              4,
-              initial.activeHumans <= 1
-                ? 2
-                : initial.activeHumans % 2 === 0
-                  ? initial.activeHumans
-                  : initial.activeHumans + 1,
+              Math.min(4, this.maxPlayers),
+              Math.max(
+                maxTeamHumans * 2,
+                initial.activeHumans <= 1
+                  ? 2
+                  : initial.activeHumans % 2 === 0
+                    ? initial.activeHumans
+                    : initial.activeHumans + 1,
+              ),
             ),
           )
         : this.maxPlayers;
@@ -367,9 +417,16 @@ export class GameRoom {
 
     // 2. Backfill bots onto lightest active teams across 1..activeTeamCount
     while (stats.activeTotal < targetTotal) {
-      const team = this.world.chooseBalancedTeam();
+      let lightest: TeamId = 1;
+      let minCount = Infinity;
+      for (let t = 1 as TeamId; t <= numTeams; t = (t + 1) as TeamId) {
+        if (stats.teamCounts[t] < minCount) {
+          minCount = stats.teamCounts[t];
+          lightest = t;
+        }
+      }
       const botId = `bot_${this.id}_${Math.random().toString(36).slice(2, 8)}`;
-      this.world.addPlayer(botId, this.bots.nextBotCallsign(), true, team);
+      this.world.addPlayer(botId, this.bots.nextBotCallsign(), true, lightest);
       stats = this.getActiveTeamStats();
     }
 
@@ -398,7 +455,7 @@ export class GameRoom {
   }
 
   addHuman(conn: ClientConnection, name: string, spectate = false): void {
-    const team = this.world.chooseBalancedTeam();
+    const team = this.chooseHumanJoinTeam();
     if (!spectate) {
       this.world.retireOneBot(team);
     }
@@ -570,7 +627,7 @@ export class GameRoom {
     }
 
     try {
-      const changed = this.world.joinTeam(playerId, team);
+      const changed = this.world.joinTeam(playerId, team, this.getTeamHumanCap());
       if (changed) {
         this.rebalanceBots();
       }
@@ -593,7 +650,7 @@ export class GameRoom {
     if (this.switchingMap) return false;
     if (!this.world.players.has(playerId)) return false;
     try {
-      const changed = this.world.switchTeam(playerId);
+      const changed = this.world.switchTeam(playerId, this.getTeamHumanCap());
       if (changed) {
         this.rebalanceBots();
       }
@@ -770,7 +827,14 @@ export class GameRoom {
       if (!this.analyticsFinalizedForMatch && this.world.matchOver) {
         this.finalizeCurrentMatch(Date.now());
       }
+      const prevMode = this.world.mode;
       const prevSettings = { ...this.world.settings };
+      const nextSettings: RoomSettings = { ...prevSettings };
+      if (!this.isScrim && nextMode !== prevMode) {
+        if (prevSettings.scoreLimit === getPublicScoreLimit(prevMode)) {
+          nextSettings.scoreLimit = getPublicScoreLimit(nextMode);
+        }
+      }
       const prevScrim = this.world.scrim
         ? {
             hostPlayerId: this.world.scrim.hostPlayerId ?? null,
@@ -790,7 +854,7 @@ export class GameRoom {
           spectateMode: p.spectateMode,
         }));
 
-      const nextWorld = new MatchWorld(this.id, this.name, nextMap, nextMode, prevSettings);
+      const nextWorld = new MatchWorld(this.id, this.name, nextMap, nextMode, nextSettings);
       nextWorld.setMapPool(this.maps.listCatalog());
       if (this.isScrim && this.scrimSlug) {
         nextWorld.enableScrim(this.scrimSlug, prevScrim ?? undefined);
@@ -1140,7 +1204,11 @@ export class RoomManager {
     this.roomsVersion++;
   }
 
-  createRoom(mapName: string, mode: GameMode): GameRoom {
+  createRoom(
+    mapName: string,
+    mode: GameMode,
+    initialSettings?: Partial<RoomSettings>,
+  ): GameRoom {
     const id = `room-${this.roomSeq}`;
     const label = `eR33t Live #${this.roomSeq}`;
     this.roomSeq++;
@@ -1154,6 +1222,7 @@ export class RoomManager {
       this.maxPlayersPerRoom,
       undefined,
       this.handleMatchComplete,
+      initialSettings,
     );
     this.rooms.set(id, room);
     this.roomsVersion++;
@@ -1181,6 +1250,7 @@ export class RoomManager {
     mapName?: string,
     mode?: GameMode,
     botsEnabled?: boolean,
+    initialSettings?: Partial<RoomSettings>,
   ): { room: GameRoom; slug: string; created: boolean } {
     let slug: string;
     if (rawSlug !== undefined) {
@@ -1214,6 +1284,7 @@ export class RoomManager {
         botsEnabled: botsEnabled ?? false,
       },
       this.handleMatchComplete,
+      initialSettings,
     );
     room.emptySinceMs = Date.now();
     this.rooms.set(id, room);

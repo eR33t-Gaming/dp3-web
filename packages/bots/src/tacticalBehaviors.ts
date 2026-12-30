@@ -8,6 +8,7 @@ import {
   PHYSICS_PRESETS,
   SimPickup,
   SimPlayer,
+  getTeamScore,
   normalizeBarrelId,
   normalizeHopperCapacity,
   normalizeMarkerId,
@@ -38,6 +39,8 @@ export interface BotTacticalSnapshot {
   readonly suppressing: boolean;
   readonly suppressBallsRemaining: number;
   readonly escortingCarrierId: string | null;
+  readonly endgameUrgent?: boolean;
+  readonly yieldingFlagToHumanId?: string | null;
 }
 
 export interface StrafeRolloutOutput {
@@ -811,7 +814,31 @@ export interface FriendlySeparationOutput {
   sepRight: number;
   active: boolean;
   neighborCount: number;
+  humanCrosshairYield?: boolean;
 }
+
+export interface EndgameUrgencyOutput {
+  active: boolean;
+  remainingMs: number;
+  teamScore: number;
+  bestEnemyScore: number;
+  scoreDeficit: number;
+}
+
+export interface HumanFlagYieldOutput {
+  shouldYield: boolean;
+  humanId: string | null;
+  goalX: number;
+  goalY: number;
+  goalZ: number;
+  priorityThreatId: string | null;
+}
+
+export const HUMAN_FLAG_YIELD_DIST_U = 140;
+export const HUMAN_CROWD_MIN_SEP_U = 96;
+export const HUMAN_CROSSHAIR_CORRIDOR_LEN_U = 210;
+export const HUMAN_CROSSHAIR_HALF_WIDTH_U = 58;
+export const ENDGAME_URGENCY_WINDOW_MS = 60_000;
 
 /**
  * Computes authentic human target-acquisition reaction delay strictly in `[150..240] ms`
@@ -950,9 +977,10 @@ export function updateOpenBurstCadenceInto(
 }
 
 /**
- * Lightweight zero-GC friendly separation steering (`minSep = 68u`) so teammates fan out
- * cleanly across lanes, doorways, and bunkers instead of stacking on top of one another
- * (and automatically yield right-of-way to a friendly flag carrier!).
+ * Lightweight zero-GC friendly separation steering (`minSep = 68u` bot-bot, `>= 96u` around human
+ * teammates + active forward crosshair/peek corridor sidestep) so teammates fan out cleanly across
+ * lanes, doorways, and bunkers instead of stacking, body-blocking peeks, or walking into a human's
+ * line of fire (and automatically yield right-of-way to friendly flag carriers!).
  */
 export function computeFriendlySeparationInto(
   bot: SimPlayer,
@@ -965,16 +993,20 @@ export function computeFriendlySeparationInto(
   out.sepRight = 0;
   out.active = false;
   out.neighborCount = 0;
+  out.humanCrosshairYield = false;
 
   const bx = bot.pmove.origin[0];
   const by = bot.pmove.origin[1];
   const bz = bot.pmove.origin[2];
   const team = bot.team;
-  const minSepSq = minSep * minSep;
+  const botMinSepSq = minSep * minSep;
+  const humanMinSep = minSep > HUMAN_CROWD_MIN_SEP_U ? minSep : HUMAN_CROWD_MIN_SEP_U;
+  const humanMinSepSq = humanMinSep * humanMinSep;
 
   let pushX = 0;
   let pushY = 0;
   let neighbors = 0;
+  let yieldedCrosshair = false;
 
   for (let i = 0; i < players.length; i++) {
     const mate = players[i];
@@ -985,15 +1017,73 @@ export function computeFriendlySeparationInto(
     const dx = bx - mate.pmove.origin[0];
     const dy = by - mate.pmove.origin[1];
     const dSq = dx * dx + dy * dy;
-    if (dSq >= minSepSq) continue;
+
+    if (!mate.isBot) {
+      // Human-aware spacing (>= 96u bubble) + forward crosshair/peek corridor avoidance!
+      const hFwdX = Math.cos(mate.yaw);
+      const hFwdY = Math.sin(mate.yaw);
+      const hLeftX = -hFwdY;
+      const hLeftY = hFwdX;
+      const along = dx * hFwdX + dy * hFwdY;
+      const lateral = dx * hLeftX + dy * hLeftY;
+      const absLateral = lateral < 0 ? -lateral : lateral;
+
+      const inCrosshairCorridor =
+        along > 12 &&
+        along < HUMAN_CROSSHAIR_CORRIDOR_LEN_U &&
+        absLateral < HUMAN_CROSSHAIR_HALF_WIDTH_U;
+      const inHumanRadius = dSq < humanMinSepSq;
+
+      if (!inHumanRadius && !inCrosshairCorridor) continue;
+      neighbors++;
+
+      if (inHumanRadius) {
+        const yieldWeight = mate.carryingFlagId ? 1.35 : 1.25;
+        if (dSq < 1.0) {
+          const angle = (bot.slot * 1.73) % (Math.PI * 2);
+          pushX += Math.cos(angle) * yieldWeight;
+          pushY += Math.sin(angle) * yieldWeight;
+        } else {
+          const dist = Math.sqrt(dSq);
+          const strength = ((humanMinSep - dist) / humanMinSep) * yieldWeight;
+          const nx = dx / dist;
+          const ny = dy / dist;
+          // If directly inside the human's forward crosshair cone, dampen straight-down-the-barrel push
+          // so the lateral sidestep cleanly clears their sightline instead of backpedaling down their lane!
+          const radialScale = inCrosshairCorridor ? 0.25 : 1.0;
+          pushX += nx * strength * radialScale;
+          pushY += ny * strength * radialScale;
+
+          if (!inCrosshairCorridor && dist < 44) {
+            const peelSign = bot.slot < mate.slot ? 1 : -1;
+            pushX += -ny * 0.35 * peelSign * strength;
+            pushY += nx * 0.35 * peelSign * strength;
+          }
+        }
+      }
+
+      if (inCrosshairCorridor) {
+        yieldedCrosshair = true;
+        const stepSide =
+          absLateral > 4 ? (lateral >= 0 ? 1 : -1) : (bot.slot & 1) === 0 ? 1 : -1;
+        const latFactor = (HUMAN_CROSSHAIR_HALF_WIDTH_U - absLateral) / HUMAN_CROSSHAIR_HALF_WIDTH_U;
+        const rangeFactor = 1 - (along / HUMAN_CROSSHAIR_CORRIDOR_LEN_U) * 0.45;
+        const crossStrength = (0.60 + 0.65 * latFactor) * rangeFactor;
+        pushX += hLeftX * stepSide * crossStrength;
+        pushY += hLeftY * stepSide * crossStrength;
+      }
+      continue;
+    }
+
+    if (dSq >= botMinSepSq) continue;
 
     neighbors++;
-    // Yield extra cleanly to friendly flag carriers or human teammates!
-    const yieldWeight = mate.carryingFlagId ? 1.25 : !mate.isBot ? 1.15 : 1.0;
+    // Yield extra cleanly to friendly flag carriers!
+    const yieldWeight = mate.carryingFlagId ? 1.25 : 1.0;
 
     if (dSq < 1.0) {
       // Exact overlap tie-breaker: peel cleanly perpendicular using deterministic slot ordering
-      const angle = ((bot.slot * 1.73) % (Math.PI * 2));
+      const angle = (bot.slot * 1.73) % (Math.PI * 2);
       pushX += Math.cos(angle) * yieldWeight;
       pushY += Math.sin(angle) * yieldWeight;
     } else {
@@ -1018,11 +1108,202 @@ export function computeFriendlySeparationInto(
   const mag = Math.hypot(pushX, pushY);
   if (mag < 0.01) return;
 
-  const cappedMag = mag > 0.85 ? 0.85 : mag;
+  const maxMag = yieldedCrosshair ? 0.95 : 0.85;
+  const cappedMag = mag > maxMag ? maxMag : mag;
   const pushYaw = Math.atan2(pushY, pushX);
   const rel = pushYaw - lookYaw;
   out.sepForward = Math.cos(rel) * cappedMag;
   out.sepRight = -Math.sin(rel) * cappedMag;
   out.active = true;
   out.neighborCount = neighbors;
+  out.humanCrosshairYield = yieldedCrosshair;
+}
+
+/**
+ * Evaluates whether a team is inside the final 60s endgame urgency window (`<= 60_000 ms`
+ * remaining on a timed match) while tied or trailing (`teamScore <= bestEnemyScore`).
+ * Zero heap allocations; works across both 2-team and 4-team rooms.
+ */
+export function evaluateEndgameUrgencyInto(
+  world: MatchWorld,
+  team: TeamId,
+  out: EndgameUrgencyOutput,
+): boolean {
+  const overrideRemaining = (world as unknown as { matchTimeRemainingMs?: unknown }).matchTimeRemainingMs;
+  let remainingMs = 0;
+  if (typeof overrideRemaining === 'number' && Number.isFinite(overrideRemaining)) {
+    remainingMs = overrideRemaining;
+  } else if (typeof world.getMatchTimeRemainingMs === 'function') {
+    remainingMs = world.getMatchTimeRemainingMs();
+  }
+
+  const maxTeam = world.activeTeamCount === 4 ? 4 : 2;
+  const teamScore = getTeamScore(world.scores, team);
+  let bestEnemyScore = -Infinity;
+  for (let t = 1; t <= maxTeam; t++) {
+    if (t === team) continue;
+    const enemyScore = getTeamScore(world.scores, t as TeamId);
+    if (enemyScore > bestEnemyScore) {
+      bestEnemyScore = enemyScore;
+    }
+  }
+  if (bestEnemyScore === -Infinity) bestEnemyScore = 0;
+
+  const scoreDeficit = bestEnemyScore - teamScore;
+  const active =
+    remainingMs > 0 &&
+    remainingMs <= ENDGAME_URGENCY_WINDOW_MS &&
+    teamScore <= bestEnemyScore;
+
+  out.active = active;
+  out.remainingMs = remainingMs;
+  out.teamScore = teamScore;
+  out.bestEnemyScore = bestEnemyScore;
+  out.scoreDeficit = scoreDeficit;
+  return active;
+}
+
+/**
+ * Human Flag-Yield Courtesy (zero-GC):
+ * When a bot is approaching an enemy or neutral flag and an alive human teammate is either:
+ * - closer to the flag (within 340u and not retreating away from it), OR
+ * - within `HUMAN_FLAG_YIELD_DIST_U` (`140u`) and moving toward (or standing right beside) the flag,
+ * the bot yields the pickup cleanly and pivots to an escort/cover flank screening the human's
+ * approach & exit lane instead of snatching the flag out from under them!
+ */
+export function evaluateHumanFlagYieldInto(
+  bot: SimPlayer,
+  flagOrigin: Vec3,
+  players: readonly SimPlayer[],
+  homeBase: Vec3 | null,
+  out: HumanFlagYieldOutput,
+): boolean {
+  out.shouldYield = false;
+  out.humanId = null;
+  out.goalX = flagOrigin[0];
+  out.goalY = flagOrigin[1];
+  out.goalZ = flagOrigin[2];
+  out.priorityThreatId = null;
+
+  const fx = flagOrigin[0];
+  const fy = flagOrigin[1];
+  const fz = flagOrigin[2];
+  const botDist = Math.hypot(fx - bot.pmove.origin[0], fy - bot.pmove.origin[1]);
+
+  let bestHuman: SimPlayer | null = null;
+  let bestHumanDist = Infinity;
+
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (
+      p.isBot ||
+      !p.alive ||
+      p.isSpectator ||
+      p.team !== bot.team ||
+      p.carryingFlagId !== null
+    ) {
+      continue;
+    }
+
+    const dz = p.pmove.origin[2] - fz;
+    if (dz > 128 || dz < -128) continue;
+
+    const toFx = fx - p.pmove.origin[0];
+    const toFy = fy - p.pmove.origin[1];
+    const humanDist = Math.hypot(toFx, toFy);
+    if (humanDist > 340) continue;
+
+    let approachSpeed = 0;
+    if (humanDist > 1.0) {
+      approachSpeed = (p.pmove.velocity[0] * toFx + p.pmove.velocity[1] * toFy) / humanDist;
+    }
+
+    const humanCloser = humanDist < botDist && approachSpeed >= -35;
+    const humanNearAndApproaching =
+      humanDist <= HUMAN_FLAG_YIELD_DIST_U && (approachSpeed > 25 || humanDist <= 72);
+
+    if ((humanCloser || humanNearAndApproaching) && humanDist < bestHumanDist) {
+      bestHumanDist = humanDist;
+      bestHuman = p;
+    }
+  }
+
+  if (!bestHuman) return false;
+
+  const hx = bestHuman.pmove.origin[0];
+  const hy = bestHuman.pmove.origin[1];
+  const hz = bestHuman.pmove.origin[2];
+
+  // Check if an enemy is actively threatening the human's flag grab within 520u -> screen them!
+  let threat: SimPlayer | null = null;
+  let bestThreatSq = 520 * 520;
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (!p.alive || p.isSpectator || p.team === bot.team) continue;
+    const dx = p.pmove.origin[0] - hx;
+    const dy = p.pmove.origin[1] - hy;
+    const dz = p.pmove.origin[2] - hz;
+    const dSq = dx * dx + dy * dy + dz * dz * 0.5;
+    if (dSq < bestThreatSq) {
+      bestThreatSq = dSq;
+      threat = p;
+    }
+  }
+
+  let gx: number;
+  let gy: number;
+  let gz = hz;
+
+  if (threat) {
+    const tx = threat.pmove.origin[0];
+    const ty = threat.pmove.origin[1];
+    const dtx = tx - hx;
+    const dty = ty - hy;
+    const dLen = Math.hypot(dtx, dty) || 1;
+    // Interpose ~120..195u toward threat (outside human's 96u bubble!)
+    const screenDist = Math.min(195, Math.max(120, dLen * 0.45));
+    gx = hx + (dtx / dLen) * screenDist;
+    gy = hy + (dty / dLen) * screenDist;
+    gz = (hz + threat.pmove.origin[2]) * 0.5;
+    out.priorityThreatId = threat.id;
+  } else {
+    // Cover flank ~145u offset along the human's exit corridor toward home base (never crowds human or steals flag!)
+    let exX = homeBase ? homeBase[0] - fx : hx - fx;
+    let exY = homeBase ? homeBase[1] - fy : hy - fy;
+    let exLen = Math.hypot(exX, exY);
+    if (exLen < 1.0) {
+      exX = Math.cos(bestHuman.yaw + Math.PI);
+      exY = Math.sin(bestHuman.yaw + Math.PI);
+      exLen = 1.0;
+    } else {
+      exX /= exLen;
+      exY /= exLen;
+    }
+    const sideSign = (bot.slot & 1) === 0 ? 1 : -1;
+    const wingX = -exY * sideSign;
+    const wingY = exX * sideSign;
+    gx = hx + exX * 115 + wingX * 105;
+    gy = hy + exY * 115 + wingY * 105;
+  }
+
+  // Safety guard: guarantee the cover/escort point stays >= 120u clear of the flag so bot never touches it!
+  const dfx = gx - fx;
+  const dfy = gy - fy;
+  const dfDist = Math.hypot(dfx, dfy);
+  if (dfDist < 120) {
+    let pushX = dfDist > 1 ? dfx / dfDist : homeBase ? homeBase[0] - fx : hx - fx;
+    let pushY = dfDist > 1 ? dfy / dfDist : homeBase ? homeBase[1] - fy : hy - fy;
+    const pLen = Math.hypot(pushX, pushY) || 1;
+    pushX /= pLen;
+    pushY /= pLen;
+    gx = fx + pushX * 135;
+    gy = fy + pushY * 135;
+  }
+
+  out.shouldYield = true;
+  out.humanId = bestHuman.id;
+  out.goalX = gx;
+  out.goalY = gy;
+  out.goalZ = gz;
+  return true;
 }

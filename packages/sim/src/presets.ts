@@ -181,6 +181,19 @@ export interface RoomSettings {
 export const DEFAULT_SMOKE_GRENADES_ENABLED = true;
 export const DEFAULT_SCORE_LIMIT = 0;
 export const DEFAULT_TIME_LIMIT_SEC = 600;
+export const PUBLIC_ROOM_TIME_LIMIT_SEC = 360;
+export const SCRIM_TIME_LIMIT_SEC = 600;
+
+export const PUBLIC_SCORE_LIMITS: Readonly<Record<GameMode, number>> = Object.freeze({
+  ctf: 5,
+  elim: 5,
+  duel: 5,
+  siege: 5,
+  pong: 5,
+  koth: 45,
+  tdm: 20,
+  instagib: 20,
+});
 
 export const DEFAULT_ROOM_SETTINGS: Readonly<RoomSettings> = Object.freeze({
   lagCompMode: 'off',
@@ -188,6 +201,33 @@ export const DEFAULT_ROOM_SETTINGS: Readonly<RoomSettings> = Object.freeze({
   physicsPreset: 'q2_plus_arena',
   ruleset: 'classic_dp2_golden',
 });
+
+export function getPublicScoreLimit(mode: GameMode): number {
+  return PUBLIC_SCORE_LIMITS[mode] ?? 5;
+}
+
+export function buildPublicRoomSettings(
+  mode: GameMode,
+  overrides?: Partial<RoomSettings> | null,
+): RoomSettings {
+  return normalizeRoomSettings(overrides, {
+    ...DEFAULT_ROOM_SETTINGS,
+    scoreLimit: getPublicScoreLimit(mode),
+    timeLimitSec: PUBLIC_ROOM_TIME_LIMIT_SEC,
+  });
+}
+
+export function buildScrimRoomSettings(
+  mode: GameMode,
+  overrides?: Partial<RoomSettings> | null,
+): RoomSettings {
+  void mode;
+  return normalizeRoomSettings(overrides, {
+    ...DEFAULT_ROOM_SETTINGS,
+    scoreLimit: DEFAULT_SCORE_LIMIT,
+    timeLimitSec: SCRIM_TIME_LIMIT_SEC,
+  });
+}
 
 export function getEffectiveSmokeGrenadesEnabled(settings?: Readonly<RoomSettings> | null): boolean {
   return settings?.smokeGrenadesEnabled !== false;

@@ -213,6 +213,18 @@ const BREAKABLE_GRENADE_RADIUS = 192;
 const CO2_SPARE_ORDER: readonly Co2BottleSize[] = ['20oz', '12oz', '7oz', '12g'];
 const MAX_CO2_SPARES_PER_TIER = 6;
 
+export const FAN_FAVORITE_VOTE_MAPS: readonly string[] = Object.freeze([
+  'pbcup',
+  'blitz',
+  'airtime',
+  'castle1',
+  'propaint1',
+  'midnight2',
+  'shazam44',
+  'pbcup_2fort5',
+]);
+const FAN_FAVORITE_VOTE_MAP_SET = new Set<string>(FAN_FAVORITE_VOTE_MAPS);
+
 const FALLBACK_VOTE_MAPS: readonly { name: string; title: string }[] = [
   { name: 'pbcup', title: 'PB Cup' },
   { name: 'blitz', title: 'Blitz' },
@@ -220,6 +232,15 @@ const FALLBACK_VOTE_MAPS: readonly { name: string; title: string }[] = [
   { name: 'midnight2', title: 'Midnight 2' },
   { name: 'airtime', title: 'Airtime' },
 ];
+
+function hashMapName(name: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
 
 const GRENADE_COOLDOWN_MS = 650;
 const GRENADE_GRAVITY = 800;
@@ -840,6 +861,7 @@ export class MatchWorld {
   private readonly hasMarkerPickups: boolean;
   private readonly voteVotes = new Map<string, number>();
   private mapPool: { name: string; title: string }[] = [];
+  private voteRotationCursor = 0;
   private voteEndMs = 0;
   private halftimeResumeAtMs = 0;
   private pendingMapRotation: { mapName: string; mode?: GameMode } | null = null;
@@ -2257,7 +2279,50 @@ export class MatchWorld {
     this.metaVersion++;
   }
 
-  switchTeam(playerId: string): boolean {
+  countActiveHumansOnTeam(team: TeamId, excludePlayerId?: string): number {
+    let count = 0;
+    for (let i = 0; i < this.playerList.length; i++) {
+      const p = this.playerList[i];
+      if (
+        !p.isBot &&
+        !p.isSpectator &&
+        !p.manualSpectate &&
+        p.team === team &&
+        p.id !== excludePlayerId
+      ) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private chooseBalancedTeamWithHumanCap(
+    excludePlayerId: string | undefined,
+    maxHumansPerTeam: number,
+  ): TeamId {
+    const humans: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    const totals: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    for (let i = 0; i < this.playerList.length; i++) {
+      const p = this.playerList[i];
+      if (p.id === excludePlayerId || p.isSpectator || p.manualSpectate) continue;
+      totals[p.team]++;
+      if (!p.isBot) humans[p.team]++;
+    }
+    let best: TeamId | null = null;
+    for (let t = 1 as TeamId; t <= this.activeTeamCount; t = (t + 1) as TeamId) {
+      if (humans[t] >= maxHumansPerTeam) continue;
+      if (
+        best === null ||
+        humans[t] < humans[best] ||
+        (humans[t] === humans[best] && totals[t] < totals[best])
+      ) {
+        best = t;
+      }
+    }
+    return best ?? this.chooseBalancedTeam(excludePlayerId);
+  }
+
+  switchTeam(playerId: string, maxHumansPerTeam?: number): boolean {
     const p = this.players.get(playerId);
     if (!p) return false;
     if (
@@ -2267,11 +2332,31 @@ export class MatchWorld {
     ) {
       return false;
     }
+    const enforceHumanCap =
+      !p.isBot &&
+      typeof maxHumansPerTeam === 'number' &&
+      Number.isFinite(maxHumansPerTeam) &&
+      maxHumansPerTeam > 0;
+    if (enforceHumanCap) {
+      const maxSteps =
+        p.isSpectator || p.manualSpectate ? this.activeTeamCount : this.activeTeamCount - 1;
+      for (let step = 1; step <= maxSteps; step++) {
+        const cand = ((((p.team - 1 + step) % this.activeTeamCount) + 1) as TeamId);
+        if (this.countActiveHumansOnTeam(cand, p.id) < maxHumansPerTeam) {
+          return this.joinTeam(playerId, cand, maxHumansPerTeam);
+        }
+      }
+      return false;
+    }
     const nextTeam = (((p.team % this.activeTeamCount) + 1) as TeamId);
-    return this.joinTeam(playerId, nextTeam);
+    return this.joinTeam(playerId, nextTeam, maxHumansPerTeam);
   }
 
-  joinTeam(playerId: string, target: 0 | TeamId | 'auto'): boolean {
+  joinTeam(
+    playerId: string,
+    target: 0 | TeamId | 'auto',
+    maxHumansPerTeam?: number,
+  ): boolean {
     const p = this.players.get(playerId);
     if (!p) return false;
 
@@ -2299,12 +2384,23 @@ export class MatchWorld {
       return false;
     }
 
+    const enforceHumanCap =
+      !p.isBot &&
+      typeof maxHumansPerTeam === 'number' &&
+      Number.isFinite(maxHumansPerTeam) &&
+      maxHumansPerTeam > 0;
+
     let nextTeam: TeamId;
     if (target === 'auto') {
-      nextTeam = this.chooseBalancedTeam(p.id);
+      nextTeam = enforceHumanCap
+        ? this.chooseBalancedTeamWithHumanCap(p.id, maxHumansPerTeam)
+        : this.chooseBalancedTeam(p.id);
     } else {
       if (!isTeamId(target) || target > this.activeTeamCount) return false;
       if (!p.isSpectator && !p.manualSpectate && p.team === target) {
+        return false;
+      }
+      if (enforceHumanCap && this.countActiveHumansOnTeam(target, p.id) >= maxHumansPerTeam) {
         return false;
       }
       nextTeam = target;
@@ -5928,25 +6024,85 @@ export class MatchWorld {
     return false;
   }
 
-  private buildIntermissionCandidates(): VoteCandidate[] {
+  buildIntermissionCandidates(): VoteCandidate[] {
     const current = this.map.name.toLowerCase();
     const seen = new Set<string>([current]);
     const candidates: VoteCandidate[] = [];
 
-    for (let i = 0; i < this.mapPool.length && candidates.length < 4; i++) {
+    const poolByKey = new Map<string, { name: string; title: string }>();
+    const eligiblePoolOrder: { name: string; title: string; key: string }[] = [];
+    for (let i = 0; i < this.mapPool.length; i++) {
       const m = this.mapPool[i];
       const key = m.name.toLowerCase();
-      if (seen.has(key)) continue;
+      if (key === current || poolByKey.has(key)) continue;
+      poolByKey.set(key, m);
+      eligiblePoolOrder.push({ name: m.name, title: m.title, key });
+    }
+
+    const eligibleFavorites: { name: string; title: string; key: string }[] = [];
+    for (let i = 0; i < FAN_FAVORITE_VOTE_MAPS.length; i++) {
+      const favKey = FAN_FAVORITE_VOTE_MAPS[i];
+      const entry = poolByKey.get(favKey);
+      if (entry) {
+        eligibleFavorites.push({ name: entry.name, title: entry.title, key: favKey });
+      }
+    }
+
+    const eligibleOthers: { name: string; title: string; key: string }[] = [];
+    for (let i = 0; i < eligiblePoolOrder.length; i++) {
+      const entry = eligiblePoolOrder[i];
+      if (!FAN_FAVORITE_VOTE_MAP_SET.has(entry.key)) {
+        eligibleOthers.push(entry);
+      }
+    }
+
+    const stepOffset = this.voteRotationCursor++;
+    const mapHash = hashMapName(current);
+
+    const addCandidate = (name: string, title: string, key: string): void => {
+      if (candidates.length >= 4 || seen.has(key)) return;
       seen.add(key);
-      candidates.push({ mapName: m.name, title: m.title, votes: 0 });
+      candidates.push({ mapName: name, title, votes: 0 });
+    };
+
+    if (eligibleFavorites.length > 0) {
+      const targetFavs =
+        eligibleOthers.length > 0
+          ? Math.min(3, eligibleFavorites.length)
+          : Math.min(4, eligibleFavorites.length);
+      const favStep = eligibleFavorites.length > 3 ? 3 : 1;
+      const favStart =
+        (mapHash + this.roundNumber * 3 + this.tick + stepOffset * favStep) %
+        eligibleFavorites.length;
+      for (let k = 0; k < targetFavs; k++) {
+        const entry = eligibleFavorites[(favStart + k) % eligibleFavorites.length];
+        addCandidate(entry.name, entry.title, entry.key);
+      }
+    }
+
+    if (eligibleOthers.length > 0 && candidates.length < 4) {
+      const otherStart =
+        (mapHash + this.roundNumber + this.tick + stepOffset) % eligibleOthers.length;
+      for (let k = 0; k < eligibleOthers.length && candidates.length < 4; k++) {
+        const entry = eligibleOthers[(otherStart + k) % eligibleOthers.length];
+        addCandidate(entry.name, entry.title, entry.key);
+      }
+    }
+
+    if (eligibleFavorites.length > 0 && candidates.length < 4) {
+      const favStep = eligibleFavorites.length > 3 ? 3 : 1;
+      const favStart =
+        (mapHash + this.roundNumber * 3 + this.tick + stepOffset * favStep) %
+        eligibleFavorites.length;
+      for (let k = 0; k < eligibleFavorites.length && candidates.length < 4; k++) {
+        const entry = eligibleFavorites[(favStart + k) % eligibleFavorites.length];
+        addCandidate(entry.name, entry.title, entry.key);
+      }
     }
 
     for (let i = 0; i < FALLBACK_VOTE_MAPS.length && candidates.length < 4; i++) {
       const m = FALLBACK_VOTE_MAPS[i];
-      const key = m.name.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      candidates.push({ mapName: m.name, title: m.title, votes: 0 });
+      addCandidate(m.name, m.title, m.name.toLowerCase());
     }
 
     return candidates;

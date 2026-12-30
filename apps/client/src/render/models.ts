@@ -77,6 +77,37 @@ export { ANODIZED_FINISH_LIST };
 
 export type FirstPersonVisualStyle = 'hero_sota' | 'classic_md3';
 
+/**
+ * Classic Digital Paint: Paintball 2 / Quake 2 `hand` cvar modes:
+ * - `0`: Right-handed (default)
+ * - `1`: Left-handed (X-mirrored across camera center plane)
+ * - `2`: Hidden / center-shoot (0 viewmodel draw calls; centered muzzle anchor)
+ */
+export type ViewmodelHandMode = 0 | 1 | 2;
+
+/**
+ * Normalizes numeric or string `hand` values (`0`/`1`/`2`, `'right'`/`'left'`/`'center'`/`'hidden'`/`'off'`)
+ * into a strict `ViewmodelHandMode` (`0 | 1 | 2`, defaulting safely to `0`).
+ */
+export function normalizeHandMode(v: unknown): ViewmodelHandMode {
+  if (typeof v === 'number') {
+    if (v === 1) return 1;
+    if (v === 2) return 2;
+    return 0;
+  }
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === '1' || s === 'left' || s === 'l' || s === 'lh' || s === 'lefthand' || s === 'left_hand') {
+      return 1;
+    }
+    if (s === '2' || s === 'center' || s === 'centre' || s === 'hidden' || s === 'off' || s === 'none' || s === 'hide') {
+      return 2;
+    }
+    return 0;
+  }
+  return 0;
+}
+
 export type TeamFlagColor = TeamColor | 'neutral';
 
 export const FLAG_COLOR_HEX: Record<TeamFlagColor, number> = {
@@ -94,6 +125,8 @@ export interface FirstPersonMarkerRig {
   root: THREE.Group;
   bolt: THREE.Mesh;
   muzzleFlash: THREE.Mesh;
+  /** Always-valid muzzle anchor in `root` space (right for hand 0, mirrored left for hand 1, centered X=0 for hand 2). */
+  muzzleAnchor: THREE.Object3D;
   setMarker(marker: MarkerId, barrel: BarrelId): void;
   triggerRecoil(kick: number): void;
   update(
@@ -104,6 +137,14 @@ export interface FirstPersonMarkerRig {
     crouchSliding?: boolean,
     strafeMps?: number,
   ): void;
+  /** Sets classic DP2 `hand` mode (`0` right, `1` left-mirrored, `2` hidden center-shoot with 0 draw calls). */
+  setHandMode(mode: ViewmodelHandMode): void;
+  /** Returns the active `ViewmodelHandMode` (`0 | 1 | 2`). */
+  getHandMode(): ViewmodelHandMode;
+  /** Computes exact world-space muzzle tip position (always valid & centered for `hand = 2`). */
+  getMuzzleWorldPosition?(out?: THREE.Vector3): THREE.Vector3;
+  /** Computes exact camera-space muzzle tip offset relative to viewmodel parent camera. */
+  getMuzzleCameraPosition?(out?: THREE.Vector3): THREE.Vector3;
   /** Updates first-person padded paintball gloves, jersey cuffs, anodized team-kit finish & live hopper paintballs. */
   setTeamColor?(color: TeamColor): void;
   /** Triggers a snappy left-hand tournament visor wipe sweep when splashed in the goggle lens. */
@@ -533,6 +574,7 @@ export function createFirstPersonMarkerRig(
     finish?: AnodizedFinishId;
     visualStyle?: FirstPersonVisualStyle;
     showGloves?: boolean;
+    handMode?: ViewmodelHandMode;
   },
 ): FirstPersonMarkerRig {
   const root = new THREE.Group();
@@ -542,6 +584,12 @@ export function createFirstPersonMarkerRig(
   const gunGroup = new THREE.Group();
   gunGroup.name = 'fp_gun_group';
   root.add(gunGroup);
+
+  // Dedicated always-valid muzzle anchor directly under `root` (stays valid & centered at X=0 when `hand = 2` hides `gunGroup`!)
+  const muzzleAnchor = new THREE.Object3D();
+  muzzleAnchor.name = 'fp_muzzle_anchor';
+  muzzleAnchor.position.set(0, 0.01, -0.58);
+  root.add(muzzleAnchor);
 
   // Separate containers for Hero SoTA CNC CAD Armory markers vs toggleable Classic 1999 MD3 viewmodels
   const heroContainer = new THREE.Group();
@@ -556,8 +604,102 @@ export function createFirstPersonMarkerRig(
   let currentMarker: MarkerId = 'autococker';
   let currentBarrel: BarrelId = 'chrome';
   let visualStyle: FirstPersonVisualStyle = initialOptions?.visualStyle ?? 'hero_sota';
+  let handMode: ViewmodelHandMode = normalizeHandMode(initialOptions?.handMode);
   let glovesEnabled = initialOptions?.showGloves ?? true;
   let fpTeamColor: TeamColor = initialTeamColor;
+
+  // --- Negative-Scale Winding Parity (`three@0.175.0` WebGPU vs WebGL2) ---
+  // Empirical `node_modules/three/build/three.webgpu.js` audit:
+  // - `WebGLBackend` (L59932) auto-flips `gl.frontFace(gl.CW)` when `object.matrixWorld.determinant() < 0`
+  //   (so `scale.x = -1` renders right-side-out with `FrontSide` & `gl_FrontFacing === true` natively!).
+  // - `WebGPUPipelineUtils._getPrimitiveState` (L67767–67782) NEVER inspects `determinant()` and hardcodes
+  //   `frontFace: GPUFrontFace.CCW` — so `scale.x = -1` with `FrontSide` culls outward faces AND flipping
+  //   `material.side = BackSide` would invert `@builtin(front_facing)` (`faceDirection = -1` -> inverted PBR normals!)
+  //   AND break WebGL2 via double-flip.
+  // Solution: On WebGPU, swap rig-owned geometry triangle winding `(i0, i2, i1)` in-place while mirrored (`hand = 1`),
+  // keeping `material.side` untouched (0 material leaks!) so mirrored triangles are CCW on screen with
+  // `front_facing === true`, `faceDirection === +1`, and 100% exact PBR lighting! On WebGL2, `onBeforeRender`
+  // detects `renderer.backend.isWebGLBackend === true` on frame 1 and keeps original winding for native `gl.frontFace(CW)`.
+  const flippedGeoms = new WeakSet<THREE.BufferGeometry>();
+  const ownedClonedIndexGeoms = new WeakSet<THREE.BufferGeometry>();
+  let backendUsesAutoDetFlip: boolean | null = null;
+
+  const flipGeometryWinding = (geom: THREE.BufferGeometry): void => {
+    if (geom.index) {
+      if (!ownedClonedIndexGeoms.has(geom)) {
+        const src = geom.index.array;
+        const copy = src instanceof Uint32Array ? new Uint32Array(src) : new Uint16Array(src);
+        geom.setIndex(new THREE.BufferAttribute(copy, 1));
+        ownedClonedIndexGeoms.add(geom);
+      }
+      const idx = geom.index;
+      const arr = idx.array as Uint16Array | Uint32Array;
+      for (let i = 0; i + 2 < arr.length; i += 3) {
+        const tmp = arr[i + 1];
+        arr[i + 1] = arr[i + 2];
+        arr[i + 2] = tmp;
+      }
+      idx.needsUpdate = true;
+      return;
+    }
+
+    const pos = geom.getAttribute('position');
+    if (!pos) return;
+    const attrs = Object.values(geom.attributes);
+    for (let a = 0; a < attrs.length; a++) {
+      const attr = attrs[a];
+      if (attr instanceof THREE.InstancedBufferAttribute) continue;
+      const itemSize = attr.itemSize;
+      const arr = attr.array as Float32Array;
+      for (let v = 0; v + 2 < pos.count; v += 3) {
+        const o1 = (v + 1) * itemSize;
+        const o2 = (v + 2) * itemSize;
+        for (let k = 0; k < itemSize; k++) {
+          const tmp = arr[o1 + k];
+          arr[o1 + k] = arr[o2 + k];
+          arr[o2 + k] = tmp;
+        }
+      }
+      attr.needsUpdate = true;
+    }
+  };
+
+  const syncMirrorWinding = (): void => {
+    const shouldFlip = handMode === 1 && backendUsesAutoDetFlip !== true;
+    gunGroup.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh)) return;
+      if (obj.name === 'fp_bolt_proxy' || obj.name === 'fp_muzzle_flash') return;
+      const geom = obj.geometry;
+      if (!geom) return;
+      const isFlipped = flippedGeoms.has(geom);
+      if (isFlipped !== shouldFlip) {
+        flipGeometryWinding(geom);
+        if (shouldFlip) {
+          flippedGeoms.add(geom);
+        } else {
+          flippedGeoms.delete(geom);
+        }
+      }
+    });
+  };
+
+  const handleMirrorBeforeRender = (renderer: unknown): void => {
+    const backend = (renderer as { backend?: { isWebGLBackend?: boolean; isWebGPUBackend?: boolean } })?.backend;
+    if (!backend) return;
+    const autoFlip = backend.isWebGLBackend === true && backend.isWebGPUBackend !== true;
+    if (backendUsesAutoDetFlip !== autoFlip) {
+      backendUsesAutoDetFlip = autoFlip;
+      syncMirrorWinding();
+    }
+  };
+
+  const attachMirrorHook = (node: THREE.Object3D): void => {
+    node.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.name !== 'fp_bolt_proxy' && obj.name !== 'fp_muzzle_flash') {
+        obj.onBeforeRender = handleMirrorBeforeRender as THREE.Object3D['onBeforeRender'];
+      }
+    });
+  };
 
   // Shared zero-recompile 6-finish TSL gunsmith material palette + exact 2nd-order procedural spring rig
   const palette = createGunsmithMaterialPalette({
@@ -614,6 +756,7 @@ export function createFirstPersonMarkerRig(
 
   // --- Smoked Translucent Live Speedball Hopper (48 live dropping paintballs, shared across Hero & MD3!) ---
   const liveHopper = new LiveHopperAssembly(initialTeamColor);
+  attachMirrorHook(liveHopper.root);
   gunGroup.add(liveHopper.root);
 
   // --- Sculpted Padded 4-Team Paintball Gloves (anchored dynamically to each Hero marker!) ---
@@ -621,6 +764,7 @@ export function createFirstPersonMarkerRig(
   rightGlove.group.name = 'fp_right_glove';
   rightGlove.group.position.set(0.02, -0.082, -0.072);
   rightGlove.group.rotation.set(0.16, 0.06, 0.06);
+  attachMirrorHook(rightGlove.group);
   gunGroup.add(rightGlove.group);
 
   const leftGlove = buildSculptedGloveAssembly('left', fpGloveMat, fpGloveMat, fpArmorMat, fpSleeveMat);
@@ -629,6 +773,7 @@ export function createFirstPersonMarkerRig(
   const leftRestRot = new THREE.Euler(0.14, -0.58, -0.35);
   leftGlove.group.position.copy(leftRestPos);
   leftGlove.group.rotation.copy(leftRestRot);
+  attachMirrorHook(leftGlove.group);
   gunGroup.add(leftGlove.group);
 
   // --- Feathered Radial CO2 Muzzle Vapor Puff (crossed quads merged into 1 single BufferGeometry!) ---
@@ -739,7 +884,14 @@ export function createFirstPersonMarkerRig(
   const heroBasePos = new THREE.Vector3(0.165, -0.155, -0.335);
   // Preserve classic 1999 MD3 eye alignment identically
   const basePos = new THREE.Vector3(0.185, -0.185, -0.275);
-  root.position.copy(visualStyle === 'classic_md3' ? basePos : heroBasePos);
+  const initialBase = visualStyle === 'classic_md3' ? basePos : heroBasePos;
+  root.position.set(
+    handMode === 2 ? 0 : handMode === 1 ? -initialBase.x : initialBase.x,
+    initialBase.y,
+    initialBase.z,
+  );
+  gunGroup.visible = handMode !== 2;
+  gunGroup.scale.set(handMode === 1 ? -1 : 1, 1, 1);
 
   // Lazy caches for all 8 Hero SoTA CNC CAD assemblies + optional Classic 1999 MD3 viewmodels
   const heroSlots: Partial<Record<MarkerId, HeroMarkerAssembly>> = {};
@@ -780,11 +932,39 @@ export function createFirstPersonMarkerRig(
           obj.frustumCulled = false;
         }
       });
+      attachMirrorHook(slot.root);
       slot.root.visible = false;
       heroContainer.add(slot.root);
       heroSlots[marker] = slot;
     }
     return slot;
+  };
+
+  const syncMuzzleAnchor = (): void => {
+    if (handMode === 2) {
+      // Classic Q2 center-shoot hidden gun: muzzle sits strictly on center X = 0 camera plane!
+      muzzleAnchor.position.set(0, muzzleFlash.position.y, muzzleFlash.position.z);
+    } else if (handMode === 1) {
+      muzzleAnchor.position.set(-muzzleFlash.position.x, muzzleFlash.position.y, muzzleFlash.position.z);
+    } else {
+      muzzleAnchor.position.copy(muzzleFlash.position);
+    }
+  };
+
+  const applyHandLayout = (): void => {
+    gunGroup.visible = handMode !== 2;
+    gunGroup.scale.set(handMode === 1 ? -1 : 1, 1, 1);
+    const activeBase = activeMd3Slot ? basePos : heroBasePos;
+    root.position.set(
+      handMode === 2 ? 0 : handMode === 1 ? -activeBase.x : activeBase.x,
+      activeBase.y,
+      activeBase.z,
+    );
+    if (handMode === 2) {
+      root.rotation.set(0, 0, 0);
+    }
+    syncMuzzleAnchor();
+    syncMirrorWinding();
   };
 
   const syncGloveAnchorsToHero = (hero: HeroMarkerAssembly) => {
@@ -857,6 +1037,11 @@ export function createFirstPersonMarkerRig(
         leftGlove.group.rotation.copy(leftRestRot);
       }
     }
+
+    gunGroup.visible = handMode !== 2;
+    gunGroup.scale.set(handMode === 1 ? -1 : 1, 1, 1);
+    syncMuzzleAnchor();
+    syncMirrorWinding();
   };
 
   const ensureMd3ViewModel = (marker: MarkerId) => {
@@ -954,11 +1139,15 @@ export function createFirstPersonMarkerRig(
           wasAnimating: false,
         };
         slotGroup.visible = false;
+        attachMirrorHook(slotGroup);
         md3Container.add(slotGroup);
         md3Slots[marker] = built;
 
         if (currentMarker === marker && visualStyle === 'classic_md3') {
           syncActiveVisualMode();
+          applyHandLayout();
+        } else {
+          syncMirrorWinding();
         }
       })
       .catch(() => {
@@ -1028,6 +1217,39 @@ export function createFirstPersonMarkerRig(
     root,
     bolt,
     muzzleFlash,
+    muzzleAnchor,
+
+    setHandMode(mode: ViewmodelHandMode) {
+      const next = normalizeHandMode(mode);
+      if (next === handMode) {
+        // Still keep gunGroup/anchor/winding guaranteed synced
+        gunGroup.visible = handMode !== 2;
+        gunGroup.scale.set(handMode === 1 ? -1 : 1, 1, 1);
+        syncMuzzleAnchor();
+        return;
+      }
+      handMode = next;
+      applyHandLayout();
+    },
+
+    getHandMode() {
+      return handMode;
+    },
+
+    getMuzzleWorldPosition(out?: THREE.Vector3) {
+      const target = out ?? new THREE.Vector3();
+      root.updateMatrixWorld(true);
+      muzzleAnchor.getWorldPosition(target);
+      return target;
+    },
+
+    getMuzzleCameraPosition(out?: THREE.Vector3) {
+      const target = out ?? new THREE.Vector3();
+      root.updateMatrix();
+      muzzleAnchor.updateMatrix();
+      target.copy(muzzleAnchor.position).applyMatrix4(root.matrix);
+      return target;
+    },
 
     setTeamColor(color: TeamColor) {
       if (color === fpTeamColor) return;
@@ -1064,6 +1286,7 @@ export function createFirstPersonMarkerRig(
         ensureMd3ViewModel(currentMarker);
       }
       syncActiveVisualMode();
+      applyHandLayout();
     },
 
     getVisualStyle() {
@@ -1083,7 +1306,8 @@ export function createFirstPersonMarkerRig(
     },
 
     pushLookDelta(dx: number, dy: number) {
-      springRig.pushLookDelta(dx, dy);
+      const handSign = handMode === 1 ? -1 : 1;
+      springRig.pushLookDelta(dx * handSign, dy);
     },
 
     notifyLanding(impactMps: number) {
@@ -1169,11 +1393,12 @@ export function createFirstPersonMarkerRig(
       }
       const combinedRecoil = Math.max(recoilImpulse, pendingHopperRecoil);
       pendingHopperRecoil = 0;
+      const effectiveStrafeX = handMode === 1 ? -strafeAccelX : strafeAccelX;
       liveHopper.update(
         dt,
         ammo,
         hopperMax,
-        strafeAccelX,
+        effectiveStrafeX,
         verticalAccelY,
         combinedRecoil,
         teamColor ?? fpTeamColor,
@@ -1243,12 +1468,13 @@ export function createFirstPersonMarkerRig(
       const speedMps = speed2d > 24 ? speed2d / 32 : Math.max(0, speed2d);
       const sliding = crouchSliding ?? (ducked && onGround && speedMps > 5.8);
 
+      const handSign = handMode === 1 ? -1 : 1;
       const sp = springRig.update(clampedDt, {
         speed2d: speedMps,
         onGround,
         ducked,
         crouchSliding: sliding,
-        strafeMps: strafeMps ?? 0,
+        strafeMps: (strafeMps ?? 0) * handSign,
       });
 
       if (md3PumpCycle > 0) {
@@ -1271,7 +1497,7 @@ export function createFirstPersonMarkerRig(
       if (flashTimer > 0) {
         flashTimer -= clampedDt;
         const t = Math.max(0, flashTimer / 0.056);
-        muzzleFlash.visible = t > 0.001;
+        muzzleFlash.visible = handMode !== 2 && t > 0.001;
         uFlashOpacity.value = t * t * 0.56;
         muzzleFlash.scale.setScalar(0.75 + (1 - t) * 1.45);
       } else if (muzzleFlash.visible) {
@@ -1280,13 +1506,24 @@ export function createFirstPersonMarkerRig(
       }
 
       // Apply exact 2nd-order spring pose (recoil, look sway, landing thump, 15° slide cant, [F] inspect!)
+      // Mirror lateral X, yaw & roll cleanly when `hand = 1`; center X = 0 with 0 draw calls when `hand = 2`!
       const activeBase = activeMd3Slot ? basePos : heroBasePos;
-      root.position.set(
-        activeBase.x + sp.pos[0],
-        activeBase.y + sp.pos[1],
-        activeBase.z + sp.pos[2],
-      );
-      root.rotation.set(sp.rot[0], sp.rot[1], sp.rot[2]);
+      if (handMode === 2) {
+        gunGroup.visible = false;
+        gunGroup.scale.set(1, 1, 1);
+        root.position.set(0, activeBase.y + sp.pos[1], activeBase.z + sp.pos[2]);
+        root.rotation.set(sp.rot[0], 0, 0);
+      } else {
+        gunGroup.visible = true;
+        gunGroup.scale.set(handSign, 1, 1);
+        root.position.set(
+          (activeBase.x + sp.pos[0]) * handSign,
+          activeBase.y + sp.pos[1],
+          activeBase.z + sp.pos[2],
+        );
+        root.rotation.set(sp.rot[0], sp.rot[1] * handSign, sp.rot[2] * handSign);
+      }
+      syncMuzzleAnchor();
 
       // Sync backward-compatible bolt proxy & active Hero mechanical assemblies
       bolt.position.z = -0.012 + sp.boltCycle * 0.042;

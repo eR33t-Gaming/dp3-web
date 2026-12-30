@@ -28,6 +28,7 @@ import {
   GLOBAL_COLOR_GRADE_UNIFORMS,
   applyToneMappingForPreset,
   attachUltraColorGradeToPostProcessing,
+  setColorGradeExposure,
   updateColorGradeUniforms,
 } from '../visuals/colorGrading.js';
 import {
@@ -77,6 +78,25 @@ import type { AtmosphereController, AtmospherePresetId } from '../visuals/atmosp
 
 export type QualityPreset = 'esports' | 'ultra' | 'raw';
 export type { FlagBaseState, FlagBeaconStats, UnderwaterState, UnderwaterSwayOffsets };
+
+export const MIN_ENGINE_GAMMA = 0.75;
+export const MAX_ENGINE_GAMMA = 1.45;
+export const DEFAULT_ENGINE_GAMMA = 1.0;
+
+/**
+ * Clamps user brightness/gamma multiplier (`r_gamma`) into `[0.75, 1.45]`.
+ * Non-finite or unparseable values resolve cleanly to `DEFAULT_ENGINE_GAMMA` (`1.0`).
+ */
+export function clampEngineGamma(v: unknown): number {
+  const n =
+    typeof v === 'number'
+      ? v
+      : typeof v === 'string' && v.trim() !== ''
+        ? Number(v)
+        : Number.NaN;
+  if (!Number.isFinite(n)) return DEFAULT_ENGINE_GAMMA;
+  return n < MIN_ENGINE_GAMMA ? MIN_ENGINE_GAMMA : n > MAX_ENGINE_GAMMA ? MAX_ENGINE_GAMMA : n;
+}
 
 export interface EngineBackendCapabilities {
   backend: 'WebGPU' | 'WebGL2';
@@ -293,6 +313,8 @@ export class Dp3WebGpuEngine {
 
   // Lane D1, Wave 2 & Round 6 Lane K/M subsystems
   private activeLookPack: MapLookPack = LOOK_PACKS.default;
+  private baseExposure = LOOK_PACKS.default.exposure;
+  private gamma = DEFAULT_ENGINE_GAMMA;
   private readonly splitShadows: SplitActorShadowSystem;
   private readonly planarReflections: PlanarIceWaterSystem;
   private readonly hillaireSky: HillaireSkySystem;
@@ -456,7 +478,7 @@ export class Dp3WebGpuEngine {
     applyToneMappingForPreset(
       this.renderer,
       this.preset,
-      LOOK_PACKS.default.exposure,
+      this.computeEffectiveExposure(),
       GLOBAL_COLOR_GRADE_UNIFORMS,
     );
     this.renderer.shadowMap.enabled = true;
@@ -584,7 +606,7 @@ export class Dp3WebGpuEngine {
     applyLookPackSurfaceUniforms(this.activeLookPack, this.preset);
     updateColorGradeUniforms(
       this.activeLookPack.cdl,
-      this.activeLookPack.exposure,
+      this.computeEffectiveExposure(),
       GLOBAL_COLOR_GRADE_UNIFORMS,
     );
 
@@ -1174,7 +1196,7 @@ export class Dp3WebGpuEngine {
       applyToneMappingForPreset(
         this.renderer,
         'ultra',
-        this.activeLookPack.exposure,
+        this.computeEffectiveExposure(),
         GLOBAL_COLOR_GRADE_UNIFORMS,
       );
       this.postProcessing = pp;
@@ -1310,7 +1332,7 @@ export class Dp3WebGpuEngine {
       applyToneMappingForPreset(
         this.renderer,
         'ultra',
-        this.activeLookPack.exposure,
+        this.computeEffectiveExposure(),
         GLOBAL_COLOR_GRADE_UNIFORMS,
       );
       this.postProcessing = pp;
@@ -1336,7 +1358,7 @@ export class Dp3WebGpuEngine {
     setLookPackShaderQuality(this.preset);
     updateColorGradeUniforms(
       this.activeLookPack.cdl,
-      this.activeLookPack.exposure,
+      this.computeEffectiveExposure(),
       GLOBAL_COLOR_GRADE_UNIFORMS,
     );
 
@@ -1361,7 +1383,7 @@ export class Dp3WebGpuEngine {
       applyToneMappingForPreset(
         this.renderer,
         this.preset,
-        this.activeLookPack.exposure,
+        this.computeEffectiveExposure(),
         GLOBAL_COLOR_GRADE_UNIFORMS,
       );
       this.syncFogForPreset();
@@ -1379,7 +1401,7 @@ export class Dp3WebGpuEngine {
       applyToneMappingForPreset(
         this.renderer,
         this.preset,
-        this.activeLookPack.exposure,
+        this.computeEffectiveExposure(),
         GLOBAL_COLOR_GRADE_UNIFORMS,
       );
       this.syncFogForPreset();
@@ -1412,7 +1434,7 @@ export class Dp3WebGpuEngine {
       applyToneMappingForPreset(
         this.renderer,
         'esports',
-        this.activeLookPack.exposure,
+        this.computeEffectiveExposure(),
         GLOBAL_COLOR_GRADE_UNIFORMS,
       );
       const fogScene = this.scene as SceneWithFogNode;
@@ -1429,7 +1451,7 @@ export class Dp3WebGpuEngine {
     applyToneMappingForPreset(
       this.renderer,
       this.preset,
-      this.activeLookPack.exposure,
+      this.computeEffectiveExposure(),
       GLOBAL_COLOR_GRADE_UNIFORMS,
     );
     this.syncFogForPreset();
@@ -1455,6 +1477,31 @@ export class Dp3WebGpuEngine {
     if (this.gtaoEnabled) this.preset = 'ultra';
     this.rebuildPostProcessing();
     return this.gtaoEnabled;
+  }
+
+  private computeEffectiveExposure(): number {
+    return this.baseExposure * this.gamma;
+  }
+
+  private syncExposure(): void {
+    const effective = this.computeEffectiveExposure();
+    this.renderer.toneMappingExposure = effective;
+    setColorGradeExposure(effective, GLOBAL_COLOR_GRADE_UNIFORMS);
+  }
+
+  /** Returns the active user brightness/gamma multiplier (`r_gamma`, clamped to `[0.75, 1.45]`). */
+  getGamma(): number {
+    return this.gamma;
+  }
+
+  /**
+   * Updates live user brightness/gamma multiplier (`r_gamma`, clamped `[0.75, 1.45]`)
+   * without clobbering the active map/atmosphere `baseExposure` (`0` shader recompiles,
+   * `0` per-frame allocations, identical across WebGPU & WebGL2).
+   */
+  setGamma(gamma: number): void {
+    this.gamma = clampEngineGamma(gamma);
+    this.syncExposure();
   }
 
   setFov(fovDeg: number): void {
@@ -1704,6 +1751,10 @@ export class Dp3WebGpuEngine {
       arenaCenter: this.tmpCenter,
       mapSunDirThree,
     });
+    this.baseExposure = Number.isFinite(this.activeLookPack.exposure)
+      ? this.activeLookPack.exposure
+      : LOOK_PACKS.default.exposure;
+    this.syncExposure();
     applyLookPackSurfaceUniforms(this.activeLookPack, this.preset);
 
     // 2. Fit Wave 2 Split Static (2K) + Dynamic (1K) PCSS Shadow Bounds tightly around all 8 BSP corners
@@ -1842,7 +1893,7 @@ export class Dp3WebGpuEngine {
       this.scene.fog instanceof THREE.FogExp2 || this.scene.fog instanceof THREE.Fog
         ? this.scene.fog
         : this.esportsFog;
-    controller.applyToScene(
+    const applied = controller.applyToScene(
       this.scene,
       this.atmosphereLightsBag,
       activeFog,
@@ -1851,6 +1902,11 @@ export class Dp3WebGpuEngine {
       this.preset,
       this.atmosphereOptionsBag,
     );
+    this.baseExposure =
+      applied && Number.isFinite(applied.exposure)
+        ? applied.exposure
+        : this.activeLookPack.exposure;
+    this.syncExposure();
     this.vmLightsDirty = true;
     this.syncViewmodelOverlayLights(true);
   }

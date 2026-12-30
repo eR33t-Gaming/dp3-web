@@ -1177,7 +1177,7 @@ describe('Wave 6 #7 — Auto-Director Scoring & Live WebSocket Server Integratio
         expect(room.world.mode).toBe(nextMode);
         const decodedModeState = await binModeP;
         expect(decodedModeState.kind).toBe(nextMode);
-        expect(decodedModeState.scoreLimit).toBe(getEffectiveScoreLimit(nextMode));
+        expect(decodedModeState.scoreLimit).toBe(getEffectiveScoreLimit(nextMode, room.world.settings));
       }
 
       // 2. Live WS `spectate_mode: 'auto'` on existing player enters Auto-Director!

@@ -1004,12 +1004,14 @@ describe('Round 4 Bucket B — Live Room Preset Switching (update_settings)', ()
 
       const welcome = await welcomePromise;
       welcomeSettings = welcome.settings;
-      expect(welcomeSettings).toEqual(DEFAULT_ROOM_SETTINGS);
+      expect(welcomeSettings).toMatchObject(DEFAULT_ROOM_SETTINGS);
       expect(welcomeSettings).toEqual({
         lagCompMode: 'off',
         lagCompMaxMs: 40,
         physicsPreset: 'q2_plus_arena',
         ruleset: 'classic_dp2_golden',
+        scoreLimit: 5,
+        timeLimitSec: 360,
       });
 
       // Live switch to forward lagcomp + pure_q2 + q2_un_nerfed (plus test clamping lagCompMaxMs > MAX_LAG_COMP_MS)
@@ -1038,6 +1040,8 @@ describe('Round 4 Bucket B — Live Room Preset Switching (update_settings)', ()
         lagCompMaxMs: MAX_LAG_COMP_MS,
         physicsPreset: 'pure_q2',
         ruleset: 'q2_un_nerfed',
+        scoreLimit: 5,
+        timeLimitSec: 360,
       });
 
       // HTTP /api/rooms reflects live updated settings immediately
@@ -1077,6 +1081,8 @@ describe('Round 4 Bucket B — Live Room Preset Switching (update_settings)', ()
         lagCompMaxMs: 35,
         physicsPreset: 'dp2_b48',
         ruleset: 'dp2_b48_museum',
+        scoreLimit: 5,
+        timeLimitSec: 360,
       });
 
       ws.close();

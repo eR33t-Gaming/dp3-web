@@ -13,7 +13,12 @@ import {
   CrosshairCanvasRenderer,
   type CrosshairStyleId,
 } from '../console/crosshairCanvas.js';
-import { DEFAULT_Q2_M_PITCH, type CvarRegistry } from '../console/cvarRegistry.js';
+import {
+  DEFAULT_Q2_M_PITCH,
+  VIEWMODEL_HAND_LABELS,
+  type CvarRegistry,
+  type ViewmodelHandMode,
+} from '../console/cvarRegistry.js';
 import {
   KeybindStore,
   formatKeyLabel,
@@ -204,8 +209,7 @@ const CONTROLS_FALLBACK_CSS = `
   font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.03em;
   padding: 7px 10px;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
@@ -227,6 +231,12 @@ const CONTROLS_FALLBACK_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.dp3-ctrl-toolbar-toggles {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 .dp3-ctrl-toolbar-actions {
   display: inline-flex;
@@ -254,6 +264,30 @@ const CONTROLS_FALLBACK_CSS = `
 .dp3-ctrl-mouse-toggle input[type='checkbox'] {
   margin: 0;
   accent-color: #39d353;
+  cursor: pointer;
+}
+.dp3-ctrl-hand-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.dp3-ctrl-hand-select {
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #121923;
+  color: #f8fafc;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
   cursor: pointer;
 }
 .dp3-ctrl-btn {
@@ -632,6 +666,8 @@ export class ControlsPanelController {
   private crosshairSectionEl: HTMLElement | null = null;
   private noticeEl: HTMLElement | null = null;
   private invertMouseInputEl: HTMLInputElement | null = null;
+  private toggleCrouchInputEl: HTMLInputElement | null = null;
+  private handSelectEl: HTMLSelectElement | null = null;
   private keycapRefs: KeycapSlotRef[] = [];
 
   // Crosshair editor DOM refs
@@ -665,6 +701,8 @@ export class ControlsPanelController {
   private unsubKeybinds: (() => void) | null = null;
   private unsubCrosshairCvars: (() => void) | null = null;
   private unsubMouseCvars: (() => void) | null = null;
+  private unsubToggleCrouchCvar: (() => void) | null = null;
+  private unsubHandCvar: (() => void) | null = null;
 
   constructor(options: ControlsPanelOptions) {
     this.keybinds = options.keybinds;
@@ -744,6 +782,9 @@ export class ControlsPanelController {
     const toolbar = document.createElement('div');
     toolbar.className = 'dp3-ctrl-toolbar';
 
+    const toolbarToggles = document.createElement('div');
+    toolbarToggles.className = 'dp3-ctrl-toolbar-toggles';
+
     const invertWrap = document.createElement('label');
     invertWrap.className = 'dp3-ctrl-mouse-toggle';
     invertWrap.setAttribute('for', 'dp3-ctrl-invert-mouse');
@@ -767,8 +808,71 @@ export class ControlsPanelController {
     this.cleanups.push(() => invertCb.removeEventListener('change', onInvertChange));
     invertWrap.appendChild(invertCb);
     invertWrap.appendChild(invertLabel);
-    toolbar.appendChild(invertWrap);
+    toolbarToggles.appendChild(invertWrap);
     this.invertMouseInputEl = invertCb;
+
+    const crouchWrap = document.createElement('label');
+    crouchWrap.className = 'dp3-ctrl-mouse-toggle';
+    crouchWrap.setAttribute('for', 'dp3-ctrl-toggle-crouch');
+    const crouchCb = document.createElement('input');
+    crouchCb.id = 'dp3-ctrl-toggle-crouch';
+    crouchCb.type = 'checkbox';
+    const crouchLabel = document.createElement('span');
+    crouchLabel.textContent = 'Toggle Crouch';
+    const onToggleCrouchChange = () => {
+      const enabled = Boolean(crouchCb.checked);
+      this.cvars.set('cl_toggle_crouch', enabled, { archive: true });
+      this.setNotice(
+        enabled
+          ? 'Toggle Crouch enabled (cl_toggle_crouch 1).'
+          : 'Toggle Crouch disabled (cl_toggle_crouch 0).',
+        'ok',
+      );
+    };
+    crouchCb.addEventListener('change', onToggleCrouchChange);
+    this.cleanups.push(() => crouchCb.removeEventListener('change', onToggleCrouchChange));
+    crouchWrap.appendChild(crouchCb);
+    crouchWrap.appendChild(crouchLabel);
+    toolbarToggles.appendChild(crouchWrap);
+    this.toggleCrouchInputEl = crouchCb;
+
+    const handWrap = document.createElement('label');
+    handWrap.className = 'dp3-ctrl-hand-wrap';
+    handWrap.setAttribute('for', 'dp3-ctrl-hand');
+    const handLabel = document.createElement('span');
+    handLabel.textContent = 'Viewmodel Hand';
+    const handSelect = document.createElement('select');
+    handSelect.id = 'dp3-ctrl-hand';
+    handSelect.className = 'dp3-ctrl-hand-select';
+    handSelect.setAttribute('aria-label', 'Viewmodel Hand');
+    for (const handMode of [0, 1, 2] as const satisfies readonly ViewmodelHandMode[]) {
+      const opt = document.createElement('option');
+      opt.value = String(handMode);
+      opt.textContent = VIEWMODEL_HAND_LABELS[handMode];
+      handSelect.appendChild(opt);
+    }
+    const onHandChange = () => {
+      const raw = Number(handSelect.value);
+      const nextHand: ViewmodelHandMode =
+        Number.isFinite(raw) && Math.round(raw) === 1
+          ? 1
+          : Number.isFinite(raw) && Math.round(raw) >= 2
+            ? 2
+            : 0;
+      this.cvars.set('hand', nextHand, { archive: true });
+      this.setNotice(
+        `Viewmodel Hand set to ${VIEWMODEL_HAND_LABELS[nextHand]} (hand ${nextHand}).`,
+        'ok',
+      );
+    };
+    handSelect.addEventListener('change', onHandChange);
+    this.cleanups.push(() => handSelect.removeEventListener('change', onHandChange));
+    handWrap.appendChild(handLabel);
+    handWrap.appendChild(handSelect);
+    toolbarToggles.appendChild(handWrap);
+    this.handSelectEl = handSelect;
+
+    toolbar.appendChild(toolbarToggles);
 
     const toolbarActions = document.createElement('div');
     toolbarActions.className = 'dp3-ctrl-toolbar-actions';
@@ -924,6 +1028,12 @@ export class ControlsPanelController {
       this.previewRenderer?.renderIfDirty();
     });
     this.unsubMouseCvars = this.cvars.onChange('m_*', () => {
+      this.syncMouseControls();
+    });
+    this.unsubToggleCrouchCvar = this.cvars.onChange('cl_toggle_crouch', () => {
+      this.syncMouseControls();
+    });
+    this.unsubHandCvar = this.cvars.onChange('hand', () => {
       this.syncMouseControls();
     });
 
@@ -1421,10 +1531,21 @@ export class ControlsPanelController {
   }
 
   syncMouseControls(): void {
-    if (!this.invertMouseInputEl) return;
-    const invFlag = Boolean(this.cvars.getBoolean('m_invert') ?? false);
-    const mPitch = this.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
-    this.invertMouseInputEl.checked = invFlag || mPitch < 0;
+    if (this.invertMouseInputEl) {
+      const invFlag = Boolean(this.cvars.getBoolean('m_invert') ?? false);
+      const mPitch = this.cvars.getNumber('m_pitch') ?? DEFAULT_Q2_M_PITCH;
+      this.invertMouseInputEl.checked = invFlag || mPitch < 0;
+    }
+    if (this.toggleCrouchInputEl) {
+      this.toggleCrouchInputEl.checked = Boolean(this.cvars.getBoolean('cl_toggle_crouch') ?? false);
+    }
+    if (this.handSelectEl) {
+      const rawHand = Math.round(this.cvars.getNumber('hand') ?? 0);
+      const clampedHand = rawHand <= 0 ? 0 : rawHand === 1 ? 1 : 2;
+      if (this.handSelectEl.value !== String(clampedHand)) {
+        this.handSelectEl.value = String(clampedHand);
+      }
+    }
   }
 
   syncCrosshairControls(): void {
@@ -1568,6 +1689,10 @@ export class ControlsPanelController {
     this.unsubCrosshairCvars = null;
     this.unsubMouseCvars?.();
     this.unsubMouseCvars = null;
+    this.unsubToggleCrouchCvar?.();
+    this.unsubToggleCrouchCvar = null;
+    this.unsubHandCvar?.();
+    this.unsubHandCvar = null;
     this.previewRenderer?.dispose();
     this.previewRenderer = null;
     for (let i = 0; i < this.cleanups.length; i++) {
@@ -1583,6 +1708,8 @@ export class ControlsPanelController {
     this.crosshairSectionEl = null;
     this.noticeEl = null;
     this.invertMouseInputEl = null;
+    this.toggleCrouchInputEl = null;
+    this.handSelectEl = null;
     this.keycapRefs = [];
     this.previewStageEl = null;
     this.previewCanvasEl = null;

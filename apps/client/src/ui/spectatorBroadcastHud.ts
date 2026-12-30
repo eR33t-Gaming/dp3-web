@@ -28,7 +28,7 @@ export const BROADCAST_CAMERA_MODES: readonly BroadcastCameraMode[] = Object.fre
 export const BROADCAST_CAMERA_LABELS: Readonly<Record<BroadcastCameraMode, string>> = Object.freeze({
   follow_1p: 'Follow 1P',
   chase_3p: 'Chase 3P',
-  free: 'Free-Cam',
+  free: 'Free Cam',
   auto_director: 'Auto-Director',
 });
 
@@ -440,8 +440,7 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
   font-family: var(--font-mono, 'JetBrains Mono', monospace);
   font-size: 10px;
   font-weight: 800;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: 0.04em;
   padding: 3px 8px;
   border-radius: 5px;
   background: rgba(56, 189, 248, 0.16);
@@ -1433,11 +1432,11 @@ export class SpectatorBroadcastHudController {
     const playerLabel =
       followed?.name ??
       (this.currentCameraMode === 'free'
-        ? 'FREE CAMERA'
+        ? 'Free Cam'
         : this.currentCameraMode === 'auto_director'
-          ? 'ACTION DIRECTOR'
-          : 'SPECTATOR');
-    const markerLabel = followed ? formatMarkerShortLabel(followed.marker) : 'BROADCAST';
+          ? 'Action Director'
+          : 'Spectator');
+    const markerLabel = followed ? formatMarkerShortLabel(followed.marker) : 'Broadcast';
     const ammo = followed ? Math.max(0, Math.round(followed.ammo)) : 0;
     const hopperMax = followed ? Math.max(1, Math.round(followed.hopperMax)) : 200;
     const co2Pct = followed ? clamp(Math.round(followed.co2Percent), 0, 100) : 0;
@@ -1457,7 +1456,7 @@ export class SpectatorBroadcastHudController {
       }
       if (this.camPillEl) this.camPillEl.textContent = camLabel;
       if (this.teamBadgeEl) {
-        this.teamBadgeEl.textContent = teamColor === 'neutral' ? 'LIVE' : teamColor.toUpperCase();
+        this.teamBadgeEl.textContent = teamColor === 'neutral' ? 'Live' : teamColor.toUpperCase();
         this.teamBadgeEl.style.color = teamHex;
         this.teamBadgeEl.style.borderColor = teamHex;
       }

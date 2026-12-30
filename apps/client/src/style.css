@@ -2106,7 +2106,7 @@ body.hud-clean-mode #dp3-chat-hud {
 
 .sliders-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -2115,7 +2115,7 @@ body.hud-clean-mode #dp3-chat-hud {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 10px 14px;
   margin-top: 10px;
   padding-top: 8px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
@@ -2123,6 +2123,24 @@ body.hud-clean-mode #dp3-chat-hud {
 
 .mouse-options-row .toggle-row {
   margin-top: 0;
+}
+
+.hand-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+}
+
+.hand-inline-label {
+  margin-bottom: 0;
+  white-space: nowrap;
+}
+
+.hand-inline-select {
+  width: auto;
+  min-width: 92px;
+  padding: 4px 8px;
 }
 
 .slider-field {
@@ -2409,8 +2427,7 @@ body.hud-clean-mode #dp3-chat-hud {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  letter-spacing: 0.03em;
   padding: 7px 10px;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
@@ -2569,9 +2586,8 @@ body.dp3-armory-open #hud {
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 800;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.08em;
   color: var(--cyan);
-  text-transform: uppercase;
 }
 
 .armory-marker-title {
