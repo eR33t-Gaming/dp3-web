@@ -7,6 +7,7 @@ import {
   clamp,
   cos,
   dot,
+  exp,
   float,
   floor,
   fract,
@@ -16,7 +17,6 @@ import {
   normalize,
   positionLocal,
   positionView,
-  pow,
   sin,
   smoothstep,
   sqrt,
@@ -317,12 +317,16 @@ export class MuzzleCo2VfxSystem {
       const vaporMask = float(0.0).toVar();
       const vaporRgb = colAlpha.xyz.toVar();
 
+      // Strict Gaussian + edge-zero radial envelope (1 - smoothstep(0.26, 0.96, r) hits EXACT 0.0
+      // well inside the billboard quad border — zero hard circle/quad clipping across ALL presets!)
+      const gaussCore = exp(rSq.mul(-4.6)).toVar();
+      const edgeTaper = float(1.0).sub(smoothstep(float(0.26), float(0.96), r)).toVar();
+
       If(uQuality.lessThan(0.5), () => {
-        // RAW (360Hz): ultra-lean soft radial puff (~12 ALU, zero noise octaves)
-        const radial = pow(clamp(float(1.0).sub(r), float(0.0), float(1.0)), float(1.9));
-        vaporMask.assign(radial);
+        // RAW (360Hz): ultra-lean feathered Gaussian puff (~8 ALU, zero noise octaves, zero hard rim)
+        vaporMask.assign(gaussCore.mul(edgeTaper));
       }).Else(() => {
-        // ESPORTS & ULTRA: swirling wispy pneumatic vapor breakup
+        // ESPORTS & ULTRA: swirling wispy pneumatic vapor breakup strictly bounded by edgeTaper
         const p1 = fragUv.mul(3.4).add(vec2(seed, seed.mul(0.61))).add(vec2(ageFrac.mul(0.65), ageFrac.mul(-0.5)));
         const n1 = co2Noise2D({ p: p1 }).toVar();
         const wisp = n1.toVar();
@@ -334,16 +338,17 @@ export class MuzzleCo2VfxSystem {
           wisp.assign(n1.mul(0.62).add(n2.mul(0.38)));
         });
 
-        // Radial billow eroded gently outward as gas expands & dissipates (`ageFrac -> 1`)
-        const radialWarp = r.add(wisp.sub(0.5).mul(0.46)).add(ageFrac.mul(0.16));
-        const softDisc = float(1.0).sub(smoothstep(float(0.08), float(0.98), radialWarp));
-        const coreBoost = float(1.0).sub(smoothstep(float(0.0), float(0.62), r));
-        vaporMask.assign(clamp(softDisc.mul(mix(float(0.75), float(1.22), wisp)).add(coreBoost.mul(0.18).mul(float(1.0).sub(ageFrac))), float(0.0), float(1.0)));
+        // Radial billow eroded gently outward as gas expands & dissipates (`ageFrac -> 1`),
+        // unconditionally multiplied by `edgeTaper` so noise troughs NEVER expose a straight quad edge!
+        const radialWarp = r.add(wisp.sub(0.5).mul(0.38)).add(ageFrac.mul(0.18));
+        const softDisc = float(1.0).sub(smoothstep(float(0.06), float(0.94), radialWarp));
+        const wispBody = softDisc.mul(mix(float(0.74), float(1.18), wisp)).add(gaussCore.mul(0.32).mul(float(1.0).sub(ageFrac)));
+        vaporMask.assign(clamp(wispBody.mul(edgeTaper), float(0.0), float(1.0)));
 
         If(uQuality.greaterThan(1.5), () => {
-          // ULTRA: subtle pale-ice-blue cryo scatter rim around expanding vapor wisps
-          const rimRing = smoothstep(float(0.28), float(0.78), r).mul(float(1.0).sub(smoothstep(float(0.78), float(1.0), r)));
-          const iceRim = vec3(0.74, 0.91, 1.0).mul(rimRing.mul(cryo).mul(0.32));
+          // ULTRA: subtle pale-ice-blue cryo scatter rim cleanly inside edgeTaper
+          const rimRing = smoothstep(float(0.24), float(0.68), r).mul(edgeTaper);
+          const iceRim = vec3(0.74, 0.91, 1.0).mul(rimRing.mul(cryo).mul(0.28));
           vaporRgb.assign(vaporRgb.add(iceRim));
         });
       });

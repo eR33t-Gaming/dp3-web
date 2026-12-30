@@ -75,6 +75,12 @@ const SMOKE_CLOUD_TTL_MS = 7500;
 const SMOKE_CLOUD_MAX_RADIUS = 132;
 const SMOKE_CLUSTER_DIST_SQ = 110 * 110;
 const MAX_SMOKE_CLOUDS = 16;
+const FLAG_DROPPED_HOME_DIST = 64;
+
+/** Maximum plausible airborne paintball velocity in Quake II units/sec (420u per 100ms frame). */
+export const DM2_MAX_PROJECTILE_SPEED_UPS = 4200;
+/** Maximum plausible airborne paintball displacement per 10 Hz frame in Quake II units. */
+export const DM2_MAX_PROJECTILE_STEP_DIST = 420;
 
 export interface Dm2ConvertOptions {
   /** Override segment index (defaults to `parsed.primarySegmentIndex`). */
@@ -132,7 +138,32 @@ function parseColorFromImageName(imgName: string | undefined): TeamColor | null 
   return null;
 }
 
-function parseColorFromFlagModelPath(modelPath: string): TeamColor | 'neutral' | null {
+/**
+ * Maps DP2 `models/items/flag/tris.md2` entity `skinNum` values to team colors:
+ * `0 -> 'neutral'`, `1 -> 'red'`, `2 -> 'blue'`, `5 -> 'purple'`, `8 -> 'yellow'`.
+ */
+export function resolveDm2FlagColorFromSkinNum(skinNum: number): TeamColor | 'neutral' | null {
+  if (!Number.isInteger(skinNum)) return null;
+  switch (skinNum) {
+    case 0:
+      return 'neutral';
+    case 1:
+      return 'red';
+    case 2:
+      return 'blue';
+    case 5:
+      return 'purple';
+    case 8:
+      return 'yellow';
+    default:
+      return null;
+  }
+}
+
+function parseExplicitFlagColorFromModelPath(
+  modelPath: string | undefined,
+): TeamColor | 'neutral' | 'generic' | null {
+  if (!modelPath) return null;
   const s = modelPath.toLowerCase();
   if (!s.includes('flag')) return null;
   if (s.includes('flag1') || s.includes('red')) return 'red';
@@ -140,7 +171,43 @@ function parseColorFromFlagModelPath(modelPath: string): TeamColor | 'neutral' |
   if (s.includes('flag3') || s.includes('purple')) return 'purple';
   if (s.includes('flag4') || s.includes('yellow')) return 'yellow';
   if (s.includes('flag0') || s.includes('neutral') || s.includes('white')) return 'neutral';
-  return 'neutral';
+  return 'generic';
+}
+
+function resolveWorldFlagColor(
+  modelPath: string | undefined,
+  skinNum: number,
+): TeamColor | 'neutral' | null {
+  const pathKind = parseExplicitFlagColorFromModelPath(modelPath);
+  if (pathKind === null) return null;
+  if (pathKind === 'generic') {
+    return resolveDm2FlagColorFromSkinNum(skinNum) ?? 'neutral';
+  }
+  return pathKind;
+}
+
+function clampProjectileVelocity(
+  vx: number,
+  vy: number,
+  vz: number,
+): [number, number, number] {
+  if (!Number.isFinite(vx) || !Number.isFinite(vy) || !Number.isFinite(vz)) {
+    return [0, 0, 0];
+  }
+  const speed = Math.hypot(vx, vy, vz);
+  if (!Number.isFinite(speed) || speed > DM2_MAX_PROJECTILE_SPEED_UPS) {
+    return [0, 0, 0];
+  }
+  if (speed <= 0) return [0, 0, 0];
+  // Guarantee post-binaryCodec (0.5 u/s int16 quantization) speed stays strictly <= 4200 u/s
+  const qx = Math.round(vx * 2) * 0.5;
+  const qy = Math.round(vy * 2) * 0.5;
+  const qz = Math.round(vz * 2) * 0.5;
+  if (Math.hypot(qx, qy, qz) > DM2_MAX_PROJECTILE_SPEED_UPS) {
+    const scale = (DM2_MAX_PROJECTILE_SPEED_UPS - 0.5) / speed;
+    return [vx * scale, vy * scale, vz * scale];
+  }
+  return [vx, vy, vz];
 }
 
 function colorFromPaintballSkin(skinNum: number): TeamColor {
@@ -204,6 +271,24 @@ interface ActiveSmokeCloud {
   color: TeamColor;
   spawnTimeMs: number;
   expireTimeMs: number;
+}
+
+interface CanonicalFlagSlot {
+  id: string;
+  team: 0 | TeamId;
+  color: TeamColor | 'neutral';
+  sortKey: number;
+  homeOrigin: Vec3;
+  hasWorldHome: boolean;
+  lastOrigin: Vec3;
+  lastState: FlagSnapshot['state'];
+  lastCarrierId: string | null;
+}
+
+interface PrevProjectileTrack {
+  origin: Vec3;
+  timeMs: number;
+  kind: ProjectileKind;
 }
 
 function resolveSegmentTeams(
@@ -519,15 +604,222 @@ export function convertDm2ToParsedDemo(
   }
   ensureClient(povClientIndex);
 
-  // Track stable flag IDs discovered from world flag entities
-  const flagIdList: string[] = [];
-  const flagIdSet = new Set<string>();
-  const registerFlagId = (id: string): void => {
-    if (!flagIdSet.has(id)) {
-      flagIdSet.add(id);
-      flagIdList.push(id);
-    }
+  // Build deterministic fixed-slot `canonicalFlags` aligned with `teamColors` BEFORE Frame 0
+  // so `binaryCodec` positional slot indices (`ctx.flagIds[i]`) NEVER mislabel flags across PVS changes!
+  const canonicalFlags: CanonicalFlagSlot[] = [];
+  const flagSlotById = new Map<string, number>();
+
+  const colorSortOrder: Record<TeamColor | 'neutral', number> = {
+    red: 10,
+    blue: 11,
+    purple: 12,
+    yellow: 13,
+    neutral: 5,
   };
+
+  const canonicalIdForFlag = (
+    color: TeamColor | 'neutral',
+  ): { id: string; team: 0 | TeamId; sortKey: number } => {
+    if (color === 'neutral') {
+      return { id: 'flag_neutral', team: 0, sortKey: 5 };
+    }
+    const mappedTeam = colorToTeamId.get(color);
+    if (mappedTeam !== undefined) {
+      return { id: `flag_${color}`, team: mappedTeam, sortKey: mappedTeam };
+    }
+    return { id: `flag_${color}`, team: 0, sortKey: colorSortOrder[color] };
+  };
+
+  const registerCanonicalFlag = (
+    color: TeamColor | 'neutral',
+    origin: Vec3,
+    isWorldStand: boolean,
+  ): CanonicalFlagSlot => {
+    const { id, team, sortKey } = canonicalIdForFlag(color);
+    const existingIdx = flagSlotById.get(id);
+    if (existingIdx !== undefined) {
+      const slot = canonicalFlags[existingIdx];
+      if (isWorldStand && !slot.hasWorldHome) {
+        slot.homeOrigin = [origin[0], origin[1], origin[2]];
+        slot.lastOrigin = [origin[0], origin[1], origin[2]];
+        slot.hasWorldHome = true;
+      }
+      return slot;
+    }
+    const slot: CanonicalFlagSlot = {
+      id,
+      team,
+      color,
+      sortKey,
+      homeOrigin: [origin[0], origin[1], origin[2]],
+      hasWorldHome: isWorldStand,
+      lastOrigin: [origin[0], origin[1], origin[2]],
+      lastState: 'home',
+      lastCarrierId: null,
+    };
+    flagSlotById.set(id, canonicalFlags.length);
+    canonicalFlags.push(slot);
+    return slot;
+  };
+
+  const resolveCarriedFlagColor = (
+    carrierTeam: TeamId,
+    effects: number,
+    model3Path: string | undefined,
+    model4Path: string | undefined,
+    onlyNeutralFlagsPresent: boolean,
+  ): TeamColor | 'neutral' => {
+    const m3 = parseExplicitFlagColorFromModelPath(model3Path);
+    if (m3 && m3 !== 'generic') return m3;
+    const m4 = parseExplicitFlagColorFromModelPath(model4Path);
+    if (m4 && m4 !== 'generic') return m4;
+
+    // Quake II / DP2 carrier effects: EF_FLAG1 -> Team 1's flag, EF_FLAG2 -> Team 2's flag
+    if ((effects & DM2_EF.FLAG1) !== 0) {
+      return teamColors[1];
+    }
+    if ((effects & DM2_EF.FLAG2) !== 0) {
+      return teamColors[2];
+    }
+
+    if (onlyNeutralFlagsPresent) return 'neutral';
+
+    // 2-team CTF default: carrier is carrying the opposing team's flag!
+    if (activeTeamCount === 2) {
+      const enemyTeam: TeamId = carrierTeam === 1 ? 2 : 1;
+      return getTeamColor(teamColors, enemyTeam);
+    }
+
+    // 4-team fallback: pick first opposing active team color
+    for (let t = 1; t <= 4; t++) {
+      const tid = t as TeamId;
+      if (tid !== carrierTeam && teamColors[tid]) {
+        return teamColors[tid]!;
+      }
+    }
+    return 'neutral';
+  };
+
+  // Fast O(N) pre-scan of segment frames to discover all world & carried flags and their home stands
+  {
+    const scanCs: Record<number, string> = { ...liveCs };
+    const scanClientTeam = new Map<number, TeamId>();
+    for (const [cIdx, st] of clients.entries()) {
+      scanClientTeam.set(cIdx, st.team);
+    }
+
+    // Pass 1: discover world flag entities (gives true home origins + detects team vs center-only CTF)
+    let sawTeamWorldFlag = false;
+    let sawNeutralWorldFlag = false;
+    for (let fi = 0; fi < segFrames.length; fi++) {
+      const rawFrame = segFrames[fi];
+      const ups = csUpdatesByFrame.get(rawFrame.frameIndex);
+      if (ups) {
+        for (let i = 0; i < ups.length; i++) {
+          const u = ups[i];
+          scanCs[u.index] = u.value;
+          if (u.index >= DM2_CS.PLAYERSKINS && u.index < DM2_CS.PLAYERSKINS + 256) {
+            const cIdx = u.index - DM2_CS.PLAYERSKINS;
+            const hint = decodeDp2PlayerSkin(u.value).teamColorHint;
+            const mapped = hint ? colorToTeamId.get(hint) : undefined;
+            if (mapped) scanClientTeam.set(cIdx, mapped);
+          }
+        }
+      }
+
+      const ents = rawFrame.entities;
+      for (let i = 0; i < ents.length; i++) {
+        const ent = ents[i];
+        if (ent.modelIndex === 255 || ent.modelIndex <= 1) continue;
+        const flagColor = resolveWorldFlagColor(scanCs[DM2_CS.MODELS + ent.modelIndex], ent.skinNum);
+        if (flagColor !== null) {
+          registerCanonicalFlag(flagColor, ent.origin, true);
+          if (flagColor === 'neutral') sawNeutralWorldFlag = true;
+          else sawTeamWorldFlag = true;
+        }
+      }
+    }
+
+    const onlyNeutralWorld = sawNeutralWorldFlag && !sawTeamWorldFlag;
+
+    // Pass 2: ensure any carried-only flag slots (e.g. short clips starting mid-carry) are registered too
+    const scanCs2: Record<number, string> = { ...liveCs };
+    for (let fi = 0; fi < segFrames.length; fi++) {
+      const rawFrame = segFrames[fi];
+      const ups = csUpdatesByFrame.get(rawFrame.frameIndex);
+      if (ups) {
+        for (let i = 0; i < ups.length; i++) {
+          scanCs2[ups[i].index] = ups[i].value;
+        }
+      }
+
+      const ents = rawFrame.entities;
+      for (let i = 0; i < ents.length; i++) {
+        const ent = ents[i];
+        if (ent.modelIndex !== 255) continue;
+        const m3Path = ent.modelIndex3 > 0 ? scanCs2[DM2_CS.MODELS + ent.modelIndex3] : undefined;
+        const m4Path = ent.modelIndex4 > 0 ? scanCs2[DM2_CS.MODELS + ent.modelIndex4] : undefined;
+        const hasFlagModel =
+          parseExplicitFlagColorFromModelPath(m3Path) !== null ||
+          parseExplicitFlagColorFromModelPath(m4Path) !== null;
+        const hasFlagEffect = (ent.effects & (DM2_EF.FLAG1 | DM2_EF.FLAG2)) !== 0;
+        if (!hasFlagModel && !hasFlagEffect) continue;
+
+        const cIdx = ent.number >= 1 && ent.number <= 256 ? ent.number - 1 : ent.skinNum & 0xff;
+        const carrierTeam = scanClientTeam.get(cIdx) ?? ((cIdx % 2 === 0 ? 1 : 2) as TeamId);
+        const color = resolveCarriedFlagColor(
+          carrierTeam,
+          ent.effects,
+          m3Path,
+          m4Path,
+          onlyNeutralWorld,
+        );
+        registerCanonicalFlag(color, ent.origin, false);
+      }
+    }
+
+    // If a GRAB/CAP/hasFlag event occurs in a demo with no visible flag entities, register team flag slots
+    if (canonicalFlags.length === 0) {
+      let sawGrabOrHasFlag = false;
+      for (let i = 0; i < segPrints.length; i++) {
+        const pr = segPrints[i];
+        if (pr.level === DM2_PRINT.EVENT) {
+          const ev = formatDp2EventPrint(pr.text, finalCs);
+          if (ev && (ev.eventId === DM2_GAME_EVENT.GRAB || ev.eventId === DM2_GAME_EVENT.CAP)) {
+            sawGrabOrHasFlag = true;
+            break;
+          }
+        } else if (pr.level === DM2_PRINT.SCOREDATA) {
+          const entries = decodeDp2ScoreData(pr.text);
+          if (entries.some((e) => e.hasFlag)) {
+            sawGrabOrHasFlag = true;
+            break;
+          }
+        }
+      }
+      if (sawGrabOrHasFlag) {
+        for (let t = 1; t <= activeTeamCount; t++) {
+          const tid = t as TeamId;
+          const col = teamColors[tid];
+          if (col) registerCanonicalFlag(col, [0, 0, 0], false);
+        }
+      }
+    }
+  }
+
+  // Sort canonical flags deterministically: Team 1, Team 2, (Team 3, Team 4), Neutral
+  canonicalFlags.sort((a, b) => a.sortKey - b.sortKey);
+  flagSlotById.clear();
+  const flagIdList: string[] = [];
+  for (let i = 0; i < canonicalFlags.length; i++) {
+    flagSlotById.set(canonicalFlags[i].id, i);
+    flagIdList.push(canonicalFlags[i].id);
+  }
+  const onlyNeutralCanonicalFlags =
+    canonicalFlags.length > 0 && canonicalFlags.every((f) => f.team === 0);
+
+  // Track previous-frame airborne projectile slot positions to block recycled-slot streaks
+  let prevProjByEntNum = new Map<number, PrevProjectileTrack>();
 
   // Track monotonic event IDs so main.ts deduplicates splats/shots/grenades cleanly at 180 Hz
   let nextSplatId = 1;
@@ -711,6 +1003,12 @@ export function convertDm2ToParsedDemo(
               c.hasFlag = false;
               c.carryingFlagId = null;
             }
+            for (let fiSlot = 0; fiSlot < canonicalFlags.length; fiSlot++) {
+              const cf = canonicalFlags[fiSlot];
+              cf.lastState = 'home';
+              cf.lastCarrierId = null;
+              cf.lastOrigin = [cf.homeOrigin[0], cf.homeOrigin[1], cf.homeOrigin[2]];
+            }
             markers.push({
               timeMs: relTimeMs,
               tick,
@@ -723,6 +1021,12 @@ export function convertDm2ToParsedDemo(
             for (const c of clients.values()) {
               c.hasFlag = false;
               c.carryingFlagId = null;
+            }
+            for (let fiSlot = 0; fiSlot < canonicalFlags.length; fiSlot++) {
+              const cf = canonicalFlags[fiSlot];
+              cf.lastState = 'home';
+              cf.lastCarrierId = null;
+              cf.lastOrigin = [cf.homeOrigin[0], cf.homeOrigin[1], cf.homeOrigin[2]];
             }
           }
         } else if (pr.level >= DM2_PRINT.CHATN && pr.level <= DM2_PRINT.CHATN_RESERVED2) {
@@ -752,12 +1056,13 @@ export function convertDm2ToParsedDemo(
       }
     }
 
-    // 3. Build active players, projectiles, and world flags for this frame
+    // 3. Build active players, projectiles, and deterministic canonical flags for this frame
     const framePlayers: PlayerSnapshot[] = [];
     const framePlayerByEntNum = new Map<number, PlayerSnapshot>();
     const frameProjectiles: ProjectileSnapshot[] = [];
-    const frameFlags: FlagSnapshot[] = [];
-    const carriedFlagsToEmit: FlagSnapshot[] = [];
+    const nextProjByEntNum = new Map<number, PrevProjectileTrack>();
+    const worldFlagsSeenBySlot = new Map<number, Vec3>();
+    const carriedFlagsBySlot = new Map<number, { origin: Vec3; carrierId: string }>();
     const seenClientIndices = new Set<number>();
 
     const ps = rawFrame.playerState;
@@ -790,38 +1095,36 @@ export function convertDm2ToParsedDemo(
         }
 
         // Detect carried flag via `modelIndex3`/`modelIndex4`, `EF_FLAG1/2`, or `scoreData.hasFlag`
-        let carriedFlagColor: TeamColor | 'neutral' | null = null;
-        if (ent.modelIndex3 > 0) {
-          carriedFlagColor = parseColorFromFlagModelPath(liveCs[DM2_CS.MODELS + ent.modelIndex3] ?? '');
-        }
-        if (!carriedFlagColor && ent.modelIndex4 > 0) {
-          carriedFlagColor = parseColorFromFlagModelPath(liveCs[DM2_CS.MODELS + ent.modelIndex4] ?? '');
-        }
-        const carryingFlag =
-          carriedFlagColor !== null ||
-          (ent.effects & (DM2_EF.FLAG1 | DM2_EF.FLAG2)) !== 0 ||
-          cl.hasFlag;
+        const m3Path = ent.modelIndex3 > 0 ? liveCs[DM2_CS.MODELS + ent.modelIndex3] : undefined;
+        const m4Path = ent.modelIndex4 > 0 ? liveCs[DM2_CS.MODELS + ent.modelIndex4] : undefined;
+        const hasCarryFlagModel =
+          parseExplicitFlagColorFromModelPath(m3Path) !== null ||
+          parseExplicitFlagColorFromModelPath(m4Path) !== null;
+        const hasCarryFlagEffect = (ent.effects & (DM2_EF.FLAG1 | DM2_EF.FLAG2)) !== 0;
+        const carryingFlag = hasCarryFlagModel || hasCarryFlagEffect || cl.hasFlag;
 
         let carryingFlagId: string | null = null;
         if (carryingFlag) {
-          const flagSlug =
-            carriedFlagColor && carriedFlagColor !== 'neutral'
-              ? `flag_${carriedFlagColor}`
-              : cl.carryingFlagId ?? 'flag_carried';
-          registerFlagId(flagSlug);
-          carryingFlagId = flagSlug;
-          cl.carryingFlagId = flagSlug;
-          const carriedFlagTeam: 0 | TeamId =
-            carriedFlagColor && carriedFlagColor !== 'neutral'
-              ? (colorToTeamId.get(carriedFlagColor) ?? 0)
-              : 0;
-          carriedFlagsToEmit.push({
-            id: flagSlug,
-            team: carriedFlagTeam,
-            origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
-            state: 'carried',
-            carrierId: cl.id,
-          });
+          const carriedColor = resolveCarriedFlagColor(
+            cl.team,
+            ent.effects,
+            m3Path,
+            m4Path,
+            onlyNeutralCanonicalFlags,
+          );
+          const { id: canonicalId } = canonicalIdForFlag(carriedColor);
+          const slotIdx = flagSlotById.get(canonicalId);
+          if (slotIdx !== undefined) {
+            carryingFlagId = canonicalFlags[slotIdx].id;
+            cl.carryingFlagId = carryingFlagId;
+            carriedFlagsBySlot.set(slotIdx, {
+              origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
+              carrierId: cl.id,
+            });
+          } else {
+            carryingFlagId = canonicalId;
+            cl.carryingFlagId = canonicalId;
+          }
         } else {
           cl.carryingFlagId = null;
         }
@@ -910,9 +1213,58 @@ export function convertDm2ToParsedDemo(
 
       if (projKind !== null) {
         const dtSec = DM2_FRAME_INTERVAL_MS / 1000;
-        const vx = (ent.origin[0] - ent.oldOrigin[0]) / dtSec;
-        const vy = (ent.origin[1] - ent.oldOrigin[1]) / dtSec;
-        const vz = (ent.origin[2] - ent.oldOrigin[2]) / dtSec;
+        const ox = ent.origin[0];
+        const oy = ent.origin[1];
+        const oz = ent.origin[2];
+        const oldDx = ox - ent.oldOrigin[0];
+        const oldDy = oy - ent.oldOrigin[1];
+        const oldDz = oz - ent.oldOrigin[2];
+        const oldDist = Math.hypot(oldDx, oldDy, oldDz);
+
+        const prevTrack = prevProjByEntNum.get(ent.number);
+        const hasPrevSameKind =
+          prevTrack !== undefined &&
+          prevTrack.kind === projKind &&
+          relTimeMs > prevTrack.timeMs &&
+          relTimeMs - prevTrack.timeMs <= 250;
+        const prevStepDist = hasPrevSameKind
+          ? Math.hypot(
+              ox - prevTrack.origin[0],
+              oy - prevTrack.origin[1],
+              oz - prevTrack.origin[2],
+            )
+          : 0;
+
+        let rawVx = 0;
+        let rawVy = 0;
+        let rawVz = 0;
+        if (oldDist > 0.001) {
+          // Guard against recycled Quake II edict slots or teleports (> 420u step or > 4200 u/s)
+          if (
+            oldDist <= DM2_MAX_PROJECTILE_STEP_DIST &&
+            oldDist / dtSec <= DM2_MAX_PROJECTILE_SPEED_UPS &&
+            (!hasPrevSameKind || prevStepDist <= DM2_MAX_PROJECTILE_STEP_DIST)
+          ) {
+            rawVx = oldDx / dtSec;
+            rawVy = oldDy / dtSec;
+            rawVz = oldDz / dtSec;
+          }
+        } else if (hasPrevSameKind && prevStepDist <= DM2_MAX_PROJECTILE_STEP_DIST) {
+          const stepDtSec = (relTimeMs - prevTrack.timeMs) / 1000;
+          if (stepDtSec > 0 && prevStepDist / stepDtSec <= DM2_MAX_PROJECTILE_SPEED_UPS) {
+            rawVx = (ox - prevTrack.origin[0]) / stepDtSec;
+            rawVy = (oy - prevTrack.origin[1]) / stepDtSec;
+            rawVz = (oz - prevTrack.origin[2]) / stepDtSec;
+          }
+        }
+
+        const clampedVel = clampProjectileVelocity(rawVx, rawVy, rawVz);
+        nextProjByEntNum.set(ent.number, {
+          origin: [ox, oy, oz],
+          timeMs: relTimeMs,
+          kind: projKind,
+        });
+
         const color: TeamColor =
           projKind === 'ball' ? colorFromPaintballSkin(ent.skinNum) : getTeamColor(teamColors, 1);
         const team: TeamId = colorToTeamId.get(color) ?? 1;
@@ -921,42 +1273,26 @@ export function convertDm2ToParsedDemo(
           ownerId: '',
           team,
           color,
-          origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
-          velocity: [vx, vy, vz],
+          origin: [ox, oy, oz],
+          velocity: clampedVel,
           kind: projKind,
           fuseMs: projKind === 'ball' ? undefined : 1500,
         });
         continue;
       }
 
-      // World flag entities (`players/male/flag*.md2`, `models/items/flag/*`)
-      const flagColor = parseColorFromFlagModelPath(lowerModel);
+      // World flag entities (`players/male/flag*.md2`, `models/items/flag/tris.md2` + `ent.skinNum`)
+      const flagColor = resolveWorldFlagColor(lowerModel, ent.skinNum);
       if (flagColor !== null) {
-        const flagTeam: 0 | TeamId =
-          flagColor === 'neutral' ? 0 : (colorToTeamId.get(flagColor) ?? 0);
-        const flagId =
-          flagColor === 'neutral' ? `flag_neutral_${ent.number}` : `flag_${flagColor}`;
-        registerFlagId(flagId);
-        frameFlags.push({
-          id: flagId,
-          team: flagTeam,
-          origin: [ent.origin[0], ent.origin[1], ent.origin[2]],
-          state: 'home',
-          carrierId: null,
-        });
+        const { id: canonicalId } = canonicalIdForFlag(flagColor);
+        const slotIdx = flagSlotById.get(canonicalId);
+        if (slotIdx !== undefined) {
+          worldFlagsSeenBySlot.set(slotIdx, [ent.origin[0], ent.origin[1], ent.origin[2]]);
+        }
       }
     }
 
-    // Merge carried flags into frameFlags so binaryCodec roundtrips exact `carryingFlagId` & HUD carrier icons!
-    for (let i = 0; i < carriedFlagsToEmit.length; i++) {
-      const cf = carriedFlagsToEmit[i];
-      const existingIdx = frameFlags.findIndex((f) => f.id === cf.id);
-      if (existingIdx >= 0) {
-        frameFlags[existingIdx] = cf;
-      } else {
-        frameFlags.push(cf);
-      }
-    }
+    prevProjByEntNum = nextProjByEntNum;
 
     // 3b. Emit recorded POV camera/player from `playerState` (handles BOTH active 1P play AND PM_FREEZE chasecam!)
     const povClient = ensureClient(povClientIndex);
@@ -1028,6 +1364,32 @@ export function convertDm2ToParsedDemo(
       const povCo2 = Math.max(0, Math.min(100, stats[DM2_STAT.CO2BAR] || 100));
       const povGrenades = Math.max(0, Math.min(3, stats[DM2_STAT.PB_GRENADE] || 0));
 
+      // Emit carried flag for active POV carrier (e.g. from DM2_GAME_EVENT.GRAB / SCOREDATA)
+      let povCarryingFlagId: string | null = null;
+      if (povClient.hasFlag && povAlive && !isChaseObserver) {
+        const povCarryColor = resolveCarriedFlagColor(
+          povClient.team,
+          0,
+          undefined,
+          undefined,
+          onlyNeutralCanonicalFlags,
+        );
+        const { id: canonicalId } = canonicalIdForFlag(povCarryColor);
+        const slotIdx = flagSlotById.get(canonicalId);
+        if (slotIdx !== undefined && !carriedFlagsBySlot.has(slotIdx)) {
+          povCarryingFlagId = canonicalFlags[slotIdx].id;
+          povClient.carryingFlagId = povCarryingFlagId;
+          carriedFlagsBySlot.set(slotIdx, {
+            origin: [ps.origin[0], ps.origin[1], adjustedPovZ],
+            carrierId: povClient.id,
+          });
+        } else {
+          povCarryingFlagId = povClient.carryingFlagId ?? canonicalId;
+        }
+      } else {
+        povClient.carryingFlagId = null;
+      }
+
       const povSnap: PlayerSnapshot = {
         id: povClient.id,
         name: povClient.name,
@@ -1063,11 +1425,60 @@ export function convertDm2ToParsedDemo(
         captures: povClient.captures,
         pingMs: povClient.pingMs,
         lastAckSeq: tick,
-        carryingFlagId: povClient.carryingFlagId,
+        carryingFlagId: povCarryingFlagId,
         respawnMs: 0,
       };
       framePlayers.unshift(povSnap);
       framePlayerByEntNum.set(povClientIndex + 1, povSnap);
+    }
+
+    // 3c. Assemble fixed-slot `frameFlags` aligned 1:1 with `header.flagIds` for binaryCodec fidelity!
+    const frameFlags: FlagSnapshot[] = new Array<FlagSnapshot>(canonicalFlags.length);
+    for (let slotIdx = 0; slotIdx < canonicalFlags.length; slotIdx++) {
+      const slot = canonicalFlags[slotIdx];
+      const carried = carriedFlagsBySlot.get(slotIdx);
+      const worldOrigin = worldFlagsSeenBySlot.get(slotIdx);
+
+      if (carried) {
+        slot.lastState = 'carried';
+        slot.lastCarrierId = carried.carrierId;
+        slot.lastOrigin = [carried.origin[0], carried.origin[1], carried.origin[2]];
+      } else if (worldOrigin) {
+        const distHome = Math.hypot(
+          worldOrigin[0] - slot.homeOrigin[0],
+          worldOrigin[1] - slot.homeOrigin[1],
+          worldOrigin[2] - slot.homeOrigin[2],
+        );
+        slot.lastState = slot.hasWorldHome && distHome > FLAG_DROPPED_HOME_DIST ? 'dropped' : 'home';
+        slot.lastCarrierId = null;
+        slot.lastOrigin = [worldOrigin[0], worldOrigin[1], worldOrigin[2]];
+      } else if (slot.lastState === 'carried') {
+        // If previous carrier is visible without flag, dead, or lost hasFlag, cleanly return flag to base
+        let keepCarried = false;
+        if (slot.lastCarrierId) {
+          for (const cl of clients.values()) {
+            if (cl.id !== slot.lastCarrierId) continue;
+            const visibleThisFrame = seenClientIndices.has(cl.clientIndex);
+            if (!visibleThisFrame && cl.alive && cl.hasFlag) {
+              keepCarried = true;
+            }
+            break;
+          }
+        }
+        if (!keepCarried) {
+          slot.lastState = 'home';
+          slot.lastCarrierId = null;
+          slot.lastOrigin = [slot.homeOrigin[0], slot.homeOrigin[1], slot.homeOrigin[2]];
+        }
+      }
+
+      frameFlags[slotIdx] = {
+        id: slot.id,
+        team: slot.team,
+        origin: [slot.lastOrigin[0], slot.lastOrigin[1], slot.lastOrigin[2]],
+        state: slot.lastState,
+        carrierId: slot.lastCarrierId,
+      };
     }
 
     // 4. Convert frame `tempEntities` into DP3 `splats`, `grenadeEvents`, and `smokeClouds`

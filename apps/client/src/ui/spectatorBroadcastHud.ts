@@ -35,6 +35,8 @@ export const BROADCAST_CAMERA_LABELS: Readonly<Record<BroadcastCameraMode, strin
 export const BROADCAST_HUD_ROOT_ID = 'dp3-spectator-broadcast-hud';
 export const BROADCAST_HUD_STYLE_ID = 'dp3-spectator-broadcast-styles';
 export const CASTER_CLEAN_BODY_CLASS = 'dp3-caster-clean';
+export const MOBILE_VIEWER_BODY_CLASS = 'dp3-mobile-viewer';
+export const MOBILE_BROADCAST_BREAKPOINT_PX = 900;
 export const MAX_ROSTER_HOTKEY_SLOTS = 8;
 export const DEFAULT_KILLCAM_DURATION_MS = 3000;
 
@@ -101,6 +103,10 @@ export interface SpectatorBroadcastCallbacks {
 export interface SpectatorBroadcastHudOptions extends SpectatorBroadcastCallbacks {
   document?: Document | null;
   injectStyles?: boolean;
+  /** Optional explicit viewport width override (used in headless tests & responsive previews). */
+  viewportWidth?: number;
+  /** Optional explicit coarse-pointer override (touch phones/tablets). */
+  coarsePointer?: boolean;
 }
 
 export interface BroadcastRosterTeamGroup {
@@ -131,6 +137,18 @@ export function isBroadcastCameraMode(value: unknown): value is BroadcastCameraM
     value === 'free' ||
     value === 'auto_director'
   );
+}
+
+/** Detects compact / touch broadcast viewports (`<= 900px` or coarse pointer). */
+export function isCompactMobileViewport(
+  viewportWidth?: number | null,
+  coarsePointer?: boolean | null,
+): boolean {
+  if (coarsePointer === true) return true;
+  if (typeof viewportWidth === 'number' && Number.isFinite(viewportWidth) && viewportWidth > 0) {
+    return viewportWidth <= MOBILE_BROADCAST_BREAKPOINT_PX;
+  }
+  return false;
 }
 
 /** Parses `?spectate=1` or `?spectate=true` URL query deep-link for caster-clean entry. */
@@ -540,6 +558,12 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
 }
 
 /* Collapsible Left & Right Broadcast Roster Strips */
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
+  display: contents;
+}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer.dp3-sbh-hidden {
+  display: none;
+}
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
   position: fixed;
   top: 200px;
@@ -634,9 +658,195 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
   color: #ffd24c;
   font-weight: 800;
 }
-@media (max-width: 980px) {
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(56, 189, 248, 0.2);
+  color: #ffffff;
+}
+
+/* Mobile-First Touch & Safe-Area Broadcast Layout (Pixel 11 Portrait 412x915 & Landscape 915x412) */
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-kbd-hint,
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-slot,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-kbd-hint,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-slot {
+  display: none !important;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-dock {
+  bottom: max(10px, env(safe-area-inset-bottom));
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+  transform: none;
+  width: auto;
+  max-width: calc(100vw - 20px);
+  padding: 8px 10px;
+  gap: 6px;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-controls,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-controls {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn-group,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-btn-group {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-btn {
+  min-height: 40px;
+  min-width: 44px;
+  padding: 8px 11px;
+  font-size: 11px;
+  touch-action: manipulation;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-kc-banner,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-kc-banner {
+  top: max(12px, env(safe-area-inset-top));
+  min-width: 0;
+  width: min(440px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  padding: 8px 10px;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-kc-skip,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-kc-skip {
+  min-height: 40px;
+  min-width: 56px;
+  padding: 8px 12px;
+  font-size: 11px;
+  touch-action: manipulation;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-roster-drawer {
+  position: fixed;
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+  bottom: calc(114px + env(safe-area-inset-bottom));
+  max-height: min(44vh, 300px);
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  padding: 8px;
+  border-radius: 12px;
+  background: rgba(9, 13, 20, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.62);
+  pointer-events: auto;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer.dp3-sbh-hidden,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-roster-drawer.dp3-sbh-hidden {
+  display: none;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-roster {
+  position: static;
+  top: auto;
+  left: auto;
+  right: auto;
+  width: auto;
+  max-height: none;
+  overflow: visible;
+}
+body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow,
+#${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-prow {
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 40px;
+  padding: 8px 9px;
+  touch-action: manipulation;
+}
+@media (max-width: 900px), (pointer: coarse) {
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-kbd-hint,
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-slot {
+    display: none !important;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock {
+    bottom: max(10px, env(safe-area-inset-bottom));
+    left: max(10px, env(safe-area-inset-left));
+    right: max(10px, env(safe-area-inset-right));
+    transform: none;
+    width: auto;
+    max-width: calc(100vw - 20px);
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock-top {
+    gap: 6px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-telemetry {
+    gap: 7px;
+    font-size: 10.5px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn {
+    min-height: 40px;
+    min-width: 44px;
+    padding: 8px 11px;
+    font-size: 11px;
+    touch-action: manipulation;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-banner {
+    top: max(12px, env(safe-area-inset-top));
+    min-width: 0;
+    width: min(440px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    padding: 8px 10px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-left {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-skip {
+    min-height: 40px;
+    min-width: 56px;
+    padding: 8px 12px;
+    font-size: 11px;
+    touch-action: manipulation;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
+    position: fixed;
+    left: max(10px, env(safe-area-inset-left));
+    right: max(10px, env(safe-area-inset-right));
+    bottom: calc(114px + env(safe-area-inset-bottom));
+    max-height: min(44vh, 300px);
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+    padding: 8px;
+    border-radius: 12px;
+    background: rgba(9, 13, 20, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.62);
+    pointer-events: auto;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer.dp3-sbh-hidden {
     display: none;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
+    position: static;
+    top: auto;
+    left: auto;
+    right: auto;
+    width: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow {
+    grid-template-columns: minmax(0, 1fr) auto;
+    min-height: 40px;
+    padding: 8px 9px;
+    touch-action: manipulation;
+  }
+}
+@media (max-height: 480px) and (max-width: 960px), (max-height: 480px) and (pointer: coarse) {
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock {
+    padding: 6px 9px;
+    gap: 4px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter {
+    width: 38px;
+  }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
+    bottom: calc(96px + env(safe-area-inset-bottom));
+    max-height: min(46vh, 210px);
   }
 }
 `;
@@ -649,6 +859,8 @@ export class SpectatorBroadcastHudController {
   private readonly doc: Document | null;
   private readonly callbacks: SpectatorBroadcastCallbacks;
   private readonly injectStyles: boolean;
+  private readonly explicitViewportWidth?: number;
+  private readonly explicitCoarsePointer?: boolean;
 
   private rootEl: HTMLElement | null = null;
   private killcamEl: HTMLElement | null = null;
@@ -671,6 +883,7 @@ export class SpectatorBroadcastHudController {
   private joinBtnEl: HTMLButtonElement | null = null;
   private rostersToggleBtnEl: HTMLButtonElement | null = null;
 
+  private rosterDrawerEl: HTMLElement | null = null;
   private leftRosterEl: HTMLElement | null = null;
   private rightRosterEl: HTMLElement | null = null;
 
@@ -681,6 +894,8 @@ export class SpectatorBroadcastHudController {
   private killcamActive = false;
   private casterClean = false;
   private rostersCollapsed = false;
+  private mobileLayout = false;
+  private userToggledRosters = false;
   private currentCameraMode: BroadcastCameraMode = 'chase_3p';
   private hotkeyPlayerIds: string[] = [];
 
@@ -703,6 +918,12 @@ export class SpectatorBroadcastHudController {
           ? document
           : null;
     this.injectStyles = options.injectStyles !== false;
+    this.explicitViewportWidth = options.viewportWidth;
+    this.explicitCoarsePointer = options.coarsePointer;
+    this.mobileLayout = this.detectMobileLayout();
+    if (this.mobileLayout) {
+      this.rostersCollapsed = true;
+    }
     this.callbacks = {
       onPrevPlayer: options.onPrevPlayer,
       onNextPlayer: options.onNextPlayer,
@@ -758,7 +979,19 @@ export class SpectatorBroadcastHudController {
     kcSkip.type = 'button';
     kcSkip.id = 'dp3-kc-skip-btn';
     kcSkip.className = 'dp3-kc-skip';
-    kcSkip.textContent = '[Space] Skip Killcam';
+    kcSkip.setAttribute('aria-label', 'Skip Killcam');
+    const kcSkipHintLead = doc.createElement('span');
+    kcSkipHintLead.className = 'dp3-sbh-kbd-hint';
+    kcSkipHintLead.textContent = '[Space] ';
+    const kcSkipLbl = doc.createElement('span');
+    kcSkipLbl.className = 'dp3-sbh-btn-lbl';
+    kcSkipLbl.textContent = 'Skip';
+    const kcSkipHintTail = doc.createElement('span');
+    kcSkipHintTail.className = 'dp3-sbh-kbd-hint';
+    kcSkipHintTail.textContent = ' Killcam';
+    kcSkip.appendChild(kcSkipHintLead);
+    kcSkip.appendChild(kcSkipLbl);
+    kcSkip.appendChild(kcSkipHintTail);
     this.bindStatic(kcSkip, 'click', () => this.callbacks.onSkipKillcam?.());
 
     kcTop.appendChild(kcLeft);
@@ -775,7 +1008,12 @@ export class SpectatorBroadcastHudController {
     kc.appendChild(kcTrack);
     root.appendChild(kc);
 
-    // --- 2. Collapsible Left & Right Roster Strips ---
+    // --- 2. Collapsible Left & Right Roster Strips (becomes tidy Players Drawer on mobile!) ---
+    const rosterDrawer = doc.createElement('div');
+    rosterDrawer.id = 'dp3-sbh-roster-drawer';
+    rosterDrawer.className = 'dp3-sbh-roster-drawer dp3-sbh-hidden';
+    rosterDrawer.setAttribute('aria-label', 'Match Players Drawer');
+
     const leftRoster = doc.createElement('aside');
     leftRoster.id = 'dp3-sbh-roster-left';
     leftRoster.className = 'dp3-sbh-roster left dp3-sbh-hidden';
@@ -786,8 +1024,9 @@ export class SpectatorBroadcastHudController {
     rightRoster.className = 'dp3-sbh-roster right dp3-sbh-hidden';
     rightRoster.setAttribute('aria-label', 'Right Team Roster');
 
-    root.appendChild(leftRoster);
-    root.appendChild(rightRoster);
+    rosterDrawer.appendChild(leftRoster);
+    rosterDrawer.appendChild(rightRoster);
+    root.appendChild(rosterDrawer);
 
     // --- 3. Bottom-Center Broadcast Control Dock ---
     const dock = doc.createElement('div');
@@ -860,27 +1099,33 @@ export class SpectatorBroadcastHudController {
     const controlsRow = doc.createElement('div');
     controlsRow.className = 'dp3-sbh-controls';
 
+    const makeDockButton = (id: string, label: string, kbdHint?: string): HTMLButtonElement => {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.id = id;
+      btn.className = 'dp3-sbh-btn';
+      const lbl = doc.createElement('span');
+      lbl.className = 'dp3-sbh-btn-lbl';
+      lbl.textContent = label;
+      btn.appendChild(lbl);
+      if (kbdHint) {
+        const hint = doc.createElement('span');
+        hint.className = 'dp3-sbh-kbd-hint';
+        hint.textContent = ` ${kbdHint}`;
+        btn.appendChild(hint);
+      }
+      return btn;
+    };
+
     const leftBtns = doc.createElement('div');
     leftBtns.className = 'dp3-sbh-btn-group';
-    const prevBtn = doc.createElement('button');
-    prevBtn.type = 'button';
-    prevBtn.id = 'dp3-sbh-prev-btn';
-    prevBtn.className = 'dp3-sbh-btn';
-    prevBtn.textContent = 'Prev [LMB]';
+    const prevBtn = makeDockButton('dp3-sbh-prev-btn', 'Prev', '[LMB]');
     this.bindStatic(prevBtn, 'click', () => this.callbacks.onPrevPlayer?.());
 
-    const nextBtn = doc.createElement('button');
-    nextBtn.type = 'button';
-    nextBtn.id = 'dp3-sbh-next-btn';
-    nextBtn.className = 'dp3-sbh-btn';
-    nextBtn.textContent = 'Next [RMB]';
+    const nextBtn = makeDockButton('dp3-sbh-next-btn', 'Next', '[RMB]');
     this.bindStatic(nextBtn, 'click', () => this.callbacks.onNextPlayer?.());
 
-    const camBtn = doc.createElement('button');
-    camBtn.type = 'button';
-    camBtn.id = 'dp3-sbh-cam-btn';
-    camBtn.className = 'dp3-sbh-btn';
-    camBtn.textContent = 'Cam Mode [Space]';
+    const camBtn = makeDockButton('dp3-sbh-cam-btn', 'Cam Mode', '[Space]');
     this.bindStatic(camBtn, 'click', () => {
       const next = getNextBroadcastCameraMode(this.currentCameraMode);
       this.callbacks.onCycleCameraMode?.(next);
@@ -890,7 +1135,7 @@ export class SpectatorBroadcastHudController {
     rostersBtn.type = 'button';
     rostersBtn.id = 'dp3-sbh-rosters-btn';
     rostersBtn.className = 'dp3-sbh-btn';
-    rostersBtn.textContent = 'Hide Rosters';
+    rostersBtn.textContent = this.mobileLayout ? 'Players' : 'Hide Rosters';
     this.bindStatic(rostersBtn, 'click', () => {
       this.toggleRosters();
     });
@@ -906,7 +1151,14 @@ export class SpectatorBroadcastHudController {
     joinBtn.type = 'button';
     joinBtn.id = 'dp3-sbh-join-btn';
     joinBtn.className = 'dp3-sbh-btn join';
-    joinBtn.textContent = 'Join Match';
+    const joinLbl = doc.createElement('span');
+    joinLbl.className = 'dp3-sbh-btn-lbl';
+    joinLbl.textContent = 'Join';
+    const joinTail = doc.createElement('span');
+    joinTail.className = 'dp3-sbh-kbd-hint';
+    joinTail.textContent = ' Match';
+    joinBtn.appendChild(joinLbl);
+    joinBtn.appendChild(joinTail);
     this.bindStatic(joinBtn, 'click', () => this.callbacks.onJoinMatch?.());
     rightBtns.appendChild(joinBtn);
 
@@ -938,15 +1190,64 @@ export class SpectatorBroadcastHudController {
     this.joinBtnEl = joinBtn;
     this.rostersToggleBtnEl = rostersBtn;
 
+    this.rosterDrawerEl = rosterDrawer;
     this.leftRosterEl = leftRoster;
     this.rightRosterEl = rightRoster;
     this.lastRootVisible = false;
     this.lastDockVisible = false;
     this.lastKillcamVisible = false;
 
+    this.syncMobileLayoutState();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.bindStatic(window, 'resize', () => {
+        this.syncMobileLayoutState();
+      });
+    }
+
     const mountTarget = parent ?? doc.body ?? doc.documentElement;
     mountTarget?.appendChild(root);
     return root;
+  }
+
+  private detectMobileLayout(): boolean {
+    const bodyMobile = Boolean(this.doc?.body?.classList?.contains(MOBILE_VIEWER_BODY_CLASS));
+    if (bodyMobile) return true;
+    const width =
+      this.explicitViewportWidth !== undefined
+        ? this.explicitViewportWidth
+        : typeof window !== 'undefined' && typeof window.innerWidth === 'number'
+          ? window.innerWidth
+          : undefined;
+    let coarse = this.explicitCoarsePointer;
+    if (coarse === undefined && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        coarse = window.matchMedia('(pointer: coarse)').matches;
+      } catch {
+        coarse = false;
+      }
+    }
+    return isCompactMobileViewport(width, coarse);
+  }
+
+  private syncMobileLayoutState(): void {
+    const nextMobile = this.detectMobileLayout();
+    const changed = nextMobile !== this.mobileLayout;
+    this.mobileLayout = nextMobile;
+    this.rootEl?.classList.toggle('dp3-sbh-mobile', nextMobile);
+    if (!this.userToggledRosters && nextMobile && !this.rostersCollapsed) {
+      this.rostersCollapsed = true;
+    } else if (!this.userToggledRosters && changed && !nextMobile && this.rostersCollapsed) {
+      this.rostersCollapsed = false;
+    }
+    this.syncRosterStripVisibility();
+  }
+
+  isMobileLayout(): boolean {
+    return this.mobileLayout;
+  }
+
+  areRostersCollapsed(): boolean {
+    return this.rostersCollapsed;
   }
 
   private ensureStyleInjected(): void {
@@ -989,10 +1290,20 @@ export class SpectatorBroadcastHudController {
 
   private syncRosterStripVisibility(): void {
     const showRosters = this.broadcastActive && !this.killcamActive && !this.rostersCollapsed;
+    this.rosterDrawerEl?.classList.toggle('dp3-sbh-hidden', !showRosters);
     this.leftRosterEl?.classList.toggle('dp3-sbh-hidden', !showRosters);
     this.rightRosterEl?.classList.toggle('dp3-sbh-hidden', !showRosters);
     if (this.rostersToggleBtnEl) {
-      this.rostersToggleBtnEl.textContent = this.rostersCollapsed ? 'Show Rosters' : 'Hide Rosters';
+      const openDrawer = !this.rostersCollapsed;
+      this.rostersToggleBtnEl.textContent = this.mobileLayout
+        ? openDrawer
+          ? 'Hide Players'
+          : 'Players'
+        : openDrawer
+          ? 'Hide Rosters'
+          : 'Show Rosters';
+      this.rostersToggleBtnEl.classList.toggle('is-active', this.mobileLayout && openDrawer);
+      this.rostersToggleBtnEl.setAttribute('aria-expanded', openDrawer ? 'true' : 'false');
     }
   }
 
@@ -1010,6 +1321,7 @@ export class SpectatorBroadcastHudController {
 
   setRostersCollapsed(collapsed: boolean): void {
     const next = Boolean(collapsed);
+    this.userToggledRosters = true;
     if (this.rostersCollapsed === next) return;
     this.rostersCollapsed = next;
     this.syncRosterStripVisibility();
@@ -1270,6 +1582,9 @@ export class SpectatorBroadcastHudController {
           const pid = p.id;
           const onClick = () => {
             this.callbacks.onJumpToPlayer?.(pid);
+            if (this.mobileLayout && !this.rostersCollapsed) {
+              this.setRostersCollapsed(true);
+            }
           };
           row.addEventListener('click', onClick);
           this.rosterCleanups.push(() => row.removeEventListener('click', onClick));
@@ -1378,6 +1693,7 @@ export class SpectatorBroadcastHudController {
     this.kdcEl = null;
     this.joinBtnEl = null;
     this.rostersToggleBtnEl = null;
+    this.rosterDrawerEl = null;
     this.leftRosterEl = null;
     this.rightRosterEl = null;
     this.hotkeyPlayerIds = [];

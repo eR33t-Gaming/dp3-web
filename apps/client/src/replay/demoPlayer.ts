@@ -77,8 +77,10 @@ export type DemoPlayerListener = (state: DemoPlayerState) => void;
 const TWO_PI = Math.PI * 2;
 /** Distances larger than 384 Q2 units (12m) in a single tick indicate a respawn/flag-return teleport. */
 const TELEPORT_SNAP_DIST_SQ = 384 * 384;
-/** Projectile snap threshold (640u handles >6000 u/s balls in 100ms while blocking edict-reuse streaks). */
-const PROJECTILE_SNAP_DIST_SQ = 640 * 640;
+/** Projectile snap threshold (420u = 4200 u/s in 100ms; snaps cleanly across recycled Q2 entity IDs). */
+export const PROJECTILE_SNAP_DIST = 420;
+const PROJECTILE_SNAP_DIST_SQ = PROJECTILE_SNAP_DIST * PROJECTILE_SNAP_DIST;
+const MAX_EXTRAPOLATION_SPEED_SQ = 4200 * 4200;
 
 /** Clamps arbitrary playback speed cleanly to `[0.25, 2]`. */
 export function clampPlaybackSpeed(speed: number): number {
@@ -417,7 +419,7 @@ export function interpolateWorldSnapshots(
     if (t > 0 && t < 1) {
       const prB = findProjectileById(b.projectiles, src.id, i);
       if (prB) {
-        if (distSqVec3(src.origin, prB.origin) < PROJECTILE_SNAP_DIST_SQ) {
+        if (distSqVec3(src.origin, prB.origin) <= PROJECTILE_SNAP_DIST_SQ) {
           lerpVec3Into(src.origin, prB.origin, t, prDst.origin);
           lerpVec3Into(src.velocity, prB.velocity, t, prDst.velocity);
         }
@@ -429,10 +431,19 @@ export function interpolateWorldSnapshots(
         frameDtSec <= 0.15 &&
         (src.kind === undefined || src.kind === 'ball')
       ) {
+        const vx = src.velocity[0];
+        const vy = src.velocity[1];
+        const vz = src.velocity[2];
+        const velSq = vx * vx + vy * vy + vz * vz;
         const stepSec = frameDtSec * t;
-        prDst.origin[0] = src.origin[0] + src.velocity[0] * stepSec;
-        prDst.origin[1] = src.origin[1] + src.velocity[1] * stepSec;
-        prDst.origin[2] = src.origin[2] + src.velocity[2] * stepSec;
+        if (
+          velSq <= MAX_EXTRAPOLATION_SPEED_SQ &&
+          velSq * stepSec * stepSec <= PROJECTILE_SNAP_DIST_SQ
+        ) {
+          prDst.origin[0] = src.origin[0] + vx * stepSec;
+          prDst.origin[1] = src.origin[1] + vy * stepSec;
+          prDst.origin[2] = src.origin[2] + vz * stepSec;
+        }
       }
     }
   }

@@ -181,7 +181,8 @@ const CONTROLS_FALLBACK_CSS = `
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-  overflow-x: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
   font-family: Inter, system-ui, -apple-system, sans-serif;
   color: #e6edf5;
 }
@@ -275,22 +276,26 @@ const CONTROLS_FALLBACK_CSS = `
   border-color: rgba(251, 191, 36, 0.5);
   color: #fde68a;
 }
+/* Unified single vertical scroll container (zero nested per-category scrollbars at 720p!) */
 .dp3-ctrl-groups {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: clamp(220px, 42vh, 360px);
+  max-height: min(52vh, 440px);
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding-right: 4px;
 }
 .dp3-ctrl-group {
+  flex: 0 0 auto;
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid rgba(255, 255, 255, 0.09);
   padding: 8px 10px;
   min-width: 0;
-  overflow-x: hidden;
+  overflow: visible;
 }
 .dp3-ctrl-group-head {
   display: grid;
@@ -539,6 +544,18 @@ const CONTROLS_FALLBACK_CSS = `
   accent-color: #39d353;
   cursor: pointer;
 }
+@media (max-height: 760px) {
+  .dp3-controls-panel {
+    gap: 8px;
+  }
+  .dp3-ctrl-groups {
+    max-height: min(46vh, 336px);
+    gap: 8px;
+  }
+  .dp3-ctrl-group {
+    padding: 7px 9px;
+  }
+}
 @media (max-width: 640px) {
   .dp3-ch-editor {
     grid-template-columns: 1fr;
@@ -548,7 +565,8 @@ const CONTROLS_FALLBACK_CSS = `
   }
   .dp3-ctrl-group-head,
   .dp3-ctrl-row {
-    grid-template-columns: minmax(110px, 1fr) 74px 74px;
+    grid-template-columns: minmax(0, 1fr) 72px 72px;
+    gap: 6px;
   }
 }
 `;

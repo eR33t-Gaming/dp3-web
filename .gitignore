@@ -6,6 +6,7 @@ dist/
 coverage/
 output/
 .cache/
+.data/
 # Never commit retail DP2 / Quake II maps, textures, models, or sounds into this repo
 pball/
 *.bsp

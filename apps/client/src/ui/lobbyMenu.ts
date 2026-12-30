@@ -40,12 +40,21 @@ export interface DemoDeepLink {
 
 export type WeaponVisualStyle = 'hero_sota' | 'classic_md3';
 export type SettingsSubTab = 'display' | 'controls';
-export type ReplaysSubTab = 'demos' | 'matches';
+export type ReplaysSubTab = 'demos' | 'matches' | 'leaderboard';
+
+export const REPLAYS_SUB_TABS: readonly ReplaysSubTab[] = Object.freeze([
+  'demos',
+  'matches',
+  'leaderboard',
+]);
+
+export const LOBBY_MOBILE_STYLE_ID = 'dp3-lobby-mobile-styles';
 
 export interface LobbyMenuCallbacks {
   onTabChange?: (tab: LobbyTabId) => void;
   onSettingsSubTabChange?: (sub: SettingsSubTab) => void;
   onReplaysSubTabChange?: (sub: ReplaysSubTab) => void;
+  onShowMatchDetail?: (matchId: string | null) => void;
   onResumeMatch?: () => void;
   onOpenArmory?: () => void;
   onArmoryFinishChange?: (finishId: string) => void;
@@ -59,6 +68,103 @@ export function isWeaponVisualStyle(value: unknown): value is WeaponVisualStyle 
 
 export function isLobbyTabId(value: unknown): value is LobbyTabId {
   return value === 'play' || value === 'maps' || value === 'replays' || value === 'settings';
+}
+
+export function isReplaysSubTab(value: unknown): value is ReplaysSubTab {
+  return value === 'demos' || value === 'matches' || value === 'leaderboard';
+}
+
+const LOBBY_MOBILE_FALLBACK_CSS = `
+@media (max-width: 640px) {
+  .lobby-overlay {
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+      max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    align-items: flex-start;
+    overflow-y: auto;
+  }
+  .lobby-card {
+    width: 100%;
+    max-width: 100%;
+    max-height: none;
+    padding: 14px 12px;
+    border-radius: 14px;
+    overflow-x: clip;
+    box-sizing: border-box;
+  }
+  .lobby-header {
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .lobby-brand h1 {
+    font-size: 24px;
+  }
+  .lobby-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .lobby-tab {
+    min-height: 40px;
+    padding: 8px 6px;
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    touch-action: manipulation;
+  }
+  .lobby-panel,
+  .play-tab-grid,
+  .play-hero-col,
+  .play-rooms-col,
+  .demo-info {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .play-secondary-row,
+  .play-hero-actions,
+  .pause-jump-links,
+  .demo-actions,
+  .replays-subtabs,
+  .settings-subtabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .play-secondary-row button,
+  .play-hero-actions button,
+  .pause-jump-links button,
+  .demo-actions button,
+  .replays-subtabs button,
+  .settings-subtabs button {
+    min-height: 40px;
+    flex: 1 1 auto;
+    touch-action: manipulation;
+  }
+  .demo-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+}
+`;
+
+function ensureLobbyMobileFallbackStyles(): void {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (typeof document.getElementById === 'function' && document.getElementById(LOBBY_MOBILE_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = LOBBY_MOBILE_STYLE_ID;
+  style.textContent = LOBBY_MOBILE_FALLBACK_CSS;
+  const head = document.head as HTMLElement & {
+    insertBefore?: (n: Node, ref: Node | null) => Node;
+    firstChild?: ChildNode | null;
+  };
+  if (typeof head.insertBefore === 'function' && head.firstChild) {
+    head.insertBefore(style, head.firstChild);
+  } else {
+    head.appendChild(style);
+  }
 }
 
 export function isAcceptedDemoFilename(filename: string): boolean {
@@ -204,6 +310,7 @@ export class LobbyMenuController {
   private activeTab: LobbyTabId = 'play';
   private activeSettingsSub: SettingsSubTab = 'display';
   private activeReplaysSub: ReplaysSubTab = 'demos';
+  private activeMatchDetailId: string | null = null;
   private inMatch = false;
   private armoryFinish = 'factory_classic';
   private weaponStyle: WeaponVisualStyle = 'hero_sota';
@@ -229,6 +336,7 @@ export class LobbyMenuController {
     const container = root ?? document.getElementById('lobby-overlay');
     if (!container) return;
 
+    ensureLobbyMobileFallbackStyles();
     this.rootEl = container;
     this.tabButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-lobby-tab]'));
     this.panels.clear();
@@ -269,8 +377,10 @@ export class LobbyMenuController {
     this.replaysSubPanels.clear();
     const rDemos = container.querySelector<HTMLElement>('#replays-sub-demos');
     const rMatches = container.querySelector<HTMLElement>('#replays-sub-matches');
+    const rLeaderboard = container.querySelector<HTMLElement>('#replays-sub-leaderboard');
     if (rDemos) this.replaysSubPanels.set('demos', rDemos);
     if (rMatches) this.replaysSubPanels.set('matches', rMatches);
+    if (rLeaderboard) this.replaysSubPanels.set('leaderboard', rLeaderboard);
 
     // Bind tab bar buttons + keyboard arrow navigation
     for (let i = 0; i < this.tabButtons.length; i++) {
@@ -356,20 +466,44 @@ export class LobbyMenuController {
         btn.removeEventListener('keydown', onSubKey);
       });
     }
-    const replaysSubOrder: readonly ReplaysSubTab[] = ['demos', 'matches'];
+    const availableReplaysSubs: ReplaysSubTab[] = [];
+    for (let i = 0; i < this.replaysSubBtns.length; i++) {
+      const raw = this.replaysSubBtns[i].dataset.replaysSub;
+      if (isReplaysSubTab(raw) && !availableReplaysSubs.includes(raw)) {
+        availableReplaysSubs.push(raw);
+      }
+    }
+    const replaysSubOrder: readonly ReplaysSubTab[] =
+      availableReplaysSubs.length > 0 ? availableReplaysSubs : ['demos', 'matches'];
     for (let i = 0; i < this.replaysSubBtns.length; i++) {
       const btn = this.replaysSubBtns[i];
       const onSubClick = () => {
         const raw = btn.dataset.replaysSub;
-        if (raw === 'demos' || raw === 'matches') {
+        if (isReplaysSubTab(raw)) {
           this.setReplaysSubTab(raw);
         }
       };
       const onSubKey = (ev: KeyboardEvent) => {
-        if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+        if (
+          ev.key !== 'ArrowRight' &&
+          ev.key !== 'ArrowLeft' &&
+          ev.key !== 'Home' &&
+          ev.key !== 'End'
+        ) {
+          return;
+        }
         ev.preventDefault();
-        const curIdx = replaysSubOrder.indexOf(this.activeReplaysSub);
-        const next = replaysSubOrder[(curIdx + (ev.key === 'ArrowRight' ? 1 : -1) + 2) % 2];
+        const len = replaysSubOrder.length;
+        let nextIdx = 0;
+        if (ev.key === 'Home') {
+          nextIdx = 0;
+        } else if (ev.key === 'End') {
+          nextIdx = len - 1;
+        } else {
+          const curIdx = replaysSubOrder.indexOf(this.activeReplaysSub);
+          nextIdx = (curIdx + (ev.key === 'ArrowRight' ? 1 : -1) + len) % len;
+        }
+        const next = replaysSubOrder[nextIdx];
         this.setReplaysSubTab(next);
         this.replaysSubBtns.find((b) => b.dataset.replaysSub === next)?.focus();
       };
@@ -569,13 +703,33 @@ export class LobbyMenuController {
   }
 
   setReplaysSubTab(sub: ReplaysSubTab): void {
-    if (sub !== 'demos' && sub !== 'matches') return;
+    if (!isReplaysSubTab(sub)) return;
     const changed = this.activeReplaysSub !== sub;
     this.activeReplaysSub = sub;
     this.syncSubTabsDom();
     if (changed) {
       this.callbacks.onReplaysSubTabChange?.(sub);
     }
+  }
+
+  /**
+   * Opens the Replays -> Recent Matches & Heatmaps view, ready for `?match=<id>` deep-link detail display.
+   */
+  showMatchDetailTab(matchId?: string | null): void {
+    this.activeMatchDetailId = typeof matchId === 'string' && matchId.trim() ? matchId.trim() : null;
+    this.setActiveTab('replays');
+    this.setReplaysSubTab('matches');
+    this.callbacks.onShowMatchDetail?.(this.activeMatchDetailId);
+  }
+
+  /** Opens the Replays -> Arena Leaderboard sub-tab cleanly. */
+  showLeaderboardTab(): void {
+    this.setActiveTab('replays');
+    this.setReplaysSubTab('leaderboard');
+  }
+
+  getActiveMatchDetailId(): string | null {
+    return this.activeMatchDetailId;
   }
 
   isInMatch(): boolean {

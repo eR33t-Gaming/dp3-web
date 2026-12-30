@@ -35,10 +35,17 @@ import {
   DEFAULT_HISTORY_LIMIT,
   MatchAnalyticsCollector,
   MatchAnalyticsHistory,
+  computeArenaLeaderboard,
+  formatDiscordMatchRecap,
+  type ArenaLeaderboardResponse,
   type MatchSummaryRecord,
   type RecentMatchRecord,
-  formatDiscordMatchRecap,
 } from './matchAnalytics.js';
+import {
+  MAX_PERSISTED_MATCHES,
+  MatchHistoryStore,
+  type MatchHistoryStoreOptions,
+} from './matchStore.js';
 
 const CHAT_MAX_LEN = 140;
 const CHAT_RAW_BOUND = 512;
@@ -940,26 +947,126 @@ export class GameRoom {
   }
 }
 
+class SyncedMatchAnalyticsHistory extends MatchAnalyticsHistory {
+  constructor(
+    maxEntries: number,
+    private readonly onExternalPush: (summary: MatchSummaryRecord) => void,
+    private readonly onExternalClear: () => void,
+    private readonly isInternalSync: () => boolean,
+  ) {
+    super(maxEntries);
+  }
+
+  override push(summary: MatchSummaryRecord): void {
+    super.push(summary);
+    if (!this.isInternalSync()) {
+      this.onExternalPush(summary);
+    }
+  }
+
+  override clear(): void {
+    super.clear();
+    if (!this.isInternalSync()) {
+      this.onExternalClear();
+    }
+  }
+}
+
 export class RoomManager {
   readonly rooms = new Map<string, GameRoom>();
   readonly scrimRooms = new Map<string, GameRoom>();
-  readonly matchHistory = new MatchAnalyticsHistory(DEFAULT_HISTORY_LIMIT);
+  readonly matchStore: MatchHistoryStore;
+  readonly matchHistory: MatchAnalyticsHistory;
   private readonly recordedMatchIds = new Set<string>();
+  private syncingHistory = false;
   private roomSeq = 1;
   private roomsVersion = 1;
 
-  constructor(readonly maps: MapRepository, readonly maxPlayersPerRoom = 8) {
+  constructor(
+    readonly maps: MapRepository,
+    readonly maxPlayersPerRoom = 8,
+    storeOpts?: MatchHistoryStore | MatchHistoryStoreOptions,
+  ) {
+    this.matchStore =
+      storeOpts instanceof MatchHistoryStore
+        ? storeOpts
+        : new MatchHistoryStore(storeOpts);
+
+    this.matchHistory = new SyncedMatchAnalyticsHistory(
+      this.matchStore.maxEntries,
+      (summary) => {
+        if (summary && typeof summary.matchId === 'string' && summary.matchId) {
+          this.trackRecordedMatchId(summary.matchId);
+        }
+        try {
+          this.matchStore.push(summary);
+        } catch (err) {
+          console.error(
+            '[DP3][MatchStorePushError]',
+            JSON.stringify({
+              matchId: summary?.matchId,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+      },
+      () => {
+        this.recordedMatchIds.clear();
+        try {
+          this.matchStore.clear();
+        } catch (err) {
+          console.error(
+            '[DP3][MatchStoreClearError]',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      },
+      () => this.syncingHistory,
+    );
+
+    // Pre-seed matchHistory (oldest-to-newest) and recordedMatchIds from loaded persisted history
+    const preloaded = this.matchStore.list().reverse();
+    this.syncingHistory = true;
+    try {
+      for (let i = 0; i < preloaded.length; i++) {
+        const rec = preloaded[i];
+        if (!rec || typeof rec.matchId !== 'string' || !rec.matchId) continue;
+        this.matchHistory.push(rec);
+        this.trackRecordedMatchId(rec.matchId);
+      }
+    } finally {
+      this.syncingHistory = false;
+    }
+
     this.createRoom(maps.getDefaultMapName(), 'ctf');
   }
 
-  private readonly handleMatchComplete = (summary: MatchSummaryRecord): void => {
+  private trackRecordedMatchId(matchId: string): void {
+    this.recordedMatchIds.add(matchId);
+    const maxTrackedIds = Math.max(256, this.matchStore.maxEntries);
+    while (this.recordedMatchIds.size > maxTrackedIds) {
+      const oldest = this.recordedMatchIds.values().next().value;
+      if (oldest === undefined) break;
+      this.recordedMatchIds.delete(oldest);
+    }
+  }
+
+  recordCompletedMatch(summary: MatchSummaryRecord): void {
     if (!summary || typeof summary.matchId !== 'string' || !summary.matchId) return;
     if (this.recordedMatchIds.has(summary.matchId)) return;
-    this.recordedMatchIds.add(summary.matchId);
-    if (this.recordedMatchIds.size > 256) {
-      const oldest = this.recordedMatchIds.values().next().value;
-      if (oldest !== undefined) this.recordedMatchIds.delete(oldest);
+    this.trackRecordedMatchId(summary.matchId);
+    try {
+      this.matchStore.push(summary);
+    } catch (err) {
+      console.error(
+        '[DP3][MatchStorePushError]',
+        JSON.stringify({
+          matchId: summary.matchId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
     }
+    this.syncingHistory = true;
     try {
       this.matchHistory.push(summary);
     } catch (err) {
@@ -970,19 +1077,25 @@ export class RoomManager {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
+    } finally {
+      this.syncingHistory = false;
     }
+  }
+
+  private readonly handleMatchComplete = (summary: MatchSummaryRecord): void => {
+    this.recordCompletedMatch(summary);
   };
 
   listRecentMatches(limit?: number): RecentMatchRecord[] {
-    const maxCap = this.matchHistory.maxEntries;
+    const maxCap = Math.max(1, Math.min(MAX_PERSISTED_MATCHES, this.matchStore.maxEntries));
+    const defaultLimit = Math.min(DEFAULT_HISTORY_LIMIT, maxCap);
     const clamped =
       typeof limit === 'number' && Number.isFinite(limit)
         ? Math.max(1, Math.min(maxCap, Math.floor(limit)))
-        : maxCap;
-    const raw = this.matchHistory.list();
-    const count = Math.min(clamped, raw.length);
+        : defaultLimit;
+    const raw = this.matchStore.list(clamped);
     const out: RecentMatchRecord[] = [];
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < raw.length; i++) {
       const summary = raw[i];
       if (!summary) continue;
       try {
@@ -995,6 +1108,32 @@ export class RoomManager {
       }
     }
     return out;
+  }
+
+  getMatchById(matchId: string): RecentMatchRecord | null {
+    if (typeof matchId !== 'string' || !matchId) return null;
+    const summary = this.matchStore.get(matchId);
+    if (!summary) return null;
+    try {
+      return {
+        ...summary,
+        discordRecap: formatDiscordMatchRecap(summary),
+      };
+    } catch (err) {
+      console.error('[DP3][MatchRecapError]', summary.matchId, err);
+      return null;
+    }
+  }
+
+  getArenaLeaderboard(options?: {
+    limit?: number;
+    mapName?: string;
+    includeBots?: boolean;
+  }): ArenaLeaderboardResponse {
+    return computeArenaLeaderboard(this.matchStore.list(), {
+      ...options,
+      updatedAtMs: this.matchStore.updatedAtMs,
+    });
   }
 
   bumpRoomsVersion(): void {

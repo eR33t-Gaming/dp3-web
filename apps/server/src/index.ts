@@ -25,6 +25,15 @@ import {
   normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
+import {
+  DEFAULT_LEADERBOARD_LIMIT,
+  MAX_LEADERBOARD_LIMIT,
+} from './matchAnalytics.js';
+import {
+  MAX_PERSISTED_MATCHES,
+  MatchHistoryStore,
+  type MatchHistoryStoreOptions,
+} from './matchStore.js';
 import { ClientConnection, GameRoom, RoomManager } from './roomManager.js';
 import { PrecisionTicker } from './ticker.js';
 
@@ -62,6 +71,19 @@ function toUint8Array(raw: RawData): Uint8Array {
 
 const SWITCH_MAP_BURST_DEBOUNCE_MS = 150;
 const CALLVOTE_BURST_DEBOUNCE_MS = 150;
+const MATCH_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const LEADERBOARD_MAP_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function extractRawPathname(rawUrl: string | undefined): string {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return '/';
+  let pathPart = rawUrl.split(/[?#]/, 1)[0] ?? '/';
+  if (pathPart.startsWith('http://') || pathPart.startsWith('https://')) {
+    const schemeEnd = pathPart.indexOf('://');
+    const slashIdx = pathPart.indexOf('/', schemeEnd + 3);
+    pathPart = slashIdx >= 0 ? pathPart.slice(slashIdx) : '/';
+  }
+  return pathPart || '/';
+}
 
 function isValidMarkerId(value: unknown): value is MarkerId {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(MARKER_PROFILES, value);
@@ -72,10 +94,24 @@ function clampFinite(value: unknown, min: number, max: number, fallback: number)
   return value < min ? min : value > max ? max : value;
 }
 
-export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: number }) {
+export interface CreateDp3ServerOptions {
+  pballDir?: string;
+  maxPlayersPerRoom?: number;
+  dataDir?: string | null;
+  matchStoreFilePath?: string | null;
+  enablePersistence?: boolean;
+}
+
+export function createDp3Server(opts?: CreateDp3ServerOptions) {
   const startedAtMs = Date.now();
   const maps = new MapRepository(opts?.pballDir);
-  const manager = new RoomManager(maps, opts?.maxPlayersPerRoom ?? 8);
+  const storeOpts: MatchHistoryStoreOptions = {
+    ...(opts?.dataDir !== undefined ? { dataDir: opts.dataDir } : {}),
+    ...(opts?.matchStoreFilePath !== undefined ? { filePath: opts.matchStoreFilePath } : {}),
+    ...(opts?.enablePersistence !== undefined ? { enablePersistence: opts.enablePersistence } : {}),
+  };
+  const matchStore = new MatchHistoryStore(storeOpts);
+  const manager = new RoomManager(maps, opts?.maxPlayersPerRoom ?? 8, matchStore);
   const activeConnections = new Set<() => void>();
   let closing = false;
   let closePromise: Promise<void> | null = null;
@@ -164,13 +200,15 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
         return;
       }
 
-      if (url.pathname === '/api/matches/recent') {
+      const rawPathname = extractRawPathname(req.url);
+
+      if (rawPathname === '/api/matches/recent' && url.pathname === '/api/matches/recent') {
         const rawLimit = url.searchParams.get('limit');
         let parsedLimit: number | undefined;
         if (rawLimit !== null && rawLimit.trim() !== '') {
           const num = Number(rawLimit);
           if (Number.isFinite(num)) {
-            parsedLimit = Math.max(1, Math.min(25, Math.floor(num)));
+            parsedLimit = Math.max(1, Math.min(MAX_PERSISTED_MATCHES, Math.floor(num)));
           }
         }
         const matches = manager.listRecentMatches(parsedLimit);
@@ -185,6 +223,93 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
             count: matches.length,
           }),
         );
+        return;
+      }
+
+      if (rawPathname.startsWith('/api/matches/')) {
+        const rawSegment = rawPathname.slice('/api/matches/'.length);
+        let matchId = '';
+        try {
+          matchId = decodeURIComponent(rawSegment);
+        } catch {
+          res.writeHead(400, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid match ID' }));
+          return;
+        }
+
+        if (
+          !matchId ||
+          matchId === '.' ||
+          matchId === '..' ||
+          matchId.includes('..') ||
+          !MATCH_ID_RE.test(matchId)
+        ) {
+          res.writeHead(400, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid match ID' }));
+          return;
+        }
+
+        const match = manager.getMatchById(matchId);
+        if (!match) {
+          res.writeHead(404, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify({ ok: false, error: 'Match not found' }));
+          return;
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify({ ok: true, match }));
+        return;
+      }
+
+      if (url.pathname === '/api/leaderboard') {
+        const rawLimit = url.searchParams.get('limit');
+        let limit = DEFAULT_LEADERBOARD_LIMIT;
+        if (rawLimit !== null && rawLimit.trim() !== '') {
+          const num = Number(rawLimit);
+          if (Number.isFinite(num)) {
+            limit = Math.max(1, Math.min(MAX_LEADERBOARD_LIMIT, Math.floor(num)));
+          }
+        }
+
+        const rawMap = url.searchParams.get('map');
+        let mapName: string | undefined;
+        if (rawMap !== null) {
+          const trimmedMap = rawMap.trim();
+          if (trimmedMap.length > 0) {
+            if (!LEADERBOARD_MAP_RE.test(trimmedMap)) {
+              res.writeHead(400, {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
+              });
+              res.end(JSON.stringify({ ok: false, error: 'Invalid map filter' }));
+              return;
+            }
+            mapName = trimmedMap;
+          }
+        }
+
+        const leaderboard = manager.getArenaLeaderboard({
+          limit,
+          ...(mapName ? { mapName } : {}),
+          includeBots: false,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(leaderboard));
         return;
       }
 
@@ -862,6 +987,7 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
     httpServer,
     wss,
     manager,
+    matchStore: manager.matchStore,
     maps,
     ticker,
     close(): Promise<void> {
@@ -898,15 +1024,23 @@ export function createDp3Server(opts?: { pballDir?: string; maxPlayersPerRoom?: 
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('apps', 'server', 'src', 'index.ts'));
+const resolvedEntry = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const isMain =
+  Boolean(resolvedEntry) &&
+  (resolvedEntry.endsWith(path.join('apps', 'server', 'src', 'index.ts')) ||
+    resolvedEntry.endsWith(path.join('apps', 'server', 'dist', 'index.js')));
 if (isMain) {
-  const srv = createDp3Server();
+  const srv = createDp3Server({ enablePersistence: true });
   srv.httpServer.listen(PORT, HOST, () => {
     const pballInfo = srv.maps.pballDir
       ? `mounted read-only from ${srv.maps.pballDir} (${srv.maps.listCatalog().length} featured maps)`
       : 'standalone clean-room mode (builtin_speedball)';
+    const storeInfo = srv.matchStore.filePath
+      ? `persistent (${srv.matchStore.size} loaded from ${srv.matchStore.filePath})`
+      : 'in-memory';
     console.log(`[DP3-Web Server] 64Hz precision hrtime server listening on http://${HOST}:${PORT}`);
     console.log(`[DP3-Web Server] Binary zero-GC wire protocol enabled (JSON fallback active)`);
     console.log(`[DP3-Web Server] DP2 assets: ${pballInfo}`);
+    console.log(`[DP3-Web Server] Match history: ${storeInfo}`);
   });
 }

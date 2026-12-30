@@ -460,7 +460,7 @@
           aria-hidden="true"
         >
           <div class="panel-stack">
-            <div class="menu-subtabs" role="tablist" aria-label="Replays Sections">
+            <div class="menu-subtabs three-col" role="tablist" aria-label="Replays Sections">
               <button
                 type="button"
                 id="replays-subtab-demos"
@@ -480,6 +480,17 @@
                 data-replays-sub="matches"
               >
                 Recent Matches &amp; Heatmaps
+              </button>
+              <button
+                type="button"
+                id="replays-subtab-leaderboard"
+                class="menu-subtab"
+                role="tab"
+                aria-selected="false"
+                data-replays-sub="leaderboard"
+                data-replays-subtab="leaderboard"
+              >
+                Leaderboard
               </button>
             </div>
 
@@ -504,7 +515,12 @@
             </div>
 
             <div id="replays-sub-matches" class="panel-stack hidden">
+              <div id="match-permalink-mount" class="match-heatmap-mount hidden"></div>
               <div id="match-heatmap-browser-mount" class="match-heatmap-mount"></div>
+            </div>
+
+            <div id="replays-sub-leaderboard" class="panel-stack hidden">
+              <div id="replays-leaderboard-pane" class="match-heatmap-mount"></div>
             </div>
           </div>
         </section>

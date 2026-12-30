@@ -19,8 +19,8 @@ export interface ReplayUiOptions {
   bindKeyboard?: boolean;
 }
 
-const REPLAY_UI_STYLE_ID = 'dp3-replay-studio-styles';
-const REPLAY_UI_ROOT_ID = 'dp3-replay-bar';
+export const REPLAY_UI_STYLE_ID = 'dp3-replay-studio-styles';
+export const REPLAY_UI_ROOT_ID = 'dp3-replay-bar';
 
 const TEAM_MARKER_HEX: Record<TeamColor, string> = {
   red: '#ff4f5e',
@@ -29,27 +29,34 @@ const TEAM_MARKER_HEX: Record<TeamColor, string> = {
   yellow: '#ffd24c',
 };
 
-const REPLAY_UI_CSS = `
+export const REPLAY_UI_CSS = `
+#${REPLAY_UI_ROOT_ID},
+#${REPLAY_UI_ROOT_ID} * {
+  box-sizing: border-box;
+}
+
 #${REPLAY_UI_ROOT_ID} {
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  bottom: max(18px, env(safe-area-inset-bottom, 0px));
   transform: translate3d(-50%, 0, 0);
-  width: min(920px, calc(100vw - 32px));
+  width: min(920px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  max-width: 100vw;
+  overflow-x: hidden;
   z-index: 82;
   display: none;
   flex-direction: column;
   gap: 8px;
   padding: 10px 14px 11px;
   border-radius: 12px;
-  background: rgba(8, 12, 19, 0.92);
+  background: rgba(8, 12, 19, 0.96);
   border: 1px solid rgba(57, 211, 83, 0.42);
   box-shadow: 0 14px 40px rgba(0, 0, 0, 0.68);
-  backdrop-filter: blur(12px);
   color: #e6edf5;
   font-family: var(--font-mono, 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   pointer-events: auto;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 #${REPLAY_UI_ROOT_ID}.dp3-replay-visible {
@@ -66,6 +73,7 @@ const REPLAY_UI_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   font-size: 10.5px;
   letter-spacing: 0.08em;
 }
@@ -74,6 +82,10 @@ const REPLAY_UI_CSS = `
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: #39d353;
   font-weight: 800;
 }
@@ -81,6 +93,7 @@ const REPLAY_UI_CSS = `
 .dp3-rpl-dot {
   width: 7px;
   height: 7px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: #39d353;
   box-shadow: 0 0 8px #39d353;
@@ -90,22 +103,34 @@ const REPLAY_UI_CSS = `
   color: #cbd5e1;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .dp3-rpl-timeline {
   position: relative;
-  height: 24px;
+  min-height: 32px;
+  height: 32px;
   display: flex;
   align-items: center;
+  touch-action: none;
+  cursor: pointer;
+}
+
+.dp3-rpl-timeline.dp3-rpl-scrubbing .dp3-rpl-range {
+  accent-color: #5ef278;
 }
 
 .dp3-rpl-range {
   width: 100%;
+  height: 32px;
+  min-height: 32px;
   margin: 0;
   accent-color: #39d353;
   cursor: pointer;
   position: relative;
   z-index: 2;
+  touch-action: none;
 }
 
 .dp3-rpl-markers {
@@ -120,15 +145,16 @@ const REPLAY_UI_CSS = `
 
 .dp3-rpl-marker {
   position: absolute;
-  top: 2px;
+  top: 3px;
   width: 6px;
-  height: 10px;
+  height: 11px;
   margin-left: -3px;
   border: none;
   border-radius: 2px;
   padding: 0;
   cursor: pointer;
   pointer-events: auto;
+  touch-action: manipulation;
   box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
   transition: transform 90ms ease;
 }
@@ -143,12 +169,14 @@ const REPLAY_UI_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .dp3-rpl-group {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .dp3-rpl-btn {
@@ -162,6 +190,8 @@ const REPLAY_UI_CSS = `
   font-weight: 700;
   letter-spacing: 0.05em;
   padding: 5px 10px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   transition: border-color 110ms ease, background 110ms ease;
 }
 
@@ -209,6 +239,178 @@ const REPLAY_UI_CSS = `
 .dp3-rpl-file {
   display: none;
 }
+
+body.dp3-mobile-viewer .dp3-rp-desktop-only {
+  display: none !important;
+}
+
+/* Pixel 11 landscape (915x412) & coarse touch / tablet dock */
+@media (max-width: 900px), (pointer: coarse) {
+  .dp3-rp-desktop-only {
+    display: none !important;
+  }
+
+  #${REPLAY_UI_ROOT_ID} {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    transform: none;
+    width: 100%;
+    max-width: 100vw;
+    border-radius: 12px 12px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    gap: 6px;
+    padding: 8px calc(10px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
+  }
+
+  .dp3-rpl-timeline {
+    min-height: 36px;
+    height: 36px;
+  }
+
+  .dp3-rpl-range {
+    min-height: 36px;
+    height: 36px;
+  }
+
+  .dp3-rpl-marker {
+    top: 4px;
+    width: 8px;
+    height: 14px;
+    margin-left: -4px;
+  }
+
+  .dp3-rpl-controls {
+    gap: 6px;
+  }
+
+  .dp3-rpl-group {
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .dp3-rpl-btn {
+    min-height: 40px;
+    min-width: 40px;
+    padding: 8px 10px;
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+  }
+
+  .dp3-rpl-btn.primary {
+    min-width: 78px;
+  }
+
+  .dp3-rpl-btn.speed {
+    min-width: 48px;
+  }
+
+  .dp3-rpl-btn.cam {
+    min-width: 64px;
+  }
+}
+
+/* Compact Pixel 11 landscape height tuning (915x412) */
+@media (max-height: 500px) and (max-width: 960px) {
+  #${REPLAY_UI_ROOT_ID} {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    transform: none;
+    width: 100%;
+    max-width: 100vw;
+    gap: 4px;
+    padding: 6px calc(10px + env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
+  }
+
+  .dp3-rpl-timeline,
+  .dp3-rpl-range {
+    min-height: 32px;
+    height: 32px;
+  }
+
+  .dp3-rpl-btn {
+    min-height: 38px;
+    min-width: 38px;
+    padding: 6px 9px;
+  }
+}
+
+/* Pixel 11 portrait (412x915) compact 2-row phone dock */
+@media (max-width: 640px) {
+  #${REPLAY_UI_ROOT_ID} {
+    padding: 7px calc(8px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px));
+    gap: 5px;
+  }
+
+  .dp3-rpl-top {
+    font-size: 10px;
+    gap: 6px;
+  }
+
+  .dp3-rpl-controls {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    grid-template-areas:
+      'play actions'
+      'pov pov';
+    align-items: center;
+    gap: 6px;
+  }
+
+  .dp3-rpl-group-playback {
+    grid-area: play;
+    flex-wrap: nowrap;
+  }
+
+  .dp3-rpl-group-actions {
+    grid-area: actions;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+  }
+
+  .dp3-rpl-group-pov {
+    grid-area: pov;
+    display: flex;
+    width: 100%;
+    flex-wrap: nowrap;
+  }
+
+  .dp3-rpl-group-pov .dp3-rpl-btn.pov {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+    justify-content: flex-start;
+  }
+
+  .dp3-rpl-btn {
+    min-height: 40px;
+    min-width: 40px;
+    padding: 7px 9px;
+    font-size: 10.5px;
+  }
+
+  .dp3-rpl-btn.primary {
+    min-width: 72px;
+  }
+
+  .dp3-rpl-btn.speed {
+    min-width: 46px;
+  }
+
+  .dp3-rpl-btn.cam {
+    min-width: 62px;
+  }
+
+  .dp3-rp-desktop-only {
+    display: none !important;
+  }
+}
 `;
 
 function ensureReplayUiStyles(): void {
@@ -218,6 +420,37 @@ function ensureReplayUiStyles(): void {
   style.id = REPLAY_UI_STYLE_ID;
   style.textContent = REPLAY_UI_CSS;
   document.head.appendChild(style);
+}
+
+/**
+ * Pure helper mapping pointer/touch `clientX` inside a timeline bounding rect to normalized `[0..1]` progress.
+ */
+export function computeScrubProgressFromClientX(
+  clientX: number,
+  rect: { left: number; width: number },
+): number {
+  if (
+    !Number.isFinite(clientX) ||
+    !rect ||
+    !Number.isFinite(rect.left) ||
+    !Number.isFinite(rect.width) ||
+    rect.width <= 0
+  ) {
+    return 0;
+  }
+  return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+}
+
+function isMarkerEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { classList?: { contains?: (cls: string) => boolean }; className?: string };
+  if (typeof el.classList?.contains === 'function' && el.classList.contains('dp3-rpl-marker')) {
+    return true;
+  }
+  if (typeof el.className === 'string' && el.className.split(/\s+/).includes('dp3-rpl-marker')) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -319,6 +552,7 @@ export class ReplayUi {
   private rootEl: HTMLElement | null = null;
   private titleEl: HTMLElement | null = null;
   private timeEl: HTMLElement | null = null;
+  private timelineEl: HTMLElement | null = null;
   private rangeEl: HTMLInputElement | null = null;
   private markersEl: HTMLElement | null = null;
   private playBtnEl: HTMLButtonElement | null = null;
@@ -332,6 +566,8 @@ export class ReplayUi {
   private visible = false;
   private disposed = false;
   private keyListenerBound = false;
+  private activeScrubPointerId: number | null = null;
+  private touchScrubbing = false;
 
   // Dirty-check caches for zero-thrash DOM sync at 180Hz
   private lastPlaying: boolean | null = null;
@@ -421,7 +657,7 @@ export class ReplayUi {
     controls.className = 'dp3-rpl-controls';
 
     const leftGroup = document.createElement('div');
-    leftGroup.className = 'dp3-rpl-group';
+    leftGroup.className = 'dp3-rpl-group dp3-rpl-group-playback';
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.className = 'dp3-rpl-btn primary';
@@ -435,10 +671,10 @@ export class ReplayUi {
     leftGroup.appendChild(speedBtn);
 
     const midGroup = document.createElement('div');
-    midGroup.className = 'dp3-rpl-group';
+    midGroup.className = 'dp3-rpl-group dp3-rpl-group-pov';
     const prevPovBtn = document.createElement('button');
     prevPovBtn.type = 'button';
-    prevPovBtn.className = 'dp3-rpl-btn';
+    prevPovBtn.className = 'dp3-rpl-btn dp3-rpl-prev-pov';
     prevPovBtn.textContent = '◀';
     prevPovBtn.title = 'Previous player POV';
     const povBtn = document.createElement('button');
@@ -448,7 +684,7 @@ export class ReplayUi {
     povBtn.title = 'Cycle camera mode (1P POV / 3P Chase / Free Cam)';
     const nextPovBtn = document.createElement('button');
     nextPovBtn.type = 'button';
-    nextPovBtn.className = 'dp3-rpl-btn';
+    nextPovBtn.className = 'dp3-rpl-btn dp3-rpl-next-pov';
     nextPovBtn.textContent = '▶';
     nextPovBtn.title = 'Next player POV';
     const camBtn = document.createElement('button');
@@ -462,20 +698,20 @@ export class ReplayUi {
     midGroup.appendChild(camBtn);
 
     const rightGroup = document.createElement('div');
-    rightGroup.className = 'dp3-rpl-group';
+    rightGroup.className = 'dp3-rpl-group dp3-rpl-group-actions';
     const copyLinkBtn = document.createElement('button');
     copyLinkBtn.type = 'button';
-    copyLinkBtn.className = 'dp3-rpl-btn';
+    copyLinkBtn.className = 'dp3-rpl-btn dp3-rpl-copy';
     copyLinkBtn.textContent = 'COPY LINK';
     copyLinkBtn.title = 'Copy shareable ?demo= replay URL at current timestamp & camera mode';
     copyLinkBtn.style.display = 'none';
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
-    dlBtn.className = 'dp3-rpl-btn';
+    dlBtn.className = 'dp3-rpl-btn dp3-rp-desktop-only';
     dlBtn.textContent = 'SAVE .DP3DEMO';
     const loadBtn = document.createElement('button');
     loadBtn.type = 'button';
-    loadBtn.className = 'dp3-rpl-btn';
+    loadBtn.className = 'dp3-rpl-btn dp3-rp-desktop-only';
     loadBtn.textContent = 'LOAD';
     loadBtn.title = 'Load .dp3demo or classic DP2 .dm2 demo file (or drag & drop onto bar)';
     const fileInput = document.createElement('input');
@@ -532,12 +768,107 @@ export class ReplayUi {
     povBtn.addEventListener('click', cycleCamera);
     camBtn.addEventListener('click', cycleCamera);
 
-    range.addEventListener('input', () => {
-      const p01 = Math.max(0, Math.min(1, Number(range.value) / 1000));
-      this.lastRangeVal = Number(range.value);
-      this.player.seekProgress(p01);
+    const applyScrubProgress = (p01: number) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(p01) ? p01 : 0));
+      const rangeVal = Math.round(clamped * 1000);
+      this.lastRangeVal = rangeVal;
+      range.value = String(rangeVal);
+      this.player.seekProgress(clamped);
       this.options.onScrub?.();
       this.syncFromPlayer();
+    };
+
+    const scrubFromClientX = (clientX: number) => {
+      if (!Number.isFinite(clientX)) return;
+      const rect =
+        (typeof timeline.getBoundingClientRect === 'function' ? timeline.getBoundingClientRect() : null) ??
+        (typeof range.getBoundingClientRect === 'function' ? range.getBoundingClientRect() : null);
+      if (!rect || rect.width <= 0) return;
+      applyScrubProgress(computeScrubProgressFromClientX(clientX, rect));
+    };
+
+    const bindScrubSurface = (surface: HTMLElement, stopBubble: boolean) => {
+      const onPointerDown = (ev: PointerEvent) => {
+        if (isMarkerEventTarget(ev.target)) return;
+        if (ev.pointerType === 'mouse' && typeof ev.button === 'number' && ev.button !== 0) return;
+        if (stopBubble) ev.stopPropagation?.();
+        ev.preventDefault?.();
+        const pid = typeof ev.pointerId === 'number' ? ev.pointerId : 1;
+        this.activeScrubPointerId = pid;
+        this.touchScrubbing = false;
+        timeline.classList.add('dp3-rpl-scrubbing');
+        try {
+          surface.setPointerCapture?.(pid);
+        } catch {
+          // Synthetic / mock pointer events may not support pointer capture
+        }
+        scrubFromClientX(ev.clientX);
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        if (this.activeScrubPointerId === null) return;
+        if (typeof ev.pointerId === 'number' && ev.pointerId !== this.activeScrubPointerId) return;
+        if (stopBubble) ev.stopPropagation?.();
+        ev.preventDefault?.();
+        scrubFromClientX(ev.clientX);
+      };
+
+      const onPointerEnd = (ev: PointerEvent) => {
+        if (this.activeScrubPointerId === null) return;
+        if (typeof ev.pointerId === 'number' && ev.pointerId !== this.activeScrubPointerId) return;
+        if (stopBubble) ev.stopPropagation?.();
+        const pid = this.activeScrubPointerId;
+        this.activeScrubPointerId = null;
+        timeline.classList.remove('dp3-rpl-scrubbing');
+        try {
+          surface.releasePointerCapture?.(pid);
+        } catch {
+          // Ignore release errors when capture was not held
+        }
+      };
+
+      const onTouchStart = (ev: TouchEvent) => {
+        if (this.activeScrubPointerId !== null || isMarkerEventTarget(ev.target)) return;
+        const touch = ev.touches?.[0] ?? ev.changedTouches?.[0];
+        if (!touch) return;
+        if (stopBubble) ev.stopPropagation?.();
+        ev.preventDefault?.();
+        this.touchScrubbing = true;
+        timeline.classList.add('dp3-rpl-scrubbing');
+        scrubFromClientX(touch.clientX);
+      };
+
+      const onTouchMove = (ev: TouchEvent) => {
+        if (!this.touchScrubbing) return;
+        const touch = ev.touches?.[0] ?? ev.changedTouches?.[0];
+        if (!touch) return;
+        if (stopBubble) ev.stopPropagation?.();
+        ev.preventDefault?.();
+        scrubFromClientX(touch.clientX);
+      };
+
+      const onTouchEnd = (ev: TouchEvent) => {
+        if (!this.touchScrubbing) return;
+        if (stopBubble) ev.stopPropagation?.();
+        this.touchScrubbing = false;
+        timeline.classList.remove('dp3-rpl-scrubbing');
+      };
+
+      surface.addEventListener('pointerdown', onPointerDown);
+      surface.addEventListener('pointermove', onPointerMove);
+      surface.addEventListener('pointerup', onPointerEnd);
+      surface.addEventListener('pointercancel', onPointerEnd);
+      surface.addEventListener('touchstart', onTouchStart, { passive: false });
+      surface.addEventListener('touchmove', onTouchMove, { passive: false });
+      surface.addEventListener('touchend', onTouchEnd);
+      surface.addEventListener('touchcancel', onTouchEnd);
+    };
+
+    bindScrubSurface(range, true);
+    bindScrubSurface(timeline, false);
+
+    range.addEventListener('input', () => {
+      applyScrubProgress(Number(range.value) / 1000);
     });
 
     copyLinkBtn.addEventListener('click', () => {
@@ -587,6 +918,7 @@ export class ReplayUi {
     this.rootEl = bar;
     this.titleEl = titleEl;
     this.timeEl = timeEl;
+    this.timelineEl = timeline;
     this.rangeEl = range;
     this.markersEl = markers;
     this.playBtnEl = playBtn;
@@ -646,6 +978,9 @@ export class ReplayUi {
   hide(): void {
     if (!this.visible) return;
     this.visible = false;
+    this.activeScrubPointerId = null;
+    this.touchScrubbing = false;
+    this.timelineEl?.classList.remove('dp3-rpl-scrubbing');
     if (this.rootEl) {
       this.rootEl.classList.remove('dp3-replay-visible');
       this.rootEl.setAttribute('aria-hidden', 'true');
@@ -824,6 +1159,7 @@ export class ReplayUi {
     this.rootEl = null;
     this.titleEl = null;
     this.timeEl = null;
+    this.timelineEl = null;
     this.rangeEl = null;
     this.markersEl = null;
     this.playBtnEl = null;
@@ -832,6 +1168,8 @@ export class ReplayUi {
     this.camBtnEl = null;
     this.copyLinkBtnEl = null;
     this.fileInputEl = null;
+    this.activeScrubPointerId = null;
+    this.touchScrubbing = false;
     this.lastCopyVisible = null;
     this.lastMarkerDemoRef = null;
     this.mounted = false;

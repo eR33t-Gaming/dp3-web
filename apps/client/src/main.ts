@@ -107,6 +107,7 @@ import {
   GamemodeHudController,
   LobbyMenuController,
   MapBrowserController,
+  MobileViewerController,
   ScoreboardHudController,
   ScrimPanelController,
   SpectatorBroadcastHudController,
@@ -119,11 +120,13 @@ import {
   toJoinTeamTarget,
   type BroadcastCameraMode,
   type DemoCatalogEntry,
+  type MobileViewerMode,
   type ScoreboardInput,
   type ScrimDeepLink,
   type TeamSwitchChoice,
 } from './ui/index.js';
 import type {
+  ArenaLeaderboardController,
   ClientRecentMatchRecord,
   MatchHeatmapCardController,
 } from './ui/matchHeatmapCard.js';
@@ -467,6 +470,7 @@ class Dp3WebApp {
   private readonly dynamicColliderPool: PlatColliderBox[] = [];
   private readonly activeDynamicBoxes: PlatColliderBox[] = [];
   private pendingArmoryDeepLink = false;
+  private pendingMatchPermalinkId: string | null = null;
   private armoryDeploying = false;
   private prevCo2SwappingMs = 0;
   private replayFreeCamInitialized = false;
@@ -474,6 +478,7 @@ class Dp3WebApp {
   private replayFreeYaw = 0;
   private replayFreePitch = -0.18;
   private replayDragLooking = false;
+  private replayTouchLooking = false;
   private fireQueued = false;
   private readonly substepLatches: EdgeLatchedSubstepInputs = {
     jumpLatched: false,
@@ -497,6 +502,8 @@ class Dp3WebApp {
   private readonly controlsPanel: ControlsPanelController;
   private matchHeatmapBrowser: MatchHeatmapCardController | null = null;
   private intermissionHeatmap: MatchHeatmapCardController | null = null;
+  private matchPermalinkCard: MatchHeatmapCardController | null = null;
+  private arenaLeaderboard: ArenaLeaderboardController | null = null;
   private matchHeatmapModPromise: Promise<typeof import('./ui/matchHeatmapCard.js')> | null = null;
   private practiceSession: PracticeSessionController | null = null;
   private practiceHud: PracticeHudController | null = null;
@@ -508,6 +515,9 @@ class Dp3WebApp {
   private readonly mapSoundscape: MapSoundscapeController;
   private readonly killcam: KillcamController;
   private readonly spectatorBroadcastHud: SpectatorBroadcastHudController;
+  private readonly mobileViewer: MobileViewerController;
+  private lastMobileViewerMode: MobileViewerMode = 'none';
+  private lastMobileFreeCam = false;
   private practiceWorld: MatchWorld | null = null;
   private practiceActive = false;
   private readonly practicePlayerId = 'practice_local';
@@ -526,6 +536,7 @@ class Dp3WebApp {
     atMs: number;
   } | null = null;
   private matchHeatmapBrowserLoaded = false;
+  private arenaLeaderboardLoaded = false;
   private intermissionHeatmapFetchedKey = '';
   private localShotSeq = 0;
   private readonly demoRecorder = new DemoRecorder();
@@ -623,6 +634,8 @@ class Dp3WebApp {
 
   private readonly intermissionVoteOverlayEl = document.getElementById('intermission-vote-overlay')!;
   private readonly postmatchHeatmapMountEl = document.getElementById('postmatch-heatmap-mount');
+  private readonly matchPermalinkMountEl = document.getElementById('match-permalink-mount');
+  private readonly leaderboardMountEl = document.getElementById('replays-leaderboard-pane');
   private readonly voteWinnerTitleEl = document.getElementById('vote-winner-title')!;
   private readonly voteFinalScoreEl = document.getElementById('vote-final-score')!;
   private readonly voteCountdownEl = document.getElementById('vote-countdown')!;
@@ -955,9 +968,15 @@ class Dp3WebApp {
         if (tab !== 'settings') {
           this.controlsPanel?.cancelCapture(true);
         }
-        if (tab === 'replays' && this.lobbyMenu.getReplaysSubTab() === 'matches' && !this.matchHeatmapBrowserLoaded) {
-          this.matchHeatmapBrowserLoaded = true;
-          void this.loadMatchHeatmapBrowser();
+        if (tab === 'replays') {
+          const sub = this.lobbyMenu.getReplaysSubTab();
+          if (sub === 'matches' && !this.matchHeatmapBrowserLoaded) {
+            this.matchHeatmapBrowserLoaded = true;
+            void this.loadMatchHeatmapBrowser();
+          } else if (sub === 'leaderboard' && !this.arenaLeaderboardLoaded) {
+            this.arenaLeaderboardLoaded = true;
+            void this.loadArenaLeaderboard();
+          }
         }
       },
       onSettingsSubTabChange: (sub) => {
@@ -972,6 +991,9 @@ class Dp3WebApp {
         if (sub === 'matches') {
           this.matchHeatmapBrowserLoaded = true;
           void this.loadMatchHeatmapBrowser();
+        } else if (sub === 'leaderboard') {
+          this.arenaLeaderboardLoaded = true;
+          void this.loadArenaLeaderboard();
         }
       },
       onResumeMatch: () => {
@@ -1017,6 +1039,23 @@ class Dp3WebApp {
     });
     this.lobbyMenu.mount(this.lobbyEl);
     this.lobbyMenu.setArmoryOptions(this.settings.armoryFinish, this.settings.weaponStyle);
+
+    this.mobileViewer = new MobileViewerController({
+      canvas: this.canvas,
+      lobbyHost: this.lobbyEl.querySelector<HTMLElement>('.lobby-card') ?? this.lobbyEl,
+      onLookDelta: (deltaYawRad, deltaPitchRad) => {
+        if (this.demoStudio?.isReplaying()) {
+          if (this.demoStudio.player.getState().povMode === 'free') {
+            this.replayTouchLooking = true;
+            this.replayFreeYaw += deltaYawRad;
+            this.replayFreePitch = clampNum(this.replayFreePitch + deltaPitchRad, -1.46, 1.46);
+          }
+        } else if (this.freeCamActive) {
+          this.yaw += deltaYawRad;
+          this.pitch = clampNum(this.pitch + deltaPitchRad, -1.46, 1.46);
+        }
+      },
+    });
 
     this.mapBrowser = new MapBrowserController({
       onSelectMap: (entry) => {
@@ -1602,6 +1641,7 @@ class Dp3WebApp {
       const modeRaw = params.get('mode')?.trim().toLowerCase();
       const armoryRaw = params.get('armory')?.trim().toLowerCase();
       const practiceRaw = params.get('practice')?.trim().toLowerCase();
+      const matchRaw = params.get('match')?.trim() || null;
       this.inviteRoomId = room && /^[A-Za-z0-9_-]{1,32}$/.test(room) ? room : null;
       this.inviteMapName = map && /^[A-Za-z0-9_-]{1,32}$/.test(map) ? map : null;
       this.inviteMode = modeRaw && isGameMode(modeRaw) ? modeRaw : null;
@@ -1612,6 +1652,14 @@ class Dp3WebApp {
       this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
       this.pendingPracticeDeepLink = practiceRaw === '1' || practiceRaw === 'true';
       this.pendingSpectateDeepLink = parseSpectateDeepLink(window.location.search);
+      this.pendingMatchPermalinkId =
+        matchRaw &&
+        matchRaw !== '.' &&
+        matchRaw !== '..' &&
+        !matchRaw.includes('..') &&
+        /^[A-Za-z0-9._-]{1,64}$/.test(matchRaw)
+          ? matchRaw
+          : null;
     } catch {
       this.inviteRoomId = null;
       this.inviteMapName = null;
@@ -1622,6 +1670,7 @@ class Dp3WebApp {
       this.pendingArmoryDeepLink = false;
       this.pendingPracticeDeepLink = false;
       this.pendingSpectateDeepLink = false;
+      this.pendingMatchPermalinkId = null;
     }
   }
 
@@ -1661,6 +1710,17 @@ class Dp3WebApp {
     this.lastSpectateBannerDigest = '';
   }
 
+  private syncMobileViewerState(mode: MobileViewerMode, freeCamActive: boolean): void {
+    if (this.lastMobileViewerMode !== mode) {
+      this.lastMobileViewerMode = mode;
+      this.mobileViewer.setViewerMode(mode);
+    }
+    if (this.lastMobileFreeCam !== freeCamActive) {
+      this.lastMobileFreeCam = freeCamActive;
+      this.mobileViewer.setFreeCamActive(freeCamActive);
+    }
+  }
+
   private disposeWave6Subsystems(): void {
     this.gamemodeVfx.dispose();
     this.atmosphere.dispose();
@@ -1669,6 +1729,11 @@ class Dp3WebApp {
     this.spectatorBroadcastHud.destroy();
     this.gamemodeHud.destroy();
     this.controlsPanel.dispose();
+    this.matchHeatmapBrowser?.destroy();
+    this.intermissionHeatmap?.destroy();
+    this.matchPermalinkCard?.destroy();
+    this.arenaLeaderboard?.destroy();
+    this.mobileViewer.dispose();
     this.practiceVfx?.dispose();
     this.practiceHud?.destroy();
     this.armoryBench?.dispose?.();
@@ -1879,12 +1944,82 @@ class Dp3WebApp {
             onCopyRecap: () => {
               this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
             },
+            onCopyMatchLink: (match) => {
+              this.showStudioToast(`COPIED MATCH LINK: ?match=${match.matchId}`, 1900);
+            },
           },
         );
       }
       await this.matchHeatmapBrowser.fetchRecentMatches('/api/matches/recent');
     } catch {
       this.matchHeatmapBrowserLoaded = false;
+    }
+  }
+
+  private async loadArenaLeaderboard(): Promise<void> {
+    try {
+      if (!this.arenaLeaderboard) {
+        const { ArenaLeaderboardController } = await this.loadMatchHeatmapModule();
+        this.arenaLeaderboard = new ArenaLeaderboardController(
+          this.leaderboardMountEl ?? document.getElementById('replays-leaderboard-pane'),
+          {
+            limit: 10,
+            endpoint: '/api/leaderboard',
+            availableMaps: this.catalog.map((m) => m.name),
+          },
+        );
+      } else if (this.catalog.length > 0) {
+        this.arenaLeaderboard.setAvailableMaps(this.catalog.map((m) => m.name));
+      }
+      await this.arenaLeaderboard.fetchLeaderboard('/api/leaderboard');
+    } catch {
+      this.arenaLeaderboardLoaded = false;
+    }
+  }
+
+  private clearMatchQueryFromUrl(): void {
+    try {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.has('match')) return;
+      url.searchParams.delete('match');
+      const nextSearch = url.searchParams.toString();
+      const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+      window.history?.replaceState?.(null, '', nextUrl);
+    } catch {
+      // Ignore URL/History restrictions in minimal environments
+    }
+  }
+
+  private async openMatchPermalink(matchId: string): Promise<void> {
+    const mountEl = this.matchPermalinkMountEl ?? document.getElementById('match-permalink-mount');
+    if (!mountEl) return;
+    this.lobbyEl.classList.remove('hidden');
+    this.lobbyMenu.showMatchDetailTab(matchId);
+    mountEl.classList.remove('hidden');
+    try {
+      if (!this.matchPermalinkCard) {
+        const { MatchHeatmapCardController } = await this.loadMatchHeatmapModule();
+        this.matchPermalinkCard = new MatchHeatmapCardController(mountEl, {
+          mode: 'permalink',
+          endpoint: '/api/matches',
+          onCopyRecap: () => {
+            this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
+          },
+          onCopyMatchLink: (match) => {
+            this.showStudioToast(`COPIED MATCH LINK: ?match=${match.matchId}`, 1900);
+          },
+          onClose: () => {
+            this.matchPermalinkCard?.destroy();
+            this.matchPermalinkCard = null;
+            mountEl.classList.add('hidden');
+            this.clearMatchQueryFromUrl();
+            this.lobbyMenu.setActiveTab('play');
+          },
+        });
+      }
+      await this.matchPermalinkCard.fetchMatchById(matchId, '/api/matches');
+    } catch {
+      // Error state is displayed cleanly inside MatchHeatmapCardController
     }
   }
 
@@ -2299,6 +2434,9 @@ class Dp3WebApp {
             endpoint: '/api/matches/recent',
             onCopyRecap: () => {
               this.showStudioToast('COPIED DISCORD MATCH RECAP!', 1800);
+            },
+            onCopyMatchLink: (match) => {
+              this.showStudioToast(`COPIED MATCH LINK: ?match=${match.matchId}`, 1900);
             },
           });
         }
@@ -3348,7 +3486,11 @@ class Dp3WebApp {
         { spectate: true },
       );
     } else {
-      if (this.pendingArmoryDeepLink) {
+      if (this.pendingMatchPermalinkId) {
+        const matchId = this.pendingMatchPermalinkId;
+        this.pendingMatchPermalinkId = null;
+        void this.openMatchPermalink(matchId);
+      } else if (this.pendingArmoryDeepLink) {
         this.pendingArmoryDeepLink = false;
         void this.openArmoryBench();
       }
@@ -3402,6 +3544,9 @@ class Dp3WebApp {
     this.mapBrowser.setMaps(this.catalog);
     if (cur) this.mapBrowser.setSelectedMap(cur);
     if (this.loadedMapName) this.mapBrowser.setActiveMap(this.loadedMapName);
+    if (this.arenaLeaderboard) {
+      this.arenaLeaderboard.setAvailableMaps(this.catalog.map((m) => m.name));
+    }
   }
 
   private renderRoomsListIfDirty(): void {
@@ -4782,6 +4927,9 @@ class Dp3WebApp {
       if (inMatchCanvas && this.isCurrentlySpectating()) {
         this.sound.unlock();
         this.mapSoundscape.resumeFromUserGesture();
+        if (this.mobileViewer.isMobileActive()) {
+          return;
+        }
         if (e.button === 0) {
           this.broadcastJumpTargetId = null;
           this.broadcastAutoDirector = false;
@@ -6297,6 +6445,7 @@ class Dp3WebApp {
 
       const st = studio.player.getState();
       const povMode: ReplayPovMode = st.povMode;
+      this.syncMobileViewerState('replay', povMode === 'free');
       let povPlayer: PlayerSnapshot | null = null;
       if (st.povPlayerId) {
         for (let i = 0; i < snap.players.length; i++) {
@@ -6451,8 +6600,18 @@ class Dp3WebApp {
         if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
         if (this.keys.has('KeyE')) upInput += 1;
         if (this.keys.has('ControlLeft') || this.keys.has('KeyC')) upInput -= 1;
+        const fly = this.mobileViewer.getFlyInput();
+        fwdInput += fly.forward;
+        rightInput += fly.right;
+        upInput += fly.up;
 
-        const manualFly = fwdInput !== 0 || rightInput !== 0 || upInput !== 0 || this.replayDragLooking;
+        const manualFly =
+          fwdInput !== 0 ||
+          rightInput !== 0 ||
+          upInput !== 0 ||
+          this.replayDragLooking ||
+          this.replayTouchLooking;
+        this.replayTouchLooking = false;
         if (manualFly || this.replayFreeCamInitialized) {
           if (!this.replayFreeCamInitialized) {
             this.replayFreeCamInitialized = true;
@@ -6798,6 +6957,7 @@ class Dp3WebApp {
 
     // Wave 3: Interactive 3D WebGPU Armory Gun Bench branch (zero combat tick overhead while inspecting!)
     if (this.armoryBench?.isOpen()) {
+      this.syncMobileViewerState('none', false);
       this.armoryBench.update(dtSec);
       if (this.renderEngineSafe(nowPerfMs)) {
         this.captureStudio.captureIfArmed(this.canvas, `armory_${this.armoryBench.getState().marker}`);
@@ -6833,6 +6993,7 @@ class Dp3WebApp {
     if (this.joinedRoomId && !lobbyOpen && !intermissionActive && !this.practiceActive) {
       const kcFrame = this.killcam.step(dtSec * 1000);
       if (kcFrame.active && kcFrame.snapshot) {
+        this.syncMobileViewerState('none', false);
         this.renderKillcamFrame(kcFrame, dtSec, nowPerfMs);
         return;
       }
@@ -6856,6 +7017,7 @@ class Dp3WebApp {
       !lobbyOpen &&
       !intermissionActive
     ) {
+      this.syncMobileViewerState('none', false);
       this.dp2Console.crosshair.setVisible(true);
       this.freeCamActive = false;
       this.chaseCamInitialized = false;
@@ -7155,6 +7317,7 @@ class Dp3WebApp {
       this.spectatorBroadcastHud.update(null);
     } else if (spectating && this.latestSnap && me) {
       const isAutoDir = me.spectateMode === 'auto' || this.broadcastAutoDirector;
+      this.syncMobileViewerState('spectate', !isAutoDir && me.spectateMode === 'free');
       this.dp2Console.crosshair.setVisible(!isAutoDir && me.spectateMode !== 'free' && this.chasePov === 'first');
       this.cancelGrenadeCook();
       this.fpRig.root.visible = false;
@@ -7198,6 +7361,10 @@ class Dp3WebApp {
         if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
         if (this.keys.has('KeyE')) upInput += 1;
         if (this.keys.has('ControlLeft') || this.keys.has('KeyC')) upInput -= 1;
+        const fly = this.mobileViewer.getFlyInput();
+        fwdInput += fly.forward;
+        rightInput += fly.right;
+        upInput += fly.up;
 
         const cp = Math.cos(this.pitch);
         const sp = Math.sin(this.pitch);
@@ -7436,6 +7603,7 @@ class Dp3WebApp {
         canJoinMatch: true,
       });
     } else {
+      this.syncMobileViewerState(lobbyOpen ? 'lobby' : 'none', false);
       this.dp2Console.crosshair.setVisible(false);
       this.spectatorBroadcastHud.update(null);
       this.freeCamActive = false;

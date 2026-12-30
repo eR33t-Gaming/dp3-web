@@ -2381,6 +2381,9 @@ body.hud-clean-mode #dp3-chat-hud {
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.11);
 }
+.menu-subtabs.three-col {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 
 .menu-subtab {
   cursor: pointer;
@@ -2896,9 +2899,18 @@ body.dp3-armory-open #hud {
     bottom: 12px;
   }
   .controls-hint {
-    font-size: 10.5px;
-    padding: 4px 9px;
+    font-size: 9px;
+    padding: 4px 7px;
+    letter-spacing: -0.01em;
+    max-width: calc(100vw - 364px);
   }
+  .controls-hint kbd {
+    padding: 1px 3.5px;
+  }
+}
+
+body.dp3-mobile-viewer .controls-hint {
+  display: none !important;
 }
 
 @media (max-width: 1120px) {

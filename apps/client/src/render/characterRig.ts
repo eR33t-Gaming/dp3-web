@@ -35,6 +35,7 @@ import {
   TeamPaletteMode,
   clampVisibilityRimStrength,
   resolvePlayerDisplayColor,
+  resolveTeamDisplayHex,
 } from '../visuals/teamPalette.js';
 import {
   CharAtlasManifest,
@@ -193,7 +194,7 @@ export interface ThirdPersonPlayerRig {
     ducked: boolean,
     stridePhase: number,
     pitch: number,
-    carryingFlagColor: TeamColor | null,
+    carryingFlagColor: RigTeamColor | null,
     extra?: ThirdPersonPoseExtra,
   ): void;
   /** Steps wet-to-dry paint splat drying (`12s`) and gravity drip elongation (`2.5s`) zero-alloc. */
@@ -245,6 +246,10 @@ export type RemoteAthleteRig = ThirdPersonPlayerRig;
 type KitPartName = 'jersey' | 'pants' | 'mask' | 'lens' | 'gloves' | 'shoes';
 
 const NEUTRAL_HEX = 0xcbd5e1;
+const NEUTRAL_FLAG_GOLD_HEX = 0xf5c542;
+/** Authentic DP2 back-harness flagpole tilt (~14° backward away from carrier's helmet & shoulders). */
+const CARRIED_FLAG_TILT_RAD = 0.244;
+const CARRIED_FLAG_PHASE_WRAP = Math.PI * 400;
 
 function resolveRigColorHex(color: RigTeamColor): number {
   if (color === 'neutral') return NEUTRAL_HEX;
@@ -1342,6 +1347,8 @@ interface SharedRigGeometries {
   shin: THREE.BufferGeometry;
   cleat: THREE.BufferGeometry;
   flagPole: THREE.BufferGeometry;
+  flagCollar: THREE.BufferGeometry;
+  flagFinial: THREE.BufferGeometry;
   flagCloth: THREE.BufferGeometry;
 }
 
@@ -1360,8 +1367,10 @@ function getSharedRigGeometries(): SharedRigGeometries {
       thigh: buildThighGeometry(),
       shin: buildShinGeometry(),
       cleat: buildCleatGeometry(),
-      flagPole: new THREE.CylinderGeometry(0.02, 0.02, 1.38, 8),
-      flagCloth: new THREE.PlaneGeometry(0.66, 0.38, 8, 2),
+      flagPole: new THREE.CylinderGeometry(0.022, 0.022, 1.25, 10),
+      flagCollar: new THREE.CylinderGeometry(0.032, 0.025, 0.044, 10),
+      flagFinial: new THREE.SphereGeometry(0.036, 10, 8),
+      flagCloth: new THREE.PlaneGeometry(0.76, 0.46, 10, 4),
     };
   }
   return cachedGeoms;
@@ -1861,24 +1870,169 @@ export function createIqmAthleteMaterial(opts: {
   };
 }
 
-function createCarriedFlagClothMaterial(colorHex: number): THREE.MeshPhysicalNodeMaterial {
-  const mat = new THREE.MeshPhysicalNodeMaterial({
+// Reusable compact TSL helper emitted ONCE in WGSL & GLSL for the carried CTF banner border & DP2 splatter emblem
+const evalCarriedBannerPatternFn = Fn(([bannerUv]: [ReturnType<typeof vec2>]) => {
+  const u = bannerUv.x;
+  const v = bannerUv.y;
+  const edgeU = float(0.5).sub(abs(u.sub(0.5)));
+  const edgeV = float(0.5).sub(abs(v.sub(0.5)));
+
+  // Framed contrasting tournament inner border (aspect-corrected for 0.76m x 0.46m banner)
+  const inOuter = smoothstep(float(0.03), float(0.038), edgeU).mul(smoothstep(float(0.05), float(0.062), edgeV));
+  const inInner = smoothstep(float(0.056), float(0.064), edgeU).mul(smoothstep(float(0.092), float(0.104), edgeV));
+  const borderBand = clamp(inOuter.sub(inInner), float(0.0), float(1.0));
+
+  // Aspect-corrected offset from visual banner center `(0.52, 0.50)`
+  const dx = u.sub(0.52).mul(1.65);
+  const dy = v.sub(0.5);
+  const r = length(vec2(dx, dy));
+  const invR = float(1.0).div(max(r, float(0.001)));
+  const ux = dx.mul(invR);
+  const uy = dy.mul(invR);
+
+  // Branchless Chebyshev harmonic multi-lobe DP2 paint-splatter contour (0 atan, WGSL == GLSL!)
+  const c2 = ux.mul(ux).sub(uy.mul(uy));
+  const s2 = ux.mul(uy).mul(2.0);
+  const c3 = ux.mul(ux.mul(ux).mul(4.0).sub(3.0));
+  const s3 = uy.mul(float(3.0).sub(uy.mul(uy).mul(4.0)));
+  const c5 = c2.mul(c3).sub(s2.mul(s3));
+  const s5 = s2.mul(c3).add(c2.mul(s3));
+
+  const lobeR = float(0.205)
+    .add(s3.mul(0.055))
+    .add(c5.mul(0.046))
+    .add(c2.mul(0.026))
+    .sub(s5.mul(0.022));
+  const mainSplat = float(1.0).sub(smoothstep(lobeR.sub(0.016), lobeR.add(0.018), r));
+  const splatOutline = float(1.0)
+    .sub(smoothstep(lobeR.add(0.012), lobeR.add(0.044), r))
+    .mul(float(1.0).sub(mainSplat));
+
+  // 4 crisp satellite paint droplets around the central splatter (strictly ascending smoothstep edges -> WGSL & GLSL ES 3.00 safe!)
+  const d1 = float(1.0).sub(smoothstep(float(0.032), float(0.048), length(vec2(dx.add(0.27), dy.sub(0.16)))));
+  const d2 = float(1.0).sub(smoothstep(float(0.035), float(0.052), length(vec2(dx.sub(0.29), dy.add(0.14)))));
+  const d3 = float(1.0).sub(smoothstep(float(0.026), float(0.040), length(vec2(dx.sub(0.24), dy.sub(0.20)))));
+  const d4 = float(1.0).sub(smoothstep(float(0.028), float(0.042), length(vec2(dx.add(0.22), dy.add(0.19)))));
+  const satDrops = max(max(d1, d2), max(d3, d4));
+
+  const emblemMask = max(mainSplat, satDrops).mul(inInner);
+  return vec3(emblemMask, borderBand, splatOutline.mul(inInner));
+}).setLayout({
+  name: 'dp3EvalCarriedBannerPattern',
+  type: 'vec3',
+  inputs: [{ name: 'bannerUv', type: 'vec2' }],
+});
+
+export interface CarriedFlagClothHandle {
+  material: THREE.MeshStandardNodeMaterial;
+  uFlagColor: ReturnType<typeof uniform<THREE.Color>>;
+  uCarrierSpeed: ReturnType<typeof uniform<number>>;
+  uWavePhase: ReturnType<typeof uniform<number>>;
+}
+
+/**
+ * Builds the upgraded 3P carried CTF banner cloth (`MeshStandardNodeMaterial`, `DoubleSide`,
+ * strictly `depthTest: true`, 100% branchless `Fn()`-wrapped TSL for BOTH WebGPU & WebGL2):
+ * - Velocity-driven trailing cloth billow (`uCarrierSpeed` + monotonic `uWavePhase`) pinned strictly
+ *   to `0` at the pole hoist (`u = 0`) and ramping smoothly toward the trailing fly edge (`u = 1`).
+ * - Woven canvas micro-shading + wave-crest fold lighting + stitched hoist sleeve shading.
+ * - Framed contrasting tournament border + procedural multi-lobe DP2 paint-splatter emblem &
+ *   satellite droplets matching classic grounded `flag/tris.md2` `skin*.tga` banners!
+ */
+export function createCarriedFlagClothMaterial(colorHex: number): CarriedFlagClothHandle {
+  const mat = new THREE.MeshStandardNodeMaterial({
     color: colorHex,
-    emissive: colorHex,
-    emissiveIntensity: 0.42,
-    roughness: 0.42,
-    metalness: 0.05,
-    clearcoat: 0.18,
+    roughness: 0.72,
+    metalness: 0.04,
     side: THREE.DoubleSide,
+    depthTest: true,
   });
+
+  const uFlagColor = uniform(new THREE.Color(colorHex));
+  const uCarrierSpeed = uniform(0.0);
+  const uWavePhase = uniform(0.0);
+
+  // Hoist-pinned (`u = 0` -> exact 0 disp) velocity-driven banner billow + aerodynamic sprint lift
   mat.positionNode = Fn(() => {
-    const pin = uv().x;
-    const w1 = sin(uv().x.mul(7.2).sub(time.mul(6.8))).mul(0.065);
-    const w2 = cos(uv().x.mul(13.5).sub(time.mul(10.6)).add(uv().y.mul(3.4))).mul(0.022);
-    const yRipple = sin(uv().x.mul(4.8).sub(time.mul(4.6))).mul(0.018).mul(pin);
-    return positionLocal.add(vec3(float(0.0), yRipple, w1.add(w2).mul(pin)));
+    const u = uv().x;
+    const v = uv().y;
+    const speed = clamp(uCarrierSpeed, float(0.0), float(1.5));
+    const speedClamped = clamp(speed, float(0.0), float(1.0));
+    const pin = pow(u, float(1.15));
+    const pinSq = u.mul(u);
+
+    // Monotonic wave phase (`time * 5.8 + uWavePhase`) prevents speed-change phase jumps!
+    const baseT = time.mul(5.8).add(uWavePhase);
+    const phase1 = u.mul(7.8).sub(baseT).add(v.mul(1.1));
+    const phase2 = u.mul(15.2).sub(time.mul(10.4).add(uWavePhase.mul(1.5))).sub(v.mul(3.2));
+
+    const amp1 = float(0.042).add(speed.mul(0.056));
+    const amp2 = float(0.012).add(speed.mul(0.024));
+    const zWave = sin(phase1).mul(amp1).add(cos(phase2).mul(amp2)).mul(pin);
+
+    // Gentle idle gravity droop -> aerodynamic sprint stream lift + vertical edge flutter
+    const aeroLift = float(-0.042).mul(float(1.0).sub(speedClamped)).add(speed.mul(0.078)).mul(pinSq);
+    const yFlutter = sin(phase1.mul(0.72).add(v.mul(2.0)))
+      .mul(float(0.012).add(speed.mul(0.02)))
+      .mul(u);
+    const yDisp = aeroLift.add(yFlutter);
+
+    // Slight backward stream tension along local +X (parent +Z trailing behind carrier)
+    const xTension = speed.mul(0.032).sub(float(0.022).mul(float(1.0).sub(speedClamped))).mul(pinSq);
+
+    return positionLocal.add(vec3(xTension, yDisp, zWave));
   })();
-  return mat;
+
+  mat.colorNode = Fn(() => {
+    const u = uv().x;
+    const v = uv().y;
+    const pat = evalCarriedBannerPatternFn(uv());
+    const emblem = pat.x;
+    const border = pat.y;
+    const outline = pat.z;
+
+    // Fine woven canvas cross-hatch micro-shading + stitched hoist sleeve depth + wave-crest shading
+    const weave = float(0.965).add(sin(u.mul(210.0)).mul(sin(v.mul(135.0))).mul(0.035));
+    const hoistShade = mix(float(0.68), float(1.0), smoothstep(float(0.0), float(0.065), u));
+    const baseT = time.mul(5.8).add(uWavePhase);
+    const foldWave = sin(u.mul(7.8).sub(baseT).add(v.mul(1.1)));
+    const foldShade = float(0.92).add(foldWave.mul(0.13).mul(u));
+
+    // Deep saturated team canvas field with crisp dark outline halo around the bright DP2 emblem
+    const fieldRgb = uFlagColor.mul(mix(float(1.0), float(0.74), outline));
+    const borderRgb = mix(uFlagColor, vec3(0.96, 0.97, 0.99), float(0.76));
+    const emblemRgb = mix(uFlagColor.mul(1.22), vec3(0.98, 0.99, 1.0), float(0.74));
+
+    const withBorder = mix(fieldRgb, borderRgb, border);
+    const withEmblem = mix(withBorder, emblemRgb, emblem);
+    return withEmblem.mul(weave).mul(hoistShade).mul(foldShade);
+  })();
+
+  mat.roughnessNode = Fn(() => {
+    const pat = evalCarriedBannerPatternFn(uv());
+    // Matte woven canvas (`0.76`) vs semi-gloss screen-printed DP2 splatter ink (`0.34`) & trim (`0.52`)
+    const baseR = mix(float(0.76), float(0.52), pat.y);
+    return mix(baseR, float(0.34), pat.x);
+  })();
+
+  mat.emissiveNode = Fn(() => {
+    const u = uv().x;
+    const v = uv().y;
+    const pat = evalCarriedBannerPatternFn(uv());
+    const baseT = time.mul(5.8).add(uWavePhase);
+    const foldShade = float(0.88).add(sin(u.mul(7.8).sub(baseT).add(v.mul(1.1))).mul(0.12).mul(u));
+    // Calibrated dark-bunker legibility without neon washout on bright snow
+    const glowWeight = float(0.14).add(pat.x.mul(0.12)).add(pat.y.mul(0.06));
+    const glowRgb = mix(uFlagColor, vec3(0.95, 0.97, 1.0), pat.x.mul(0.35));
+    return glowRgb.mul(glowWeight).mul(foldShade);
+  })();
+
+  return {
+    material: mat,
+    uFlagColor,
+    uCarrierSpeed,
+    uWavePhase,
+  };
 }
 
 /**
@@ -2079,9 +2233,14 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   let explicitUpdateUsed = false;
 
   // Zero-GC dirty-state caches for carried CTF flag & repeated `applyTeamPalette` calls
-  let lastCarriedFlagColor: TeamColor | null = null;
+  let lastCarriedFlagColor: RigTeamColor | null = null;
+  let lastCarriedFlagHex = -1;
   let carriedFlagVisible = false;
   let lastFlagAnchorLow = -1;
+  let smoothFlagSpeed = 0;
+  let flagWavePhase = 0;
+  let lastFlagSpeedUniform = -1;
+  let lastFlagPhaseUniform = -1;
   let palCacheValid = false;
   let palCachePlayerTeam: TeamId | 0 | null | undefined = undefined;
   let palCacheLocalTeam: TeamId | 0 | null | undefined = undefined;
@@ -2372,8 +2531,9 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
   const poleMat = new THREE.MeshStandardMaterial({
     color: 0xd8e2ee,
-    metalness: 0.84,
-    roughness: 0.2,
+    metalness: 0.82,
+    roughness: 0.28,
+    depthTest: true,
   });
 
   // =========================================================================
@@ -2511,17 +2671,38 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   };
   attachMarker('autococker');
 
-  // --- Carried CTF Flag Banner on Lower-Back Harness (GPU TSL cloth wave!) ---
+  // --- Upgraded 3P Carried CTF Back-Flag (angled ~14° backward out of back harness, zero head/shoulder clip!) ---
+  // Mounted on `pelvis` (not pitch-tilted `upperBody`) so crouching & downward aim NEVER tilt the pole into the helmet!
   const carriedFlag = new THREE.Group();
+  carriedFlag.name = 'dp3_carried_flag';
+  carriedFlag.position.set(0, 0.14, 0.22);
+  carriedFlag.rotation.x = CARRIED_FLAG_TILT_RAD;
+
   const cPole = new THREE.Mesh(geoms.flagPole, poleMat);
-  cPole.position.set(0, 0.68, 0.25);
-  const cClothMat = createCarriedFlagClothMaterial(0xffffff);
-  const cCloth = new THREE.Mesh(geoms.flagCloth, cClothMat);
+  cPole.name = 'dp3_carried_flag_pole';
+  cPole.position.set(0, 0.625, 0);
+
+  const cCollar = new THREE.Mesh(geoms.flagCollar, poleMat);
+  cCollar.name = 'dp3_carried_flag_collar';
+  cCollar.position.set(0, 1.236, 0);
+
+  const cFinial = new THREE.Mesh(geoms.flagFinial, poleMat);
+  cFinial.name = 'dp3_carried_flag_finial';
+  cFinial.position.set(0, 1.28, 0);
+
+  const cClothHandle = createCarriedFlagClothMaterial(0xffffff);
+  const cCloth = new THREE.Mesh(geoms.flagCloth, cClothHandle.material);
+  cCloth.name = 'dp3_carried_flag_cloth';
+  // Rotate -90° around Y so hoist edge (`u = 0`, x = -0.38) sits flush at z = +0.02 against pole & flies back (+Z)!
   cCloth.rotation.y = -Math.PI / 2;
-  cCloth.position.set(0, 1.16, 0.58);
-  carriedFlag.add(cPole, cCloth);
+  cCloth.position.set(0, 0.98, 0.40);
+  cCloth.userData.uFlagColor = cClothHandle.uFlagColor;
+  cCloth.userData.uCarrierSpeed = cClothHandle.uCarrierSpeed;
+  cCloth.userData.uWavePhase = cClothHandle.uWavePhase;
+
+  carriedFlag.add(cPole, cCollar, cFinial, cCloth);
   carriedFlag.visible = false;
-  upperBody.add(carriedFlag);
+  pelvis.add(carriedFlag);
 
   // =========================================================================
   // SMOOTH AUTOMATIC ANIMATION STATE (DERIVES VELOCITY/STRAFE/SLIDE/AIR!)
@@ -2623,7 +2804,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     // Upright carried-flag anchor synced cleanly with upper spine height
     iqmFlagAnchor = new THREE.Group();
     iqmFlagAnchor.name = 'dp3_iqm_flag_anchor';
-    iqmFlagAnchor.position.set(0, 0.78, 0.04);
+    iqmFlagAnchor.position.set(0, 0.76, 0.04);
     iqmGroup.add(iqmFlagAnchor);
     iqmFlagAnchor.add(carriedFlag);
 
@@ -2953,25 +3134,71 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     palCacheMap3 = m3;
     palCacheMap4 = m4;
     palCacheResolved = resolved;
+    // Keep any currently carried back-flag color synced immediately when accessibility/contrast palette switches
+    if (carriedFlagVisible && lastCarriedFlagColor !== null) {
+      syncCarriedFlagColor(lastCarriedFlagColor);
+    }
     return resolved;
   };
 
-  // Zero-GC helper: updates carried CTF flag visibility & color ONLY on state change (0 per-frame writes!)
-  const syncCarriedFlag = (carryingFlagColor: TeamColor | null) => {
+  // Resolves carried back-flag hex across all 4 team colors + neutral gold, respecting active accessibility/contrast palettes!
+  const resolveCarriedFlagHex = (flagColor: RigTeamColor): number => {
+    if (flagColor === 'neutral') return NEUTRAL_FLAG_GOLD_HEX;
+    if (palCacheValid && palCacheMode !== 'classic_map') {
+      let flagTeamId: TeamId | 0 = 0;
+      if (palCacheMap1 === flagColor) flagTeamId = 1;
+      else if (palCacheMap2 === flagColor) flagTeamId = 2;
+      else if (palCacheMap3 === flagColor) flagTeamId = 3;
+      else if (palCacheMap4 === flagColor) flagTeamId = 4;
+      if (flagTeamId !== 0) {
+        return resolveTeamDisplayHex(flagTeamId, undefined, palCacheMode, palCacheLocalTeam);
+      }
+    }
+    return CLASSIC_TEAM_HEX[flagColor] ?? TEAM_HEX[flagColor] ?? NEUTRAL_FLAG_GOLD_HEX;
+  };
+
+  const syncCarriedFlagColor = (flagColor: RigTeamColor) => {
+    const fHex = resolveCarriedFlagHex(flagColor);
+    lastCarriedFlagColor = flagColor;
+    if (fHex !== lastCarriedFlagHex) {
+      lastCarriedFlagHex = fHex;
+      cClothHandle.uFlagColor.value.setHex(fHex);
+      cClothHandle.material.color.setHex(fHex);
+    }
+  };
+
+  // Zero-GC helper: updates carried CTF flag visibility, team/palette color & velocity-driven cloth billow ONLY when visible!
+  const syncCarriedFlag = (carryingFlagColor: RigTeamColor | null, horizSpeed: number, dt: number) => {
     if (carryingFlagColor) {
       if (!carriedFlagVisible) {
         carriedFlag.visible = true;
         carriedFlagVisible = true;
       }
-      if (carryingFlagColor !== lastCarriedFlagColor) {
-        lastCarriedFlagColor = carryingFlagColor;
-        const fHex = CLASSIC_TEAM_HEX[carryingFlagColor] ?? TEAM_HEX[carryingFlagColor];
-        cClothMat.color.setHex(fHex);
-        cClothMat.emissive.setHex(fHex);
+      if (carryingFlagColor !== lastCarriedFlagColor || lastCarriedFlagHex < 0) {
+        syncCarriedFlagColor(carryingFlagColor);
+      }
+      const targetSpeed =
+        Number.isFinite(horizSpeed) && horizSpeed > 0 ? Math.min(1.5, horizSpeed / 8.8) : 0;
+      smoothFlagSpeed += (targetSpeed - smoothFlagSpeed) * Math.min(1, dt * 8);
+      if (Math.abs(smoothFlagSpeed - lastFlagSpeedUniform) > 0.002) {
+        lastFlagSpeedUniform = smoothFlagSpeed;
+        cClothHandle.uCarrierSpeed.value = smoothFlagSpeed;
+      }
+      if (smoothFlagSpeed > 0.005) {
+        flagWavePhase = (flagWavePhase + dt * (smoothFlagSpeed * 6.4)) % CARRIED_FLAG_PHASE_WRAP;
+        if (Math.abs(flagWavePhase - lastFlagPhaseUniform) > 0.001) {
+          lastFlagPhaseUniform = flagWavePhase;
+          cClothHandle.uWavePhase.value = flagWavePhase;
+        }
       }
     } else if (carriedFlagVisible) {
       carriedFlag.visible = false;
       carriedFlagVisible = false;
+      smoothFlagSpeed = 0;
+      if (lastFlagSpeedUniform !== 0) {
+        lastFlagSpeedUniform = 0;
+        cClothHandle.uCarrierSpeed.value = 0;
+      }
     }
   };
 
@@ -3040,14 +3267,14 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       harnessMat.dispose();
       podMat.dispose();
       poleMat.dispose();
-      cClothMat.dispose();
+      cClothHandle.material.dispose();
     },
 
     setPose(
       ducked: boolean,
       stridePhase: number,
       pitch: number,
-      carryingFlagColor: TeamColor | null,
+      carryingFlagColor: RigTeamColor | null,
       extra?: ThirdPersonPoseExtra,
     ) {
       if (extra?.marker && extra.marker !== currentMarker) {
@@ -3231,10 +3458,10 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
           const isLow = duckBlend > 0.01 || kneelBlend > 0.01 ? Math.max(duckBlend, kneelBlend) : 0;
           if (Math.abs(isLow - lastFlagAnchorLow) > 1e-4) {
             lastFlagAnchorLow = isLow;
-            iqmFlagAnchor.position.set(0, 0.78 - isLow * 0.42, 0.04 + isLow * 0.05);
+            iqmFlagAnchor.position.set(0, 0.76 - isLow * 0.42, 0.04 + isLow * 0.08);
           }
         }
-        syncCarriedFlag(carryingFlagColor);
+        syncCarriedFlag(carryingFlagColor, horizSpeed, dt);
         return;
       }
 
@@ -3357,7 +3584,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       solveTwoBoneArm(rightArm.shoulder, rightArm.elbow, TMP_SHOULDER_R, TMP_RH_TARGET, 1.0, 0.27, 0.25);
       solveTwoBoneArm(leftArm.shoulder, leftArm.elbow, TMP_SHOULDER_L, TMP_LH_TARGET, -1.0, 0.27, 0.25);
 
-      syncCarriedFlag(carryingFlagColor);
+      syncCarriedFlag(carryingFlagColor, horizSpeed, dt);
     },
   };
 }

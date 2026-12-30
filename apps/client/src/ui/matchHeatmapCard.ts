@@ -187,7 +187,146 @@ export interface RecentMatchesApiResponse {
   count: number;
 }
 
-export type MatchHeatmapCardMode = 'browser' | 'compact';
+export interface SingleMatchApiResponse {
+  ok: boolean;
+  match?: ClientRecentMatchRecord | null;
+  error?: string;
+}
+
+export type MatchHeatmapCardMode = 'browser' | 'compact' | 'permalink';
+
+export const SAFE_MATCH_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * Strict single-segment match permalink ID validator aligned 1:1 with `GET /api/matches/:matchId`.
+ * Permits `^[A-Za-z0-9._-]{1,64}$` while rejecting `.`, `..`, path traversal, slashes, `%`, and control chars.
+ */
+export function isSafeMatchId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw) return false;
+  if (
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('%') ||
+    trimmed.includes('\0')
+  ) {
+    return false;
+  }
+  return SAFE_MATCH_ID_RE.test(trimmed);
+}
+
+/**
+ * Extracts and validates a permanent `?match=<id>` query parameter from a URL search string.
+ */
+export function parseMatchPermalink(search: string): string | null {
+  if (typeof search !== 'string' || !search) return null;
+  const qs = search.startsWith('?') ? search.slice(1) : search;
+  const params = new URLSearchParams(qs);
+  const raw = params.get('match');
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return isSafeMatchId(trimmed) ? trimmed : null;
+}
+
+/**
+ * Builds a permanent shareable `?match=<id>` URL suitable for Discord or browser bookmarks.
+ * Returns `null` when `matchId` is empty or fails strict safety validation.
+ */
+export function buildMatchShareUrl(
+  matchId: string,
+  originOrBaseUrl?: string,
+): string | null {
+  if (typeof matchId !== 'string') return null;
+  const clean = matchId.trim();
+  if (!isSafeMatchId(clean)) return null;
+
+  let base = originOrBaseUrl;
+  if (base === undefined) {
+    if (typeof window !== 'undefined' && window.location) {
+      base = `${window.location.origin}${window.location.pathname || '/'}`;
+    } else {
+      base = '/';
+    }
+  }
+  const normalizedBase = base.replace(/\?.*$/, '').replace(/#.*$/, '') || '/';
+  return `${normalizedBase}?match=${encodeURIComponent(clean)}`;
+}
+
+export type LeaderboardCategoryId = 'byMvp' | 'byCaptures' | 'byKills' | 'byAccuracy';
+
+export const LEADERBOARD_CATEGORIES: readonly LeaderboardCategoryId[] = Object.freeze([
+  'byMvp',
+  'byCaptures',
+  'byKills',
+  'byAccuracy',
+]);
+
+export const LEADERBOARD_CATEGORY_LABELS: Readonly<Record<LeaderboardCategoryId, string>> =
+  Object.freeze({
+    byMvp: 'MVP Score',
+    byCaptures: 'Flag Caps',
+    byKills: 'Eliminations',
+    byAccuracy: 'Accuracy %',
+  });
+
+export interface ClientLeaderboardEntry {
+  name: string;
+  matches: number;
+  wins: number;
+  kills: number;
+  deaths: number;
+  captures: number;
+  returns: number;
+  shotsFired: number;
+  directHits: number;
+  accuracyPct: number;
+  mvpScore: number;
+  bestStreak: number;
+  favoriteMarker: MarkerId | null;
+  lastPlayedAtMs: number;
+}
+
+export interface ClientLeaderboardLeaders {
+  byMvp: ClientLeaderboardEntry[];
+  byCaptures: ClientLeaderboardEntry[];
+  byKills: ClientLeaderboardEntry[];
+  byAccuracy: ClientLeaderboardEntry[];
+}
+
+export interface ClientLeaderboardResponse {
+  ok: boolean;
+  updatedAtMs: number;
+  totalMatchesAnalyzed: number;
+  mapFilter: string | null;
+  leaders: ClientLeaderboardLeaders;
+}
+
+export interface ArenaLeaderboardOptions {
+  initialCategory?: LeaderboardCategoryId;
+  initialMapFilter?: string | null;
+  limit?: number;
+  endpoint?: string;
+  fetchTimeoutMs?: number;
+  injectStyles?: boolean;
+  availableMaps?: readonly string[];
+  fetchImpl?: typeof fetch;
+  onCategoryChange?: (category: LeaderboardCategoryId) => void;
+  onMapFilterChange?: (mapName: string | null) => void;
+}
+
+export interface ArenaLeaderboardState {
+  category: LeaderboardCategoryId;
+  mapFilter: string | null;
+  loading: boolean;
+  error: string | null;
+  totalMatchesAnalyzed: number;
+  updatedAtMs: number;
+  entryCount: number;
+}
 
 export interface CanvasContext2DLike {
   fillStyle: string;
@@ -228,6 +367,8 @@ export interface MatchHeatmapCardOptions {
   initialLayer?: HeatmapLayerId;
   smooth?: boolean;
   endpoint?: string;
+  /** Optional base URL used by `Copy Match Link` (defaults to `window.location.origin + pathname`). */
+  baseOriginOrUrl?: string;
   /** Fetch request timeout in milliseconds (default `8000`, clamped `>= 50`). */
   fetchTimeoutMs?: number;
   injectStyles?: boolean;
@@ -237,6 +378,8 @@ export interface MatchHeatmapCardOptions {
   onSelectMatch?: (match: ClientRecentMatchRecord) => void;
   onLayerChange?: (layer: HeatmapLayerId) => void;
   onCopyRecap?: (match: ClientRecentMatchRecord, text: string) => void;
+  onCopyMatchLink?: (match: ClientRecentMatchRecord, shareUrl: string) => void;
+  onClose?: () => void;
 }
 
 export interface MatchHeatmapCardState {
@@ -1272,6 +1415,177 @@ const MHC_DEFAULT_CSS = `
     padding: 4px 6px;
   }
 }
+.mhc-permalink-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+.mhc-permalink-kicker {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #38bdf8;
+  text-transform: uppercase;
+}
+.mhc-close-btn,
+.mhc-copy-link-btn {
+  cursor: pointer;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.055);
+  color: #e6edf3;
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+.mhc-close-btn {
+  border-color: rgba(57, 211, 83, 0.6);
+  background: rgba(57, 211, 83, 0.16);
+  color: #d6ffe0;
+}
+.mhc-copy-link-btn.copied {
+  border-color: #39d353;
+  background: rgba(57, 211, 83, 0.22);
+  color: #d6ffe0;
+}
+.alb-root {
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(10, 15, 24, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #e6edf3;
+  font-family: var(--font-sans, 'Inter', system-ui, sans-serif);
+}
+.alb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.alb-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+.alb-meta {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+.alb-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.alb-map-select,
+.alb-map-pill,
+.alb-refresh-btn,
+.alb-tab {
+  cursor: pointer;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(255, 255, 255, 0.045);
+  color: #cbd5e1;
+  padding: 5px 9px;
+}
+.alb-map-select {
+  background: #0f1622;
+}
+.alb-map-pill.active,
+.alb-tab.active {
+  border-color: #39d353;
+  background: rgba(57, 211, 83, 0.16);
+  color: #d6ffe0;
+}
+.alb-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+.alb-tab {
+  text-align: center;
+  padding: 6px 4px;
+}
+.alb-status {
+  padding: 16px 12px;
+  border-radius: 9px;
+  border: 1px dashed rgba(148, 163, 184, 0.24);
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11.5px;
+  color: #94a3b8;
+  text-align: center;
+}
+.alb-status-error {
+  border-color: rgba(255, 79, 94, 0.5);
+  color: #fda4af;
+}
+.alb-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.alb-row {
+  display: grid;
+  grid-template-columns: 34px minmax(92px, 1.3fr) 72px 62px 54px 48px 78px;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.035);
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+}
+.alb-head {
+  background: transparent;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+}
+.alb-rank {
+  color: #38bdf8;
+  font-weight: 800;
+}
+.alb-name {
+  font-weight: 700;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.alb-primary {
+  color: #4ade80;
+  font-weight: 800;
+}
+.alb-marker {
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 @media (max-width: 768px) {
   .mhc-browser-bar {
     flex-wrap: wrap;
@@ -1292,6 +1606,18 @@ const MHC_DEFAULT_CSS = `
     grid-template-columns: minmax(72px, 1.2fr) 44px 40px minmax(52px, 1fr);
   }
   .mhc-player-row > :nth-child(5) {
+    display: none;
+  }
+  .alb-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .alb-row {
+    grid-template-columns: 28px minmax(78px, 1.3fr) 62px 52px 46px;
+    gap: 4px;
+    font-size: 10.5px;
+  }
+  .alb-row > :nth-child(6),
+  .alb-row > :nth-child(7) {
     display: none;
   }
 }
@@ -1334,7 +1660,9 @@ export class MatchHeatmapCardController {
 
   private rootEl: HTMLElement | null = null;
   private copyBtnEl: HTMLButtonElement | null = null;
+  private copyLinkBtnEl: HTMLButtonElement | null = null;
   private copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private copyLinkResetTimer: ReturnType<typeof setTimeout> | null = null;
   private activeFetchAbort: AbortController | null = null;
   private activeFetchTimer: ReturnType<typeof setTimeout> | null = null;
   private activeFetchSeq = 0;
@@ -1629,11 +1957,211 @@ export class MatchHeatmapCardController {
     return { ok, text };
   }
 
+  async fetchMatchById(
+    matchId: string,
+    baseUrl = '/api/matches',
+    fetchImpl?: typeof fetch,
+  ): Promise<ClientRecentMatchRecord | null> {
+    if (this.destroyed) return null;
+    const cleanId = typeof matchId === 'string' ? matchId.trim() : '';
+    if (!isSafeMatchId(cleanId)) {
+      this.loading = false;
+      this.error = 'Invalid match ID.';
+      this.matches = [];
+      this.renderDom();
+      return null;
+    }
+
+    const fn = fetchImpl ?? this.options.fetchImpl ?? globalThis.fetch;
+    if (typeof fn !== 'function') {
+      this.loading = false;
+      this.error = 'Fetch API unavailable in this environment.';
+      this.matches = [];
+      this.renderDom();
+      return null;
+    }
+
+    this.cancelPendingFetch();
+    const seq = ++this.activeFetchSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.activeFetchAbort = controller;
+
+    this.loading = true;
+    this.error = null;
+    this.renderDom();
+
+    const cleanBase = baseUrl.replace(/\/+$/, '') || '/api/matches';
+    const url = `${cleanBase}/${encodeURIComponent(cleanId)}`;
+    let timedOut = false;
+
+    try {
+      const fetchPromise = Promise.resolve().then(() =>
+        fn(url, {
+          headers: { Accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {}),
+        }),
+      );
+      fetchPromise.catch(() => undefined);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        this.activeFetchTimer = setTimeout(() => {
+          timedOut = true;
+          try {
+            controller?.abort();
+          } catch {
+            // Ignore abort error
+          }
+          reject(new Error('Request timed out while loading match.'));
+        }, this.fetchTimeoutMs);
+      });
+
+      const resp = await Promise.race([fetchPromise, timeoutPromise]);
+      if (this.destroyed || seq !== this.activeFetchSeq) return null;
+      if (!resp || resp.status === 404) {
+        this.loading = false;
+        this.error = 'Match not found.';
+        this.matches = [];
+        this.renderDom();
+        return null;
+      }
+      if (resp.status === 400) {
+        this.loading = false;
+        this.error = 'Invalid match ID.';
+        this.matches = [];
+        this.renderDom();
+        return null;
+      }
+      if (!resp.ok) {
+        this.loading = false;
+        this.error = `Unable to load match (HTTP ${resp.status}).`;
+        this.matches = [];
+        this.renderDom();
+        return null;
+      }
+
+      let data: Partial<SingleMatchApiResponse> | null = null;
+      try {
+        data = (await resp.json()) as Partial<SingleMatchApiResponse>;
+      } catch {
+        this.loading = false;
+        this.error = 'Invalid JSON received from match endpoint.';
+        this.matches = [];
+        this.renderDom();
+        return null;
+      }
+
+      if (this.destroyed || seq !== this.activeFetchSeq) return null;
+      const rawCandidate =
+        data && typeof data === 'object' && 'match' in data ? data.match : data;
+      const clean = normalizeRecentMatchRecord(rawCandidate);
+      if (!clean) {
+        this.loading = false;
+        this.error = 'Match not found.';
+        this.matches = [];
+        this.renderDom();
+        return null;
+      }
+
+      this.loading = false;
+      this.error = null;
+      this.matches = [clean];
+      this.selectedIndex = 0;
+      this.renderDom();
+      return clean;
+    } catch (err) {
+      if (this.destroyed || seq !== this.activeFetchSeq) return null;
+      this.loading = false;
+      this.error = timedOut
+        ? 'Request timed out while loading match.'
+        : err instanceof Error && err.message
+          ? err.message
+          : 'Failed to load match.';
+      this.matches = [];
+      this.renderDom();
+      return null;
+    } finally {
+      if (seq === this.activeFetchSeq) {
+        if (this.activeFetchTimer !== null) {
+          clearTimeout(this.activeFetchTimer);
+          this.activeFetchTimer = null;
+        }
+        if (this.activeFetchAbort === controller) {
+          this.activeFetchAbort = null;
+        }
+      }
+    }
+  }
+
+  async copyCurrentMatchLink(): Promise<{ ok: boolean; url: string }> {
+    const match = this.getSelectedMatch();
+    if (!match || this.destroyed) return { ok: false, url: '' };
+    const url = buildMatchShareUrl(match.matchId, this.options.baseOriginOrUrl);
+    if (!url) return { ok: false, url: '' };
+
+    let ok = false;
+    try {
+      if (this.options.clipboardWrite) {
+        await this.options.clipboardWrite(url);
+        ok = true;
+      } else if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === 'function'
+      ) {
+        await navigator.clipboard.writeText(url);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+
+    this.options.onCopyMatchLink?.(match, url);
+
+    if (this.copyLinkBtnEl && !this.destroyed) {
+      this.copyLinkBtnEl.textContent = ok ? 'Link Copied!' : 'Link Ready';
+      this.copyLinkBtnEl.classList.add('copied');
+      if (this.copyLinkResetTimer !== null) {
+        clearTimeout(this.copyLinkResetTimer);
+      }
+      this.copyLinkResetTimer = setTimeout(() => {
+        this.copyLinkResetTimer = null;
+        if (this.copyLinkBtnEl && !this.destroyed) {
+          this.copyLinkBtnEl.textContent = 'Copy Match Link';
+          this.copyLinkBtnEl.classList.remove('copied');
+        }
+      }, 1800);
+    }
+
+    return { ok, url };
+  }
+
   private renderDom(): void {
     if (!this.rootEl || typeof document === 'undefined' || this.destroyed) return;
     this.clearListeners();
     this.copyBtnEl = null;
+    this.copyLinkBtnEl = null;
     this.rootEl.textContent = '';
+
+    // 0. Permalink Mode Top Bar (always visible so Close / Play Now works even on 404 or loading!)
+    if (this.mode === 'permalink') {
+      const pBar = document.createElement('div');
+      pBar.className = 'mhc-permalink-bar';
+
+      const kicker = document.createElement('span');
+      kicker.className = 'mhc-permalink-kicker';
+      kicker.textContent = 'PERMANENT MATCH REPORT';
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'mhc-close-btn';
+      closeBtn.textContent = 'Close / Play Now';
+      this.listen(closeBtn, 'click', () => {
+        this.options.onClose?.();
+      });
+
+      pBar.appendChild(kicker);
+      pBar.appendChild(closeBtn);
+      this.rootEl.appendChild(pBar);
+    }
 
     // 1. Optional Recent Matches Browser Strip
     if (this.mode === 'browser') {
@@ -1756,6 +2284,17 @@ export class MatchHeatmapCardController {
     });
     this.copyBtnEl = copyBtn;
     headerRight.appendChild(copyBtn);
+
+    const copyLinkBtn = document.createElement('button');
+    copyLinkBtn.type = 'button';
+    copyLinkBtn.className = 'mhc-copy-link-btn';
+    copyLinkBtn.textContent = 'Copy Match Link';
+    copyLinkBtn.disabled = !isSafeMatchId(match.matchId);
+    this.listen(copyLinkBtn, 'click', () => {
+      void this.copyCurrentMatchLink();
+    });
+    this.copyLinkBtnEl = copyLinkBtn;
+    headerRight.appendChild(copyLinkBtn);
 
     header.appendChild(titleBlock);
     header.appendChild(headerRight);
@@ -1987,11 +2526,570 @@ export class MatchHeatmapCardController {
       clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
     }
+    if (this.copyLinkResetTimer !== null) {
+      clearTimeout(this.copyLinkResetTimer);
+      this.copyLinkResetTimer = null;
+    }
     this.copyBtnEl = null;
+    this.copyLinkBtnEl = null;
     if (this.host) {
       this.host.textContent = '';
     }
     this.rootEl = null;
     this.matches = [];
+  }
+}
+
+/**
+ * Defensively normalizes a single leaderboard entry from `GET /api/leaderboard`
+ * (accepting both `name`/`playerName`, `captures`/`caps`, and `matches`/`matchesPlayed`).
+ */
+export function normalizeLeaderboardEntry(raw: unknown): ClientLeaderboardEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  const rawName =
+    typeof e.name === 'string' && e.name.trim()
+      ? e.name.trim()
+      : typeof e.playerName === 'string' && e.playerName.trim()
+        ? e.playerName.trim()
+        : '';
+  if (!rawName) return null;
+
+  const favRaw = typeof e.favoriteMarker === 'string' ? e.favoriteMarker : null;
+  const favoriteMarker: MarkerId | null =
+    favRaw && favRaw in MARKER_PROFILES ? (favRaw as MarkerId) : null;
+
+  return {
+    name: rawName,
+    matches: safeInt(e.matches ?? e.matchesPlayed, 0),
+    wins: safeInt(e.wins, 0),
+    kills: safeInt(e.kills, 0),
+    deaths: safeInt(e.deaths, 0),
+    captures: safeInt(e.captures ?? e.caps, 0),
+    returns: safeInt(e.returns, 0),
+    shotsFired: safeInt(e.shotsFired, 0),
+    directHits: safeInt(e.directHits, 0),
+    accuracyPct: clamp(safeNonNegNum(e.accuracyPct, 0), 0, 100),
+    mvpScore: safeInt(e.mvpScore, 0),
+    bestStreak: safeInt(e.bestStreak, 0),
+    favoriteMarker,
+    lastPlayedAtMs: safeNonNegNum(e.lastPlayedAtMs, 0),
+  };
+}
+
+function normalizeLeaderboardList(raw: unknown): ClientLeaderboardEntry[] {
+  const out: ClientLeaderboardEntry[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (let i = 0; i < raw.length; i++) {
+    const clean = normalizeLeaderboardEntry(raw[i]);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Defensively normalizes a `GET /api/leaderboard` API response into a safe `ClientLeaderboardResponse`.
+ */
+export function normalizeLeaderboardResponse(raw: unknown): ClientLeaderboardResponse {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const leadersObj =
+    obj.leaders && typeof obj.leaders === 'object' && !Array.isArray(obj.leaders)
+      ? (obj.leaders as Record<string, unknown>)
+      : {};
+  const rawFilter =
+    typeof obj.mapFilter === 'string' && obj.mapFilter.trim() ? obj.mapFilter.trim() : null;
+
+  return {
+    ok: obj.ok !== false,
+    updatedAtMs: safeNonNegNum(obj.updatedAtMs, 0),
+    totalMatchesAnalyzed: safeInt(obj.totalMatchesAnalyzed, 0),
+    mapFilter: rawFilter,
+    leaders: {
+      byMvp: normalizeLeaderboardList(leadersObj.byMvp),
+      byCaptures: normalizeLeaderboardList(leadersObj.byCaptures),
+      byKills: normalizeLeaderboardList(leadersObj.byKills),
+      byAccuracy: normalizeLeaderboardList(leadersObj.byAccuracy),
+    },
+  };
+}
+
+function sanitizeMapFilter(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned.toLowerCase() === 'all') return null;
+  return /^[A-Za-z0-9_-]{1,48}$/.test(cleaned) ? cleaned : null;
+}
+
+function formatPrimaryCategoryValue(
+  entry: ClientLeaderboardEntry,
+  category: LeaderboardCategoryId,
+): string {
+  switch (category) {
+    case 'byMvp':
+      return `${entry.mvpScore}`;
+    case 'byCaptures':
+      return `${entry.captures}`;
+    case 'byKills':
+      return `${entry.kills}`;
+    case 'byAccuracy':
+      return `${entry.accuracyPct.toFixed(1)}%`;
+  }
+}
+
+/**
+ * Standalone, 100% XSS-safe Arena Leaderboard Controller (`GET /api/leaderboard?limit=10&map=...`).
+ * Supports all 4 category tabs (`MVP Score | Flag Caps | Eliminations | Accuracy %`),
+ * optional map filter control, `AbortController` fetch timeout, mobile responsive layout,
+ * and clean `destroy()` teardown.
+ */
+export class ArenaLeaderboardController {
+  private readonly host: HTMLElement | null;
+  private readonly options: ArenaLeaderboardOptions;
+  private readonly endpoint: string;
+  private readonly limit: number;
+  private readonly fetchTimeoutMs: number;
+
+  private category: LeaderboardCategoryId;
+  private mapFilter: string | null;
+  private availableMaps: string[];
+  private data: ClientLeaderboardResponse | null = null;
+  private loading = false;
+  private error: string | null = null;
+  private destroyed = false;
+
+  private rootEl: HTMLElement | null = null;
+  private activeFetchAbort: AbortController | null = null;
+  private activeFetchTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeFetchSeq = 0;
+  private readonly cleanups: (() => void)[] = [];
+
+  constructor(host: HTMLElement | null, options: ArenaLeaderboardOptions = {}) {
+    this.host = host;
+    this.options = options;
+    this.category = options.initialCategory ?? 'byMvp';
+    this.mapFilter = sanitizeMapFilter(options.initialMapFilter);
+    this.limit = clamp(Math.round(options.limit ?? 10), 1, 50);
+    this.endpoint = options.endpoint ?? '/api/leaderboard';
+    this.fetchTimeoutMs =
+      typeof options.fetchTimeoutMs === 'number' && Number.isFinite(options.fetchTimeoutMs)
+        ? Math.max(50, Math.round(options.fetchTimeoutMs))
+        : DEFAULT_FETCH_TIMEOUT_MS;
+    this.availableMaps = Array.isArray(options.availableMaps)
+      ? options.availableMaps.filter((m): m is string => typeof m === 'string' && Boolean(m.trim()))
+      : [];
+
+    if (options.injectStyles !== false) {
+      injectDefaultMhcStyles();
+    }
+
+    if (this.host && typeof document !== 'undefined') {
+      this.rootEl = document.createElement('div');
+      this.rootEl.className = 'alb-root';
+      this.host.textContent = '';
+      this.host.appendChild(this.rootEl);
+      this.renderDom();
+    }
+  }
+
+  private clearListeners(): void {
+    for (let i = 0; i < this.cleanups.length; i++) {
+      this.cleanups[i]();
+    }
+    this.cleanups.length = 0;
+  }
+
+  private listen(
+    el: {
+      addEventListener: (t: string, fn: (ev: unknown) => void) => void;
+      removeEventListener: (t: string, fn: (ev: unknown) => void) => void;
+    },
+    type: string,
+    fn: (ev: unknown) => void,
+  ): void {
+    el.addEventListener(type, fn);
+    this.cleanups.push(() => el.removeEventListener(type, fn));
+  }
+
+  private cancelPendingFetch(): void {
+    if (this.activeFetchTimer !== null) {
+      clearTimeout(this.activeFetchTimer);
+      this.activeFetchTimer = null;
+    }
+    if (this.activeFetchAbort) {
+      try {
+        this.activeFetchAbort.abort();
+      } catch {
+        // Ignore abort errors in minimal environments
+      }
+      this.activeFetchAbort = null;
+    }
+  }
+
+  getData(): ClientLeaderboardResponse | null {
+    return this.data;
+  }
+
+  getEntries(category: LeaderboardCategoryId = this.category): ClientLeaderboardEntry[] {
+    if (!this.data) return [];
+    const list = this.data.leaders[category];
+    return Array.isArray(list) ? list.slice() : [];
+  }
+
+  getState(): ArenaLeaderboardState {
+    const entries = this.getEntries(this.category);
+    return {
+      category: this.category,
+      mapFilter: this.mapFilter,
+      loading: this.loading,
+      error: this.error,
+      totalMatchesAnalyzed: this.data?.totalMatchesAnalyzed ?? 0,
+      updatedAtMs: this.data?.updatedAtMs ?? 0,
+      entryCount: entries.length,
+    };
+  }
+
+  setCategory(cat: LeaderboardCategoryId): void {
+    if (this.destroyed) return;
+    if (!LEADERBOARD_CATEGORIES.includes(cat)) return;
+    if (this.category === cat) return;
+    this.category = cat;
+    this.options.onCategoryChange?.(cat);
+    this.renderDom();
+  }
+
+  setMapFilter(mapName: string | null): void {
+    if (this.destroyed) return;
+    const next = sanitizeMapFilter(mapName);
+    if (next === this.mapFilter) return;
+    this.mapFilter = next;
+    this.options.onMapFilterChange?.(next);
+    this.renderDom();
+  }
+
+  setAvailableMaps(maps: readonly string[]): void {
+    if (this.destroyed) return;
+    this.availableMaps = Array.isArray(maps)
+      ? maps.filter((m): m is string => typeof m === 'string' && Boolean(m.trim()))
+      : [];
+    this.renderDom();
+  }
+
+  setData(resp: ClientLeaderboardResponse | unknown): void {
+    if (this.destroyed) return;
+    this.loading = false;
+    this.error = null;
+    if (!resp || typeof resp !== 'object') {
+      this.data = null;
+    } else {
+      const normalized = normalizeLeaderboardResponse(resp);
+      this.data = normalized;
+      if (normalized.mapFilter !== null) {
+        this.mapFilter = sanitizeMapFilter(normalized.mapFilter);
+      }
+    }
+    this.renderDom();
+  }
+
+  async fetchLeaderboard(
+    endpoint = this.endpoint,
+    fetchImpl?: typeof fetch,
+  ): Promise<ClientLeaderboardResponse | null> {
+    if (this.destroyed) return null;
+    const fn = fetchImpl ?? this.options.fetchImpl ?? globalThis.fetch;
+    if (typeof fn !== 'function') {
+      this.loading = false;
+      this.error = 'Fetch API unavailable in this environment.';
+      this.renderDom();
+      return null;
+    }
+
+    this.cancelPendingFetch();
+    const seq = ++this.activeFetchSeq;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.activeFetchAbort = controller;
+
+    this.loading = true;
+    this.error = null;
+    this.renderDom();
+
+    const sep = endpoint.includes('?') ? '&' : '?';
+    const query = new URLSearchParams();
+    query.set('limit', String(this.limit));
+    if (this.mapFilter) {
+      query.set('map', this.mapFilter);
+    }
+    const url = `${endpoint}${sep}${query.toString()}`;
+
+    let timedOut = false;
+    try {
+      const fetchPromise = Promise.resolve().then(() =>
+        fn(url, {
+          headers: { Accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {}),
+        }),
+      );
+      fetchPromise.catch(() => undefined);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        this.activeFetchTimer = setTimeout(() => {
+          timedOut = true;
+          try {
+            controller?.abort();
+          } catch {
+            // Ignore abort error
+          }
+          reject(new Error('Request timed out while loading leaderboard.'));
+        }, this.fetchTimeoutMs);
+      });
+
+      const resp = await Promise.race([fetchPromise, timeoutPromise]);
+      if (this.destroyed || seq !== this.activeFetchSeq) return null;
+      if (!resp || !resp.ok) {
+        const code = resp ? resp.status : 0;
+        this.loading = false;
+        this.error = `Unable to load arena leaderboard (HTTP ${code}).`;
+        this.renderDom();
+        return null;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = await resp.json();
+      } catch {
+        this.loading = false;
+        this.error = 'Invalid JSON received from leaderboard endpoint.';
+        this.renderDom();
+        return null;
+      }
+
+      if (this.destroyed || seq !== this.activeFetchSeq) return null;
+      const normalized = normalizeLeaderboardResponse(parsed);
+      this.loading = false;
+      this.error = null;
+      this.data = normalized;
+      this.renderDom();
+      return normalized;
+    } catch (err) {
+      if (this.destroyed || seq !== this.activeFetchSeq) return null;
+      this.loading = false;
+      this.error = timedOut
+        ? 'Request timed out while loading leaderboard.'
+        : err instanceof Error && err.message
+          ? err.message
+          : 'Failed to load arena leaderboard.';
+      this.renderDom();
+      return null;
+    } finally {
+      if (seq === this.activeFetchSeq) {
+        if (this.activeFetchTimer !== null) {
+          clearTimeout(this.activeFetchTimer);
+          this.activeFetchTimer = null;
+        }
+        if (this.activeFetchAbort === controller) {
+          this.activeFetchAbort = null;
+        }
+      }
+    }
+  }
+
+  private renderDom(): void {
+    if (!this.rootEl || typeof document === 'undefined' || this.destroyed) return;
+    this.clearListeners();
+    this.rootEl.textContent = '';
+
+    // 1. Header & Controls (Map Filter + Refresh)
+    const header = document.createElement('div');
+    header.className = 'alb-header';
+
+    const titleWrap = document.createElement('div');
+    const title = document.createElement('h3');
+    title.className = 'alb-title';
+    title.textContent = 'Arena Leaderboard';
+    titleWrap.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'alb-meta';
+    const analyzed = this.data?.totalMatchesAnalyzed ?? 0;
+    const filterLabel = this.mapFilter ? `Map: ${this.mapFilter}` : 'All Maps';
+    meta.textContent = `${filterLabel} · ${analyzed} ${analyzed === 1 ? 'match' : 'matches'} analyzed`;
+    titleWrap.appendChild(meta);
+
+    const controls = document.createElement('div');
+    controls.className = 'alb-controls';
+
+    if (this.availableMaps.length > 0) {
+      const sel = document.createElement('select') as HTMLSelectElement;
+      sel.className = 'alb-map-select';
+      sel.setAttribute('aria-label', 'Filter leaderboard by map');
+
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = 'All Maps';
+      sel.appendChild(allOpt);
+
+      for (let i = 0; i < this.availableMaps.length; i++) {
+        const mapSlug = this.availableMaps[i];
+        const opt = document.createElement('option');
+        opt.value = mapSlug;
+        opt.textContent = mapSlug;
+        sel.appendChild(opt);
+      }
+      sel.value = this.mapFilter ?? '';
+      this.listen(sel, 'change', () => {
+        this.setMapFilter(sel.value || null);
+        void this.fetchLeaderboard();
+      });
+      controls.appendChild(sel);
+    } else if (this.mapFilter) {
+      const clearPill = document.createElement('button');
+      clearPill.type = 'button';
+      clearPill.className = 'alb-map-pill active';
+      clearPill.textContent = `${this.mapFilter} ×`;
+      this.listen(clearPill, 'click', () => {
+        this.setMapFilter(null);
+        void this.fetchLeaderboard();
+      });
+      controls.appendChild(clearPill);
+    }
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'alb-refresh-btn';
+    refreshBtn.textContent = this.loading ? 'Loading...' : 'Refresh';
+    refreshBtn.disabled = this.loading;
+    this.listen(refreshBtn, 'click', () => {
+      void this.fetchLeaderboard();
+    });
+    controls.appendChild(refreshBtn);
+
+    header.appendChild(titleWrap);
+    header.appendChild(controls);
+    this.rootEl.appendChild(header);
+
+    // 2. 4 Category Tabs (MVP Score | Flag Caps | Eliminations | Accuracy %)
+    const tabs = document.createElement('div');
+    tabs.className = 'alb-tabs';
+    for (let i = 0; i < LEADERBOARD_CATEGORIES.length; i++) {
+      const cid = LEADERBOARD_CATEGORIES[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = cid === this.category ? 'alb-tab active' : 'alb-tab';
+      btn.dataset.category = cid;
+      btn.textContent = LEADERBOARD_CATEGORY_LABELS[cid];
+      this.listen(btn, 'click', () => {
+        this.setCategory(cid);
+      });
+      tabs.appendChild(btn);
+    }
+    this.rootEl.appendChild(tabs);
+
+    // 3. Loading / Error / Empty States
+    if (this.loading) {
+      const st = document.createElement('div');
+      st.className = 'alb-status alb-status-loading';
+      st.textContent = 'Loading arena leaderboard...';
+      this.rootEl.appendChild(st);
+      return;
+    }
+
+    if (this.error) {
+      const st = document.createElement('div');
+      st.className = 'alb-status alb-status-error';
+      st.textContent = this.error;
+      this.rootEl.appendChild(st);
+      return;
+    }
+
+    const entries = this.getEntries(this.category);
+    if (entries.length === 0) {
+      const st = document.createElement('div');
+      st.className = 'alb-status alb-status-empty';
+      st.textContent = this.mapFilter
+        ? `No completed matches recorded on ${this.mapFilter} yet.`
+        : 'No leaderboard stats recorded yet. Complete a match to rank players.';
+      this.rootEl.appendChild(st);
+      return;
+    }
+
+    // 4. Ranked Leaderboard Table
+    const table = document.createElement('div');
+    table.className = 'alb-table';
+
+    const headRow = document.createElement('div');
+    headRow.className = 'alb-row alb-head';
+    const colHeaders = [
+      '#',
+      'PLAYER',
+      LEADERBOARD_CATEGORY_LABELS[this.category].toUpperCase(),
+      'K/D',
+      'ACC',
+      'GP',
+      'MARKER',
+    ];
+    for (let i = 0; i < colHeaders.length; i++) {
+      const cell = document.createElement('span');
+      cell.textContent = colHeaders[i];
+      headRow.appendChild(cell);
+    }
+    table.appendChild(headRow);
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const row = document.createElement('div');
+      row.className = 'alb-row';
+
+      const rankEl = document.createElement('span');
+      rankEl.className = 'alb-rank';
+      rankEl.textContent = `#${i + 1}`;
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'alb-name';
+      nameEl.textContent = e.name;
+
+      const primaryEl = document.createElement('span');
+      primaryEl.className = 'alb-primary';
+      primaryEl.textContent = formatPrimaryCategoryValue(e, this.category);
+
+      const kdEl = document.createElement('span');
+      kdEl.className = 'alb-kd';
+      kdEl.textContent = `${e.kills}/${e.deaths}`;
+
+      const accEl = document.createElement('span');
+      accEl.className = 'alb-acc';
+      accEl.textContent = `${e.accuracyPct.toFixed(0)}%`;
+
+      const gpEl = document.createElement('span');
+      gpEl.className = 'alb-matches';
+      gpEl.textContent = String(e.matches);
+
+      const markerEl = document.createElement('span');
+      markerEl.className = 'alb-marker';
+      markerEl.textContent = e.favoriteMarker
+        ? MARKER_PROFILES[e.favoriteMarker]?.name ?? e.favoriteMarker
+        : '—';
+
+      row.appendChild(rankEl);
+      row.appendChild(nameEl);
+      row.appendChild(primaryEl);
+      row.appendChild(kdEl);
+      row.appendChild(accEl);
+      row.appendChild(gpEl);
+      row.appendChild(markerEl);
+      table.appendChild(row);
+    }
+
+    this.rootEl.appendChild(table);
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.activeFetchSeq += 1;
+    this.cancelPendingFetch();
+    this.clearListeners();
+    if (this.host) {
+      this.host.textContent = '';
+    }
+    this.rootEl = null;
+    this.data = null;
   }
 }

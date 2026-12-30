@@ -1,4 +1,22 @@
 import * as THREE from 'three/webgpu';
+import {
+  Fn,
+  clamp,
+  cos,
+  dot,
+  exp,
+  float,
+  length,
+  max,
+  mix,
+  sin,
+  smoothstep,
+  sqrt,
+  uniform,
+  uv,
+  vec2,
+  vec3,
+} from 'three/tsl';
 import { TeamColor } from '@dp3/bsp';
 import { BarrelId, Co2BottleSize, MARKER_PROFILES, MarkerId } from '@dp3/sim';
 import {
@@ -613,17 +631,107 @@ export function createFirstPersonMarkerRig(
   leftGlove.group.rotation.copy(leftRestRot);
   gunGroup.add(leftGlove.group);
 
-  // --- Layered CO2 Muzzle Mist Flash ---
-  const flashMat = new THREE.MeshBasicMaterial({
-    color: 0xeaf8ff,
+  // --- Feathered Radial CO2 Muzzle Vapor Puff (crossed quads merged into 1 single BufferGeometry!) ---
+  const buildFeatheredVaporQuadGeometry = (): THREE.BufferGeometry => {
+    const frontQuad = new THREE.PlaneGeometry(0.16, 0.16);
+    const sidePlume = new THREE.PlaneGeometry(0.15, 0.15);
+    sidePlume.rotateY(Math.PI * 0.39); // ~70 deg oblique plume so Armory 3D orbit & side views read softly!
+    sidePlume.translate(0, 0, -0.022);
+
+    const parts = [frontQuad, sidePlume];
+    const totalVerts = parts.reduce((acc, g) => acc + g.getAttribute('position').count, 0);
+    const totalIndices = parts.reduce((acc, g) => acc + (g.index ? g.index.count : g.getAttribute('position').count), 0);
+    const positions = new Float32Array(totalVerts * 3);
+    const normals = new Float32Array(totalVerts * 3);
+    const uvs = new Float32Array(totalVerts * 2);
+    const indices = new Uint16Array(totalIndices);
+
+    let vCursor = 0;
+    let iCursor = 0;
+    for (let p = 0; p < parts.length; p++) {
+      const g = parts[p];
+      const pos = g.getAttribute('position');
+      const norm = g.getAttribute('normal');
+      const uvAttr = g.getAttribute('uv');
+      const n = pos.count;
+      for (let v = 0; v < n; v++) {
+        const p3 = (vCursor + v) * 3;
+        const p2 = (vCursor + v) * 2;
+        positions[p3] = pos.getX(v);
+        positions[p3 + 1] = pos.getY(v);
+        positions[p3 + 2] = pos.getZ(v);
+        normals[p3] = norm.getX(v);
+        normals[p3 + 1] = norm.getY(v);
+        normals[p3 + 2] = norm.getZ(v);
+        uvs[p2] = uvAttr.getX(v);
+        uvs[p2 + 1] = uvAttr.getY(v);
+      }
+      if (g.index) {
+        const idx = g.index;
+        for (let k = 0; k < idx.count; k++) {
+          indices[iCursor++] = idx.getX(k) + vCursor;
+        }
+      }
+      vCursor += n;
+      g.dispose();
+    }
+
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    merged.setIndex(new THREE.BufferAttribute(indices, 1));
+    merged.computeBoundingSphere();
+    return merged;
+  };
+
+  const uFlashOpacity = uniform(0.0);
+  const uFlashSeed = uniform(0.0);
+
+  const flashMat = new THREE.MeshBasicNodeMaterial({
     transparent: true,
-    opacity: 0,
     depthWrite: false,
+    side: THREE.DoubleSide,
+    fog: false,
+    blending: THREE.NormalBlending,
   });
-  const muzzleFlash = new THREE.Mesh(new THREE.SphereGeometry(0.042, 8, 6), flashMat);
+
+  // Pure branchless Fn() radial CO2 vapor shader (zero top-level If, WebGPU WGSL + WebGL2 GLSL clean!)
+  flashMat.colorNode = Fn(() => {
+    const centered = uv().sub(vec2(0.5, 0.5)).mul(2.0);
+    const r = length(centered);
+    // Cool-white pressurized CO2 mist core (#e8f5ff) tapering softly to pale cryo tint (#c8e0f5)
+    const coreCol = vec3(0.910, 0.961, 1.0);
+    const outerCol = vec3(0.784, 0.878, 0.961);
+    return mix(coreCol, outerCol, smoothstep(float(0.06), float(0.86), r));
+  })();
+
+  flashMat.opacityNode = Fn(() => {
+    const centered = uv().sub(vec2(0.5, 0.5)).mul(2.0);
+    const rSq = dot(centered, centered);
+    const r = sqrt(max(rSq, float(1e-6)));
+    // Smooth Gaussian core * strict edge-zero taper (1 - smoothstep(0.28, 1.0, r) -> exact 0.0 before quad edge!)
+    const gauss = exp(rSq.mul(-5.2));
+    const edgeTaper = float(1.0).sub(smoothstep(float(0.28), float(1.0), r));
+    // Subtle wispy pressurized CO2 vapor turbulence varying organically per shot
+    const a1 = centered.x.mul(5.2).add(uFlashSeed.mul(6.2831853));
+    const a2 = centered.y.mul(5.6).sub(uFlashSeed.mul(4.712389));
+    const wisp = sin(a1.add(cos(a2.mul(1.25)))).mul(cos(a2.sub(sin(a1.mul(0.85)))));
+    const wispMod = float(0.84).add(wisp.mul(0.16));
+    return clamp(gauss.mul(edgeTaper).mul(wispMod).mul(uFlashOpacity), float(0.0), float(1.0));
+  })();
+
+  const muzzleFlash = new THREE.Mesh(buildFeatheredVaporQuadGeometry(), flashMat);
   muzzleFlash.name = 'fp_muzzle_flash';
   muzzleFlash.position.set(0, 0.01, -0.58);
   muzzleFlash.visible = false;
+  muzzleFlash.castShadow = false;
+  muzzleFlash.receiveShadow = false;
+  muzzleFlash.renderOrder = 22;
+  muzzleFlash.userData.dp3NoDynamicShadow = true;
+  muzzleFlash.userData.dp3NoReflection = true;
+  muzzleFlash.userData.uFlashOpacity = uFlashOpacity;
+  muzzleFlash.userData.uFlashSeed = uFlashSeed;
   gunGroup.add(muzzleFlash);
 
   // Calibrated tournament esports stance inside the 62° no-clip viewmodel overlay camera
@@ -1109,7 +1217,9 @@ export function createFirstPersonMarkerRig(
       springRig.triggerShot(kickScale);
       pendingHopperRecoil = Math.min(2.5, pendingHopperRecoil + kick * 12.0);
       if (!noAirState) {
-        flashTimer = 0.048;
+        flashTimer = 0.056;
+        muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+        uFlashSeed.value = Math.random();
       }
       if (MARKER_PROFILES[currentMarker].pumpAction) {
         md3PumpCycle = 1.0;
@@ -1152,19 +1262,21 @@ export function createFirstPersonMarkerRig(
         co2SwapHissTimer -= clampedDt;
         if (co2SwapHissTimer <= 0) {
           co2SwapHissTimer = 0;
-          flashTimer = Math.max(flashTimer, 0.032);
+          flashTimer = Math.max(flashTimer, 0.036);
+          muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+          uFlashSeed.value = Math.random();
         }
       }
 
       if (flashTimer > 0) {
         flashTimer -= clampedDt;
-        const t = Math.max(0, flashTimer / 0.048);
+        const t = Math.max(0, flashTimer / 0.056);
         muzzleFlash.visible = t > 0.001;
-        flashMat.opacity = t * 0.48;
-        muzzleFlash.scale.setScalar(0.85 + (1 - t) * 1.55);
+        uFlashOpacity.value = t * t * 0.56;
+        muzzleFlash.scale.setScalar(0.75 + (1 - t) * 1.45);
       } else if (muzzleFlash.visible) {
         muzzleFlash.visible = false;
-        flashMat.opacity = 0;
+        uFlashOpacity.value = 0;
       }
 
       // Apply exact 2nd-order spring pose (recoil, look sway, landing thump, 15° slide cant, [F] inspect!)

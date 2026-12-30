@@ -122,6 +122,11 @@ export interface MatchHighlight {
   roundNumber?: number;
 }
 
+export interface PlayerMarkerUsage {
+  shots: number;
+  kills: number;
+}
+
 export interface PlayerAnalyticsSummary {
   id: string;
   name: string;
@@ -138,6 +143,7 @@ export interface PlayerAnalyticsSummary {
   assists: number;
   bestStreak: number;
   favoriteMarker: MarkerId | null;
+  markerStats?: Partial<Record<MarkerId, PlayerMarkerUsage>>;
   mvpScore: number;
 }
 
@@ -494,13 +500,30 @@ function computeMvpScore(p: {
   return Math.max(0, Math.round(raw));
 }
 
-function resolveFavoriteMarker(p: InternalPlayerStats): MarkerId | null {
+function buildPlayerMarkerStats(
+  p: InternalPlayerStats,
+): Partial<Record<MarkerId, PlayerMarkerUsage>> | undefined {
+  let stats: Partial<Record<MarkerId, PlayerMarkerUsage>> | undefined;
+  for (let i = 0; i < ALL_MARKER_IDS.length; i++) {
+    const shots = p.shotsByMarker[i];
+    const kills = p.killsByMarker[i];
+    if (shots === 0 && kills === 0) continue;
+    if (!stats) stats = {};
+    stats[ALL_MARKER_IDS[i]] = { shots, kills };
+  }
+  return stats;
+}
+
+function resolveFavoriteMarkerFromCounts(
+  shotsByMarker: Uint32Array,
+  killsByMarker: Uint32Array,
+): MarkerId | null {
   let bestIdx = -1;
   let bestShots = 0;
   let bestKills = 0;
   for (let i = 0; i < ALL_MARKER_IDS.length; i++) {
-    const s = p.shotsByMarker[i];
-    const k = p.killsByMarker[i];
+    const s = shotsByMarker[i];
+    const k = killsByMarker[i];
     if (s === 0 && k === 0) continue;
     if (
       bestIdx === -1 ||
@@ -513,6 +536,10 @@ function resolveFavoriteMarker(p: InternalPlayerStats): MarkerId | null {
     }
   }
   return bestIdx >= 0 ? ALL_MARKER_IDS[bestIdx] : null;
+}
+
+function resolveFavoriteMarker(p: InternalPlayerStats): MarkerId | null {
+  return resolveFavoriteMarkerFromCounts(p.shotsByMarker, p.killsByMarker);
 }
 
 function resolveWinningTeam(
@@ -1317,6 +1344,7 @@ export class MatchAnalyticsCollector {
         bestStreak: p.bestStreak,
         accuracyPct,
       });
+      const markerStats = buildPlayerMarkerStats(p);
       playerSummaries.push({
         id: p.id,
         name: p.name,
@@ -1338,6 +1366,7 @@ export class MatchAnalyticsCollector {
         assists: p.assists,
         bestStreak: p.bestStreak,
         favoriteMarker: resolveFavoriteMarker(p),
+        ...(markerStats ? { markerStats } : {}),
         mvpScore,
       });
     }
@@ -1428,6 +1457,19 @@ export class MatchAnalyticsCollector {
   private enforceByteBudget(summary: MatchSummaryRecord): void {
     let bytes = Buffer.byteLength(JSON.stringify(summary), 'utf8');
     if (bytes < MAX_MATCH_BYTES_BUDGET) return;
+
+    // Strip optional per-marker usage breakdown first before dropping highlights or players
+    let strippedMarkerStats = false;
+    for (let i = 0; i < summary.players.length; i++) {
+      if (summary.players[i].markerStats !== undefined) {
+        delete summary.players[i].markerStats;
+        strippedMarkerStats = true;
+      }
+    }
+    if (strippedMarkerStats) {
+      bytes = Buffer.byteLength(JSON.stringify(summary), 'utf8');
+      if (bytes < MAX_MATCH_BYTES_BUDGET) return;
+    }
 
     while (bytes >= MAX_MATCH_BYTES_BUDGET && summary.highlights.length > 0) {
       summary.highlights.pop();
@@ -1619,5 +1661,306 @@ export function formatDiscordMatchRecap(summary: MatchSummaryRecord): DiscordMat
     highlights: highlightLines,
     footer,
     markdown: mdParts.join('\n'),
+  };
+}
+
+/** Default number of leaderboard entries returned per category. */
+export const DEFAULT_LEADERBOARD_LIMIT = 10;
+
+/** Hard upper bound on leaderboard entries returned per category. */
+export const MAX_LEADERBOARD_LIMIT = 50;
+
+/** Minimum total shots fired required to qualify for `leaders.byAccuracy`. */
+export const MIN_ACCURACY_LEADERBOARD_SHOTS = 20;
+
+export interface ArenaLeaderboardEntry {
+  name: string;
+  matches: number;
+  wins: number;
+  kills: number;
+  deaths: number;
+  captures: number;
+  returns: number;
+  shotsFired: number;
+  directHits: number;
+  accuracyPct: number;
+  mvpScore: number;
+  bestStreak: number;
+  favoriteMarker: MarkerId | null;
+  lastPlayedAtMs: number;
+}
+
+export interface ArenaLeaderboardResponse {
+  ok: true;
+  updatedAtMs: number;
+  totalMatchesAnalyzed: number;
+  mapFilter: string | null;
+  leaders: {
+    byMvp: ArenaLeaderboardEntry[];
+    byCaptures: ArenaLeaderboardEntry[];
+    byKills: ArenaLeaderboardEntry[];
+    byAccuracy: ArenaLeaderboardEntry[]; // min 20 shotsFired!
+  };
+}
+
+export interface ArenaLeaderboardOptions {
+  limit?: number;
+  mapName?: string;
+  includeBots?: boolean;
+  updatedAtMs?: number;
+}
+
+interface InternalLeaderboardAggregate {
+  name: string;
+  matches: number;
+  wins: number;
+  kills: number;
+  deaths: number;
+  captures: number;
+  returns: number;
+  shotsFired: number;
+  directHits: number;
+  mvpScore: number;
+  bestStreak: number;
+  lastPlayedAtMs: number;
+  shotsByMarker: Uint32Array;
+  killsByMarker: Uint32Array;
+  fallbackFavoriteMarker: MarkerId | null;
+  fallbackFavoriteMarkerAtMs: number;
+}
+
+function isKnownMarkerId(value: unknown): value is MarkerId {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(MARKER_INDEX, value)
+  );
+}
+
+function safeNonNegInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : 0;
+}
+
+function safeNonNegNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function compareNamesAsc(a: string, b: string): number {
+  const base = a.localeCompare(b, 'en', { sensitivity: 'base' });
+  return base !== 0 ? base : a.localeCompare(b, 'en');
+}
+
+/**
+ * Aggregates cross-match Arena Leaderboard rankings from persisted or in-memory
+ * `MatchSummaryRecord`s, merging players case-insensitively by display name and
+ * excluding bots unless `options.includeBots === true`.
+ */
+export function computeArenaLeaderboard(
+  records: readonly MatchSummaryRecord[],
+  options?: ArenaLeaderboardOptions,
+): ArenaLeaderboardResponse {
+  const rawLimit = options?.limit;
+  const limit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(MAX_LEADERBOARD_LIMIT, Math.floor(rawLimit)))
+      : DEFAULT_LEADERBOARD_LIMIT;
+
+  const normalizedMap =
+    typeof options?.mapName === 'string' ? options.mapName.trim().toLowerCase() : '';
+  const mapFilter = normalizedMap.length > 0 ? normalizedMap : null;
+  const includeBots = options?.includeBots === true;
+  const updatedAtMs =
+    typeof options?.updatedAtMs === 'number' && Number.isFinite(options.updatedAtMs)
+      ? Math.round(options.updatedAtMs)
+      : Date.now();
+
+  const aggregates = new Map<string, InternalLeaderboardAggregate>();
+  let totalMatchesAnalyzed = 0;
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec || !Array.isArray(rec.players)) continue;
+
+    if (mapFilter !== null) {
+      const recMap = typeof rec.mapName === 'string' ? rec.mapName.trim().toLowerCase() : '';
+      if (recMap !== mapFilter) continue;
+    }
+
+    totalMatchesAnalyzed += 1;
+    const recEndedAtMs =
+      typeof rec.endedAtMs === 'number' && Number.isFinite(rec.endedAtMs)
+        ? Math.round(rec.endedAtMs)
+        : 0;
+    const winningTeam = rec.winningTeam ?? null;
+    const seenInMatch = new Set<string>();
+    const wonInMatch = new Set<string>();
+
+    for (let j = 0; j < rec.players.length; j++) {
+      const p = rec.players[j];
+      if (!p || typeof p.name !== 'string') continue;
+      if (p.isBot === true && !includeBots) continue;
+
+      const trimmedName = p.name.trim();
+      if (!trimmedName) continue;
+      const key = trimmedName.toLowerCase();
+
+      let agg = aggregates.get(key);
+      if (!agg) {
+        agg = {
+          name: trimmedName,
+          matches: 0,
+          wins: 0,
+          kills: 0,
+          deaths: 0,
+          captures: 0,
+          returns: 0,
+          shotsFired: 0,
+          directHits: 0,
+          mvpScore: 0,
+          bestStreak: 0,
+          lastPlayedAtMs: recEndedAtMs,
+          shotsByMarker: new Uint32Array(ALL_MARKER_IDS.length),
+          killsByMarker: new Uint32Array(ALL_MARKER_IDS.length),
+          fallbackFavoriteMarker: null,
+          fallbackFavoriteMarkerAtMs: -Infinity,
+        };
+        aggregates.set(key, agg);
+      } else if (recEndedAtMs > agg.lastPlayedAtMs) {
+        agg.name = trimmedName;
+        agg.lastPlayedAtMs = recEndedAtMs;
+      }
+
+      if (!seenInMatch.has(key)) {
+        seenInMatch.add(key);
+        agg.matches += 1;
+      }
+      if (winningTeam !== null && p.team === winningTeam && !wonInMatch.has(key)) {
+        wonInMatch.add(key);
+        agg.wins += 1;
+      }
+
+      agg.kills += safeNonNegInt(p.kills);
+      agg.deaths += safeNonNegInt(p.deaths);
+      agg.captures += safeNonNegInt(p.captures);
+      agg.returns += safeNonNegInt(p.returns);
+      agg.shotsFired += safeNonNegInt(p.shotsFired);
+      agg.directHits += safeNonNegInt(p.directHits);
+      agg.mvpScore += safeNonNegNumber(p.mvpScore);
+
+      const streak = safeNonNegInt(p.bestStreak);
+      if (streak > agg.bestStreak) {
+        agg.bestStreak = streak;
+      }
+
+      const rawMarkerStats = (p as { markerStats?: unknown }).markerStats;
+      if (rawMarkerStats && typeof rawMarkerStats === 'object' && !Array.isArray(rawMarkerStats)) {
+        const statsObj = rawMarkerStats as Record<
+          string,
+          { shots?: unknown; shotsFired?: unknown; kills?: unknown } | undefined
+        >;
+        for (let m = 0; m < ALL_MARKER_IDS.length; m++) {
+          const mid = ALL_MARKER_IDS[m];
+          if (!Object.prototype.hasOwnProperty.call(statsObj, mid)) continue;
+          const entry = statsObj[mid];
+          if (!entry || typeof entry !== 'object') continue;
+          const shots = safeNonNegInt(entry.shots ?? entry.shotsFired);
+          const kills = safeNonNegInt(entry.kills);
+          if (shots > 0) agg.shotsByMarker[m] += shots;
+          if (kills > 0) agg.killsByMarker[m] += kills;
+        }
+      }
+
+      if (isKnownMarkerId(p.favoriteMarker)) {
+        if (
+          agg.fallbackFavoriteMarker === null ||
+          recEndedAtMs > agg.fallbackFavoriteMarkerAtMs
+        ) {
+          agg.fallbackFavoriteMarker = p.favoriteMarker;
+          agg.fallbackFavoriteMarkerAtMs = recEndedAtMs;
+        }
+      }
+    }
+  }
+
+  const entries: ArenaLeaderboardEntry[] = [];
+  for (const agg of aggregates.values()) {
+    const accuracyPct =
+      agg.shotsFired > 0
+        ? Math.round((Math.min(agg.directHits, agg.shotsFired) / agg.shotsFired) * 1000) / 10
+        : 0;
+    const accumulatedFav = resolveFavoriteMarkerFromCounts(
+      agg.shotsByMarker,
+      agg.killsByMarker,
+    );
+    entries.push({
+      name: agg.name,
+      matches: agg.matches,
+      wins: agg.wins,
+      kills: agg.kills,
+      deaths: agg.deaths,
+      captures: agg.captures,
+      returns: agg.returns,
+      shotsFired: agg.shotsFired,
+      directHits: agg.directHits,
+      accuracyPct,
+      mvpScore: Math.round(agg.mvpScore * 10) / 10,
+      bestStreak: agg.bestStreak,
+      favoriteMarker: accumulatedFav ?? agg.fallbackFavoriteMarker,
+      lastPlayedAtMs: agg.lastPlayedAtMs,
+    });
+  }
+
+  const byMvp = entries
+    .slice()
+    .sort((a, b) => {
+      if (b.mvpScore !== a.mvpScore) return b.mvpScore - a.mvpScore;
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      return compareNamesAsc(a.name, b.name);
+    })
+    .slice(0, limit);
+
+  const byCaptures = entries
+    .slice()
+    .sort((a, b) => {
+      if (b.captures !== a.captures) return b.captures - a.captures;
+      if (b.returns !== a.returns) return b.returns - a.returns;
+      if (b.mvpScore !== a.mvpScore) return b.mvpScore - a.mvpScore;
+      return compareNamesAsc(a.name, b.name);
+    })
+    .slice(0, limit);
+
+  const byKills = entries
+    .slice()
+    .sort((a, b) => {
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      if (b.accuracyPct !== a.accuracyPct) return b.accuracyPct - a.accuracyPct;
+      if (b.mvpScore !== a.mvpScore) return b.mvpScore - a.mvpScore;
+      return compareNamesAsc(a.name, b.name);
+    })
+    .slice(0, limit);
+
+  const byAccuracy = entries
+    .filter((e) => e.shotsFired >= MIN_ACCURACY_LEADERBOARD_SHOTS)
+    .sort((a, b) => {
+      if (b.accuracyPct !== a.accuracyPct) return b.accuracyPct - a.accuracyPct;
+      if (b.directHits !== a.directHits) return b.directHits - a.directHits;
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      return compareNamesAsc(a.name, b.name);
+    })
+    .slice(0, limit);
+
+  return {
+    ok: true,
+    updatedAtMs,
+    totalMatchesAnalyzed,
+    mapFilter,
+    leaders: {
+      byMvp,
+      byCaptures,
+      byKills,
+      byAccuracy,
+    },
   };
 }
