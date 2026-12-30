@@ -139,6 +139,13 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     defaultValue: true,
     description: 'Show top-left WebGPU FPS, frame-time, and draw-call telemetry chip.',
   },
+  {
+    name: 'cl_playtest_hud',
+    type: 'boolean',
+    defaultValue: false,
+    archive: true,
+    description: 'Show compact Q2 coordinates, speed, and physics state strip for playtest video QA (1/0).',
+  },
 
   // Crosshair Customizer
   {

@@ -508,6 +508,24 @@ export const LOOK_PACKS: Readonly<Record<LookPackId, MapLookPack>> = Object.free
 });
 
 /**
+ * Indoor stone fortress refinement for `siegecastle`: preserves `id: 'castle1'` pack contract
+ * while lifting dark indoor stone spawn corridors so silhouettes stay crisp without washing out courtyards.
+ */
+export const SIEGECASTLE_LOOK_PACK: MapLookPack = Object.freeze({
+  ...LOOK_PACKS.castle1,
+  label: 'Siege Fortress (Lifted Stone Corridors)',
+  hemiGroundColor: 0x7a6650,
+  hemiIntensity: 1.28,
+  fillIntensity: 0.88,
+  exposure: 1.14,
+  viewmodelLightIntensity: 2.55,
+  surface: Object.freeze({
+    ...LOOK_PACKS.castle1.surface,
+    dustCrevice: 0.22,
+  }),
+});
+
+/**
  * Resolves a DP2 map name across all Top-12 classic tournament maps & variants
  * (`pbcup`, `castle1`, `blitz`, `airtime`, `propaint1`, `midnight2`, `pbcup_2fort5`,
  * `shazam44`, `italy`, `siegecastle`, `pbcup_renoir`, `carpathian`, plus `shazam33`,
@@ -538,6 +556,10 @@ export function resolveLookPack(mapName: string): MapLookPack {
   // Night stadium & dark-bunker arenas (lifted shadow fill + overhead floodlights)
   if (n.includes('blitz') || n.includes('kaos')) {
     return LOOK_PACKS.blitz;
+  }
+  // Indoor stone fortress siege map (lifted stone corridor ambient bounce & reduced dark crevice crush)
+  if (n.includes('siegecastle')) {
+    return SIEGECASTLE_LOOK_PACK;
   }
   // Mediterranean sandstone / fortress / siege / village / paint-arena maps (lifted arch bounce, zero crushed archways)
   if (

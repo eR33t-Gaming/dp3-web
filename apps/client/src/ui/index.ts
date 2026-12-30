@@ -14,6 +14,7 @@ export * from './spectatorBroadcastHud.js';
 export * from './gamemodeHud.js';
 export * from './combatFeedbackHud.js';
 export * from './reconnectBanner.js';
+export * from './playtestHud.js';
 export {
   DEFAULT_TOUCH_LOOK_SENS_RAD_PER_PX,
   DEFAULT_UI_EXCLUDED_SELECTORS,

@@ -113,6 +113,7 @@ import {
   LobbyMenuController,
   MapBrowserController,
   MobileViewerController,
+  PlaytestHudController,
   ReconnectBannerController,
   ScoreboardHudController,
   ScrimPanelController,
@@ -121,6 +122,7 @@ import {
   buildScrimInviteUrl,
   formatDemoDisplayTitle,
   isWeaponVisualStyle,
+  parsePlaytestQueryParam,
   parseReplayDeepLink,
   parseScrimDeepLink,
   parseSpectateDeepLink,
@@ -128,6 +130,7 @@ import {
   type BroadcastCameraMode,
   type DemoCatalogEntry,
   type MobileViewerMode,
+  type PlaytestMoveState,
   type ScoreboardInput,
   type ScrimDeepLink,
   type TeamSwitchChoice,
@@ -462,6 +465,33 @@ class Dp3WebApp {
   private practiceVfx: PracticeOverlayVfx | null = null;
   private practiceLoadPromise: Promise<void> | null = null;
   private readonly gamemodeHud = new GamemodeHudController();
+  private readonly playtestHud = new PlaytestHudController();
+  private playtestQueryEnabled = false;
+  private readonly playtestSample: {
+    mapName: string;
+    mode: string;
+    x: number;
+    y: number;
+    z: number;
+    speed2d: number;
+    moveState: PlaytestMoveState;
+    marker: string;
+    hand: number;
+    gamma: number;
+    rttMs: number;
+  } = {
+    mapName: 'pbcup',
+    mode: 'ctf',
+    x: 0,
+    y: 0,
+    z: 0,
+    speed2d: 0,
+    moveState: 'GND',
+    marker: 'autococker',
+    hand: 0,
+    gamma: 1,
+    rttMs: 0,
+  };
   private readonly gamemodeVfx: GamemodeVfxController;
   private readonly atmosphere: AtmosphereController;
   private readonly mapSoundscape: MapSoundscapeController;
@@ -918,6 +948,7 @@ class Dp3WebApp {
     this.objectiveHud.mount(this.hudEl);
     this.captureStudio.mount(document.body);
     this.dp2Hud.mount(this.hudEl);
+    this.playtestHud.mount(this.hudEl);
     this.reconnectBanner = new ReconnectBannerController({
       onLeaveMatch: () => {
         this.returnToLobbyFromDisconnect(false);
@@ -1362,6 +1393,13 @@ class Dp3WebApp {
     });
     this.hideLegacyCrosshairLines();
     this.syncSettingsToCvars();
+    const savedPlaytestHud = Boolean(this.dp2Console.cvars.getBoolean('cl_playtest_hud'));
+    if (this.playtestQueryEnabled || savedPlaytestHud) {
+      this.playtestHud.setEnabled(true);
+      if (this.playtestQueryEnabled && !savedPlaytestHud) {
+        this.dp2Console.cvars.set('cl_playtest_hud', true, { silent: true });
+      }
+    }
 
     // Wave 5 Hero #1: Visual Settings -> Controls & Live Crosshair Editor (synced live with ~ console)
     this.controlsPanel = new ControlsPanelController({
@@ -1653,6 +1691,7 @@ class Dp3WebApp {
       this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
       this.pendingPracticeDeepLink = practiceRaw === '1' || practiceRaw === 'true';
       this.pendingSpectateDeepLink = parseSpectateDeepLink(window.location.search);
+      this.playtestQueryEnabled = parsePlaytestQueryParam(window.location.search);
       this.pendingMatchPermalinkId =
         matchRaw &&
         matchRaw !== '.' &&
@@ -3319,6 +3358,10 @@ class Dp3WebApp {
         this.settings.showGraph = show;
         this.frametimeWrap.classList.toggle('hidden', !show);
         saveSettings(this.settings);
+        break;
+      }
+      case 'cl_playtest_hud': {
+        this.playtestHud.setEnabled(Boolean(value));
         break;
       }
       case 'cl_camera_feel': {
@@ -5990,10 +6033,13 @@ class Dp3WebApp {
         this.sound.playGrenadePop(TMP_SPLAT_POS);
       }
       if (sp.hitPlayerId) {
+        const localIsSpectator = !mySnap || Boolean(mySnap.isSpectator) || !mySnap.alive;
         if (sp.hitPlayerId === this.playerId) {
-          this.visor.addSplash(sp.color, sp.hitZone === 'head' ? 1.15 : 0.9);
-          this.lastVisorSplashPerfMs = now;
-          this.fpRig.addPaintSplash?.(sp.color, 0.85);
+          if (!localIsSpectator && !this.isDemoReplaying()) {
+            this.visor.addSplash(sp.color, sp.hitZone === 'head' ? 1.15 : 0.9);
+            this.lastVisorSplashPerfMs = now;
+            this.fpRig.addPaintSplash?.(sp.color, 0.85);
+          }
           if (sp.shooterId && sp.shooterId !== this.playerId) {
             const atk = snap.players.find((p) => p.id === sp.shooterId);
             if (atk) {
@@ -6147,7 +6193,7 @@ class Dp3WebApp {
         this.inputState.onDeath();
         this.combatFeedback.resetStreak();
         this.cameraJuice.resetSprings();
-        if (now - this.lastVisorSplashPerfMs > 140) {
+        if (!isSpecOrObs && !this.isDemoReplaying() && now - this.lastVisorSplashPerfMs > 140) {
           const splashTeam = this.lastAttackerInfo?.team ?? (mySnap.team === 1 ? 2 : 1);
           this.visor.addSplash(getTeamColor(snap.teamColors, splashTeam), 1.05);
           this.lastVisorSplashPerfMs = now;
@@ -7715,6 +7761,9 @@ class Dp3WebApp {
       );
       this.spectatorBroadcastHud.update(null);
     } else if (spectating && this.latestSnap && me) {
+      if (me.isSpectator) {
+        this.visor.clear();
+      }
       const isAutoDir = me.spectateMode === 'auto' || this.broadcastAutoDirector;
       this.syncMobileViewerState('spectate', !isAutoDir && me.spectateMode === 'free');
       this.dp2Console.crosshair.setVisible(!isAutoDir && me.spectateMode !== 'free' && this.chasePov === 'first');
@@ -8216,6 +8265,38 @@ class Dp3WebApp {
     this.combatFeedbackHud.tick(nowPerfMs);
     this.dp2Hud.tickPreRoundBreakFlash(nowPerfMs);
     this.reconnectBanner.tick(nowPerfMs);
+    if (this.playtestHud.isEnabled()) {
+      const ps = this.playtestSample;
+      ps.mapName = formatMapLabel(this.loadedMapName || this.latestSnap?.mapName || 'pbcup');
+      ps.mode = (this.latestSnap?.mode ?? this.selectedMode).toUpperCase();
+      if (spectating) {
+        ps.x = this.lastCameraQ2[0];
+        ps.y = this.lastCameraQ2[1];
+        ps.z = this.lastCameraQ2[2];
+        ps.speed2d = 0;
+        ps.moveState = 'SPEC';
+      } else {
+        ps.x = this.localPmove.origin[0];
+        ps.y = this.localPmove.origin[1];
+        ps.z = this.localPmove.origin[2];
+        ps.speed2d = Math.hypot(this.localPmove.velocity[0], this.localPmove.velocity[1]);
+        ps.moveState =
+          (this.localPmove.waterLevel ?? 0) >= 2
+            ? 'WATER'
+            : this.localPmove.rampSliding
+              ? 'RAMP'
+              : this.localPmove.crouchSliding
+                ? 'SLIDE'
+                : this.localPmove.onGround
+                  ? 'GND'
+                  : 'AIR';
+      }
+      ps.marker = me?.marker ?? 'autococker';
+      ps.hand = this.settings.hand;
+      ps.gamma = this.settings.gamma;
+      ps.rttMs = this.net.rttMs;
+      this.playtestHud.update(ps, nowPerfMs);
+    }
     this.dp2Console.crosshair.renderIfDirty();
     this.updateVoteUi(nowPerfMs);
 
