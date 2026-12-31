@@ -9,12 +9,14 @@ import {
   OP_BINARY_PONG,
   OP_BINARY_SNAPSHOT,
   OP_SERVER_PING,
+  OP_TEAM_VOICE,
   PlayerInputPacket,
   RoomSettings,
   ScrimState,
   ServerMessage,
   SpectateMode,
   TeamId,
+  VOICE_BYTES,
   WorldSnapshot,
   decodeBinarySnapshot,
   decodeServerPing,
@@ -43,6 +45,7 @@ export interface NetListeners {
   onMessage(msg: ServerMessage): void;
   onSnapshot(snap: WorldSnapshot): void;
   onChat?(event: ChatMessageEvent): void;
+  onVoice?(speakerId: string, bytes: Uint8Array): void;
   onReconnecting?(attempt: number, maxAttempts: number, nextRetryMs: number): void;
   onReconnected?(): void;
   onReconnectExhausted?(): void;
@@ -540,6 +543,11 @@ export class Dp3NetClient {
           this.recordSnapArrival(now);
           decodeBinarySnapshot(bytes, this.decodeCtx, this.pooledSnap);
           this.listeners.onSnapshot(this.pooledSnap);
+        } else if (op === OP_TEAM_VOICE && bytes.length === VOICE_BYTES) {
+          const speaker = this.decodeCtx.slotToPlayer.get(bytes[2] | (bytes[3] << 8));
+          if (speaker && !speaker.isBot && !speaker.isSpectator && speaker.team === bytes[1]) {
+            this.listeners.onVoice?.(speaker.id, bytes);
+          }
         } else if (op === OP_BINARY_PONG && bytes.byteLength >= 17) {
           const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
           this.rttMs = Math.max(0, Math.round(now - dv.getFloat64(1, true)));
@@ -560,6 +568,7 @@ export class Dp3NetClient {
         } else if (msg.type === 'server_ping') {
           this.send({ type: 'server_pong', nonce: msg.nonce });
         } else if (msg.type === 'welcome') {
+          this.decodeCtx.slotToPlayer.clear();
           this.binaryActive = Boolean(msg.binaryEnabled);
           this.confirmRecoveredSession();
           this.latestVoteState = null;
@@ -743,6 +752,7 @@ export class Dp3NetClient {
 
   sendBinary(bytes: Uint8Array): void {
     if (this.ws && this.ws.readyState === getWsOpenState()) {
+      if (bytes[0] === OP_TEAM_VOICE && this.ws.bufferedAmount > 2048) return;
       this.ws.send(bytes);
     }
   }

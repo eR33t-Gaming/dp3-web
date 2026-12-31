@@ -36,6 +36,14 @@ export const OP_BINARY_PING = 0x03;
 export const OP_BINARY_PONG = 0x04;
 export const OP_SERVER_PING = 0x05;
 export const OP_CLIENT_PONG = 0x06;
+// Team voice v1. One independently decodable 20 ms mono frame, never part of snapshots.
+// Header: opcode, expected team (drop on switch), server-stamped roster slot (u16 LE).
+export const OP_TEAM_VOICE = 0x07;
+export const VOICE_RATE = 16000;
+export const VOICE_FRAME_MS = 20;
+export const VOICE_SAMPLES = VOICE_RATE * VOICE_FRAME_MS / 1000;
+export const VOICE_HEADER = 4;
+export const VOICE_BYTES = VOICE_HEADER + VOICE_SAMPLES;
 
 export const INPUT_BIT_JUMP = 1;
 export const INPUT_BIT_CROUCH = 2;

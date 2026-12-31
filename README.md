@@ -83,12 +83,23 @@ All binds, mouse sensitivity, Invert Mouse (`m_invert` / `m_pitch`), Toggle Crou
 | `J` / `B` / `N` | Drop flag / Drop marker / Swap CO₂ tank |
 | `K` / `L` | Solo Practice: Save / Load jump checkpoint |
 | `Y` / `U` | All chat / Team chat |
+| `V` (hold) | Team voice in multiplayer. While spectating, tap to switch camera view. |
 | `Tab` | Live scoreboard (`Humans / Bots / Ping / Mode`) |
 | `M` / `Esc` | Lobby / Map Vault / Armory / Scrims / Demo Theater |
 | `~` | Developer console for settings and key bindings |
 | `F2` / `F3` / `F4` | Cycle Quality Preset / Toggle GTAO / Toggle Native-Hz Frametime Graph |
 | `F5` / `F6` | Vote Yes / Vote No |
 | `F8` / `F9` / `F10` | Record Clip / Screenshot / Toggle Clean HUD |
+
+### Team voice
+
+Hold **V** to talk. Allow microphone access when prompted and look for **TEAM · You**. If the browser takes focus for permission, return to the match and hold the key again. Releasing the key, leaving gameplay, changing teams or losing focus closes the microphone. Joining a match never opens it.
+
+- **Settings → Display & Audio** has push-to-talk, listen-only and off modes, incoming volume and mute buttons for individual teammates.
+- **Settings → Controls & Crosshair** lets you rebind Team Voice to a key or mouse button. The console equivalent is `bind v +voicerecord`.
+- Only teammates in the same live match can hear you. Voice pauses while spectating, watching a demo or playing solo. The server relays audio over the match connection and keeps it out of snapshots, demos and match history.
+
+Use HTTPS or localhost with a browser that supports microphone input and AudioWorklet. See [deployment checks](deploy/DEPLOY-PLAY-ER33T.md) for the microphone policy.
 
 ---
 

@@ -44,6 +44,7 @@
           <span id="speed-val" class="speed-val">0</span><span class="speed-unit">u/s</span>
           <span id="speed-tag" class="speed-tag hidden"></span>
         </div>
+        <div id="team-voice-live" class="hud-chip hidden" role="status"></div>
       </div>
 
       <div class="hud-top-center">
@@ -132,6 +133,7 @@
       <div class="hud-bottom-left">
         <div class="controls-hint">
           <span><kbd data-hud-bind="messagemode|messagemode2">Y/U</kbd> Chat</span>
+          <span id="voice-hint" class="hidden"><kbd data-hud-bind="+voicerecord">V</kbd> Hold to talk</span>
           <span><kbd data-hud-bind="toggle cl_showfps">F4</kbd> Stats</span>
           <span><kbd data-hud-bind="+scores">Tab</kbd> Board</span>
           <span><kbd data-hud-bind="togglemenu">M</kbd> Menu</span>
@@ -652,6 +654,28 @@
                     </select>
                   </div>
                 </div>
+              </div>
+
+              <div class="wave6-env-card voice-settings">
+                <div class="wave6-env-grid">
+                  <div>
+                    <label class="field-label" for="voice-mode">Team voice</label>
+                    <select id="voice-mode" class="select-input compact-select">
+                      <option value="ptt">Push to talk</option>
+                      <option value="listen">Listen only</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </div>
+                  <div class="slider-field">
+                    <div class="slider-head">
+                      <label for="voice-volume">Voice volume</label>
+                      <span id="voice-level" class="slider-val">100%</span>
+                    </div>
+                    <input id="voice-volume" class="range-input" type="range" min="0" max="100" step="5" value="100" />
+                  </div>
+                </div>
+                <div id="voice-help" class="hint-inline"></div>
+                <div id="voice-teammates"></div>
               </div>
 
               <div class="wave6-env-card">

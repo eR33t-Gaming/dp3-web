@@ -59,6 +59,7 @@ import {
   type PaintballStepParams,
 } from '@dp3/sim';
 import { FootstepSurface, SoundEngine } from './audio/soundEngine.js';
+import { TeamVoice } from './ui/teamVoice.js';
 import {
   MapSoundscapeController,
   extractTargetSpeakersFromEntities,
@@ -402,6 +403,7 @@ class Dp3WebApp {
   private readonly mapBrowser: MapBrowserController;
   private readonly scrimPanel: ScrimPanelController;
   private readonly chatHud: ChatHudController;
+  private readonly voice: TeamVoice;
   private readonly scoreboardHud: ScoreboardHudController;
   private readonly dp2Hud = new Dp2HudWidgets();
   private readonly reconnectBanner: ReconnectBannerController;
@@ -1237,6 +1239,7 @@ class Dp3WebApp {
         this.net.cancelReconnect();
         this.reconnectBanner.hide();
         this.net.leaveRoom();
+        this.voice.reset();
         this.loadingBarrier.cancelActive();
         this.joinedRoomId = null;
         this.playerId = null;
@@ -1422,6 +1425,8 @@ class Dp3WebApp {
     this.dp2Hud.syncKeyHints(this.hudEl, this.dp2Console.keybinds);
     this.dp2Console.keybinds.onChange(() => {
       this.dp2Hud.syncKeyHints(this.hudEl, this.dp2Console.keybinds);
+      this.voice.release();
+      this.voice.syncMode();
       this.syncPracticeHudKeyLabels();
     });
 
@@ -1464,6 +1469,7 @@ class Dp3WebApp {
         void this.refreshLobbyMeta();
       },
       onClose: () => {
+        this.voice.reset();
         const hadRoom = Boolean(this.joinedRoomId);
         const awaitingScrim = Boolean(this.lastSession?.scrimSlug && this.lobbyInvite.scrimSlug);
         const shouldAutoRejoin =
@@ -1516,11 +1522,13 @@ class Dp3WebApp {
           this.statusLine.textContent = 'Connection Lost · Click Play Now to reconnect.';
         }
       },
+      onVoice: (speaker, bytes) => this.voice.receive(speaker, bytes),
       onChat: (event) => {
         this.chatHud.pushProtocolMessage(event);
       },
       onMessage: (msg) => {
         if (msg.type === 'welcome') {
+          this.voice.reset(msg.teamVoiceVersion === 1 && msg.binaryEnabled ? msg.playerId : undefined);
           const prevMapName = this.loadedMapName;
           const prevRoomMode = this.activeRoomMode;
           this.playerId = msg.playerId;
@@ -1636,6 +1644,7 @@ class Dp3WebApp {
             modeLabel: this.selectedMode.toUpperCase(),
           });
         } else if (msg.type === 'meta') {
+          this.voice.setRoster(msg.roster);
           this.rooms = msg.rooms;
           if (isGameMode(msg.mode)) {
             const modeChangedOnServer = msg.mode !== this.activeRoomMode;
@@ -1702,6 +1711,8 @@ class Dp3WebApp {
         this.onSnapshot(snap);
       },
     });
+    this.voice = new TeamVoice(this.settings, this.net, () => this.sound.getVoiceOutput(),
+      message => this.showStudioToast(message, 3500));
   }
 
   private parseInviteParams(): void {
@@ -1811,6 +1822,7 @@ class Dp3WebApp {
   }
 
   private returnToLobbyFromDisconnect(showExhaustedToast = false): void {
+    this.voice.reset();
     this.userDisconnected = true;
     this.pendingAutoRejoin = false;
     this.lastSession = null;
@@ -1856,6 +1868,7 @@ class Dp3WebApp {
   }
 
   private disposeWave6Subsystems(): void {
+    this.voice.reset();
     this.net.disconnect();
     this.reconnectBanner.dispose();
     this.contactShadows.dispose();
@@ -1992,6 +2005,7 @@ class Dp3WebApp {
         const studio = createDemoStudio(
           {
             onReplayStart: (header) => {
+              this.voice.setTeam(undefined);
               demoAudio.reset();
               this.reconnectBanner.hide();
               this.sendNeutralSuspendInput();
@@ -2305,6 +2319,7 @@ class Dp3WebApp {
       this.lastSession = null;
       this.pendingAutoRejoin = false;
       this.net.leaveRoom();
+      this.voice.reset();
       this.joinedRoomId = null;
       this.activeScrimState = null;
       this.scrimPanel.update(null);
@@ -2623,6 +2638,9 @@ class Dp3WebApp {
    * suspending live gameplay input (menu, Armory, Replay, chat, console, pointer unlock, blur).
    */
   private sendNeutralSuspendInput(): void {
+    this.voice.release();
+    // A delayed relock after closing chat must not steal the cursor from the pause menu.
+    this.pointerLockGuard.clearPending();
     this.keys.clear();
     this.pressedQ2Keys.clear();
     this.inputState.resetAll();
@@ -5208,6 +5226,15 @@ class Dp3WebApp {
           this.handleConsoleDropGear(kind);
           handled = true;
         }
+      } else if (cmd === '+voicerecord') {
+        // A wheel event has no corresponding release. Only enter from a held key/button.
+        if (inPlayCanvas && this.joinedRoomId && !this.isCurrentlySpectating() &&
+            !this.isDemoReplaying() && !this.practiceActive && !repeat &&
+            ev?.isTrusted && !document.hidden && (ev.type === 'keydown' || ev.type === 'mousedown')) {
+          ev.preventDefault();
+          this.voice.press();
+        }
+        handled = true;
       } else if (cmd === 'messagemode' || cmd === 'messagemode2') {
         if (!repeat && inPlayCanvas && this.joinedRoomId) {
           ev?.preventDefault?.();
@@ -5311,6 +5338,8 @@ class Dp3WebApp {
         this.hideGrenadeCookHud();
         const cookMs = heldMs < 90 ? 0 : clampNum(Math.round(heldMs), 0, GRENADE_MAX_COOK_MS);
         this.inputState.latch('grenade', cookMs);
+      } else if (cmd === '+voicerecord') {
+        this.voice.release();
       } else if (cmd === '+scores' && !kb.isCommandActive('+scores', this.pressedQ2Keys)) {
         this.scoreboardHud.setVisible(false);
       }
@@ -5321,8 +5350,8 @@ class Dp3WebApp {
     document.addEventListener('pointerlockchange', () => {
       this.pointerLocked = document.pointerLockElement === this.canvas;
       this.pointerLockGuard.notifyLockChange(this.pointerLocked, performance.now());
-      // A fast server can reject the join before the browser grants the click's lock.
-      if (this.pointerLocked && !this.lobbyEl.classList.contains('hidden') && !this.isInPlayableSession()) {
+      // The menu may reopen before the browser grants an in-flight lock.
+      if (this.pointerLocked && !this.lobbyEl.classList.contains('hidden')) {
         document.exitPointerLock?.();
         return;
       }
@@ -6091,6 +6120,8 @@ class Dp3WebApp {
       }
     }
 
+    this.voice.setTeam(this.joinedRoomId && !snap.matchOver && !this.isLocalSpectating(snap, mySnap)
+      ? mySnap?.team : undefined);
     if (mySnap && this.lastSession && this.joinedRoomId && this.lastSession.roomId === this.joinedRoomId &&
         Boolean(this.lastSession.spectate) !== Boolean(mySnap.isSpectator)) {
       this.lastSession.spectate = Boolean(mySnap.isSpectator);

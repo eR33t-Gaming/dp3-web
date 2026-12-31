@@ -76,6 +76,8 @@ export interface UserSettings {
   toggleCrouch: boolean;
   fov: number;
   volume: number;
+  voiceMode: 'ptt' | 'listen' | 'off';
+  voiceVolume: number;
   preset: QualityPreset;
   showGraph: boolean;
   dynamicCrosshair: boolean;
@@ -270,6 +272,8 @@ export function createDefaultSettings(random: () => number = Math.random): UserS
     toggleCrouch: false,
     fov: 98,
     volume: 0.85,
+    voiceMode: 'ptt',
+    voiceVolume: 1,
     preset: 'esports',
     showGraph: DEFAULT_SHOW_FRAMETIME_GRAPH,
     dynamicCrosshair: false,
@@ -406,6 +410,11 @@ export function loadSettings(
         typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
           ? clampNum(parsed.volume, 0, 1)
           : defaults.volume,
+      voiceMode: parsed.voiceMode === 'listen' || parsed.voiceMode === 'off' ? parsed.voiceMode : defaults.voiceMode,
+      voiceVolume:
+        typeof parsed.voiceVolume === 'number' && Number.isFinite(parsed.voiceVolume)
+          ? clampNum(parsed.voiceVolume, 0, 1)
+          : defaults.voiceVolume,
       preset,
       showGraph: typeof parsed.showGraph === 'boolean' ? parsed.showGraph : defaults.showGraph,
       dynamicCrosshair:
@@ -589,6 +598,18 @@ export class SettingsStore {
       const v = clampNum(partial.volume, 0, 1);
       if (v !== next.volume) {
         next.volume = v;
+        changed = true;
+      }
+    }
+    if ((partial.voiceMode === 'ptt' || partial.voiceMode === 'listen' || partial.voiceMode === 'off') &&
+        partial.voiceMode !== next.voiceMode) {
+      next.voiceMode = partial.voiceMode;
+      changed = true;
+    }
+    if (typeof partial.voiceVolume === 'number' && Number.isFinite(partial.voiceVolume)) {
+      const v = clampNum(partial.voiceVolume, 0, 1);
+      if (v !== next.voiceVolume) {
+        next.voiceVolume = v;
         changed = true;
       }
     }

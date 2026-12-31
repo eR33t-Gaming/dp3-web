@@ -464,6 +464,7 @@ export type ClientMessage =
       spectate?: boolean;
     }
   | { type: 'leave_room' }
+  | { type: 'voice_listen'; enabled: boolean }
   | { type: 'input'; input: PlayerInputPacket }
   | { type: 'switch_marker'; marker: MarkerId }
   | { type: 'switch_team' }
@@ -527,6 +528,7 @@ export type ServerMessage =
       mapSource: 'bsp' | 'builtin';
       tickRate: number;
       binaryEnabled?: boolean;
+      teamVoiceVersion?: 1;
       settings: RoomSettings;
       maps: MapCatalogEntry[];
       rooms: RoomSummary[];

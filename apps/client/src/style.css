@@ -1720,6 +1720,12 @@ body.hud-clean-mode #dp3-chat-hud {
   margin-top: 0;
 }
 
+.voice-settings .wave6-env-grid { align-items: center; }
+#voice-help { color: var(--muted); font-size: 13px; line-height: 1.4; }
+#voice-teammates:empty { display: none; }
+#voice-teammates { display: flex; flex-wrap: wrap; gap: 6px; }
+#voice-teammates button[aria-pressed="true"] { color: #ffb48a; border-color: currentColor; }
+
 .hand-inline-field {
   display: inline-flex;
   align-items: center;

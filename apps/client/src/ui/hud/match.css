@@ -136,6 +136,28 @@
 .hud-top-right { top: var(--safe-y); }
 .hud-chip, .frametime-wrap { background: var(--plate); }
 .hud-chip { font-size: clamp(11px, .69vw, 15px); }
+#team-voice-live {
+  max-width: min(28vw, 28em);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: white;
+  border-left: 3px solid #64cfff;
+  font: 700 clamp(13px, .85vw, 18px)/1.35 var(--readout);
+}
+#team-voice-live.transmitting { border-color: var(--accent); color: var(--accent); }
+#team-voice-live::before {
+  content: '';
+  display: inline-block;
+  margin-right: .55em;
+  width: 14px;
+  height: 13px;
+  vertical-align: -.1em;
+  --bar: linear-gradient(currentColor, currentColor);
+  background: var(--bar) left center / 2px 5px, var(--bar) 4px center / 2px 13px,
+              var(--bar) 8px center / 2px 9px, var(--bar) right center / 2px 5px;
+  background-repeat: no-repeat;
+}
 .hud-top-left:has(#frametime-wrap.hidden) :is(#map-chip, #perf-chip),
 .dp3-watching :is(.hud-bottom-right, .hud-bottom-left, #speed-chip),
 .dp3-watching #room-chip { display: none; }

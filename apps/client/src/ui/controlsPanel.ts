@@ -125,6 +125,7 @@ export const CONTROL_ACTIONS: readonly ControlActionDef[] = Object.freeze([
   Object.freeze({ id: 'scores', label: 'Scoreboard (Hold)', command: '+scores', group: 'hud' }),
   Object.freeze({ id: 'chat_all', label: 'All Chat', command: 'messagemode', group: 'hud' }),
   Object.freeze({ id: 'chat_team', label: 'Team Chat', command: 'messagemode2', group: 'hud' }),
+  Object.freeze({ id: 'voice', label: 'Team Voice (Hold)', command: '+voicerecord', group: 'hud' }),
   Object.freeze({
     id: 'practice_save',
     label: 'Save Checkpoint',
@@ -1421,6 +1422,10 @@ export class ControlsPanelController {
   /** Processes a captured browser `WheelEvent.deltaY` (`>0` -> `mwheeldown`, `<0` -> `mwheelup`). */
   handleCapturedWheel(deltaY: number): BindActionSlotResult | null {
     if (!this.activeCapture || !Number.isFinite(deltaY) || deltaY === 0) return null;
+    if (this.activeCapture.command === '+voicerecord') {
+      this.setNotice('Choose a key or mouse button you can hold to talk.', 'warn');
+      return null;
+    }
     return this.commitCapturedQ2Key(deltaY > 0 ? 'mwheeldown' : 'mwheelup');
   }
 

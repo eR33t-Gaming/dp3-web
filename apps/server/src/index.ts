@@ -10,6 +10,7 @@ import {
   OP_BINARY_INPUT,
   OP_BINARY_PING,
   OP_CLIENT_PONG,
+  OP_TEAM_VOICE,
   PlayerInputPacket,
   SIM_TICK_RATE,
   ServerMessage,
@@ -486,6 +487,8 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
       },
       sendBinary(bytes: Uint8Array) {
         if (!cleanedUp && ws.readyState === WebSocket.OPEN) {
+          // Never add voice to a growing snapshot queue.
+          if (bytes[0] === OP_TEAM_VOICE && ws.bufferedAmount > 8192) return;
           try {
             ws.send(bytes, { binary: true });
           } catch {
@@ -567,6 +570,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
         mapSource: room.world.map.source,
         tickRate: SIM_TICK_RATE,
         binaryEnabled: conn.binary,
+        teamVoiceVersion: 1,
         settings: { ...room.world.settings },
         maps: maps.listCatalog(),
         rooms: summaries,
@@ -651,7 +655,11 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
           const bytes = toUint8Array(raw);
           if (bytes.byteLength < 1) return;
           const op = bytes[0];
-          if (op === OP_BINARY_INPUT && bytes.byteLength >= 20 && currentRoom) {
+          if (op === OP_TEAM_VOICE) {
+            if (currentRoom && manager.rooms.get(currentRoom.id) === currentRoom) {
+              currentRoom.relayVoice(conn, bytes, performance.now());
+            }
+          } else if (op === OP_BINARY_INPUT && bytes.byteLength >= 20 && currentRoom) {
             if (!manager.rooms.has(currentRoom.id)) {
               clearPingTimers();
               currentRoom = null;
@@ -852,6 +860,8 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
               : {}),
             ...(isValidMarkerId(inp.marker) ? { marker: inp.marker } : {}),
           });
+        } else if (msg.type === 'voice_listen') {
+          conn.voiceListening = conn.binary && msg.enabled === true;
         } else if (msg.type === 'chat') {
           if ((msg.scope === 'all' || msg.scope === 'team') && typeof msg.text === 'string') {
             currentRoom.handleChat(playerId, msg.scope, msg.text);

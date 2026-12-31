@@ -121,6 +121,21 @@ curl -sI https://play.er33t.com/assets/pball/../package.json | head -n 1  # Must
 
 ---
 
+### Team voice smoke check
+
+Deploy the client, including `/team-voice-capture.js`, and the server together. Apply the vhost's `microphone=(self)` permission on the HTTPS game page. Check for stricter duplicate headers from a proxy or CDN. Camera access stays disabled.
+
+```bash
+curl -fsSI https://play.er33t.com/ | grep -i permissions-policy
+curl -fsSI https://play.er33t.com/team-voice-capture.js | grep -i content-type
+```
+
+The worklet must return JavaScript. In a private scrim with two consenting testers on the same team, hold **V** in one browser and verify speech and the callsign in the other. Release, mute the sender, switch teams and spectate in turn. Verify that each action stops the audio. Test both directions.
+
+Voice v1 shares `/ws` with gameplay. Each held mic sends 50 independently decodable 324-byte frames per second (16 kHz mono, µ-law), about 16 KB/s per listener before transport overhead. The server checks membership for each frame and drops excess bursts and audio for congested sockets. There is no separate media service. Clients connecting to an older server keep voice disabled.
+
+---
+
 ## 7. AlexAI `!dp3` Discord Bot `/api/rooms` Integration Contract
 
 AlexAI's `!dp3` command polls **`GET https://play.er33t.com/api/rooms`** (timeout `3s`, `Cache-Control: no-store`) to render live drop-in server cards with one-click join links:

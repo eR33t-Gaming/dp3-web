@@ -11,6 +11,7 @@ import {
   GameMode,
   GrenadeEvent,
   MatchWorld,
+  OP_TEAM_VOICE,
   PUBLIC_ROOM_TIME_LIMIT_SEC,
   PUBLIC_SCORE_LIMITS,
   PlayerInputPacket,
@@ -27,6 +28,8 @@ import {
   TeamColorsMap,
   TeamId,
   TeamScoresMap,
+  VOICE_BYTES,
+  VOICE_FRAME_MS,
   WorldSnapshot,
   buildPublicRoomSettings,
   buildScrimRoomSettings,
@@ -162,6 +165,8 @@ export interface GameRoomScrimOptions {
 export interface ClientConnection {
   id: string;
   binary?: boolean;
+  voiceListening?: boolean;
+  nextVoiceAtMs?: number;
   lastSentMetaVersion?: number;
   send(msg: ServerMessage): void;
   sendRawJson?(jsonStr: string): void;
@@ -559,6 +564,7 @@ export class GameRoom {
       this.world.retireOneBot(team);
     }
     conn.lastSentMetaVersion = 0;
+    conn.voiceListening = false;
     this.clients.set(conn.id, conn);
     this.emptySinceMs = null;
     this.world.addPlayer(conn.id, name, false, team);
@@ -598,6 +604,32 @@ export class GameRoom {
   handleInput(playerId: string, input: PlayerInputPacket): void {
     if (this.switchingMap) return;
     this.world.applyHumanInput(playerId, input);
+  }
+
+  /** Voice is transient. Recheck both ends against live server state on every frame. */
+  relayVoice(sender: ClientConnection, bytes: Uint8Array, nowMs: number): void {
+    if (this.switchingMap || this.world.matchOver || !sender.voiceListening ||
+        this.clients.get(sender.id) !== sender || bytes.length !== VOICE_BYTES ||
+        bytes[0] !== OP_TEAM_VOICE) return;
+    const p = this.world.players.get(sender.id);
+    const slot = this.world.playerIdToSlot.get(sender.id);
+    if (!p || slot === undefined || p.isBot || p.isSpectator || p.manualSpectate ||
+        p.spectateMode !== 'none' || bytes[1] !== p.team) return;
+
+    // Allow 100 ms of jitter, then at most one frame per 20 ms. Keep the
+    // budget on the connection so toggling listen or rejoining can't reset it.
+    const next = Math.max(sender.nextVoiceAtMs ?? nowMs, nowMs);
+    if (next >= nowMs + 100) return;
+    sender.nextVoiceAtMs = next + VOICE_FRAME_MS;
+    bytes[2] = slot & 255;
+    bytes[3] = slot >> 8;
+    for (const client of this.clients.values()) {
+      if (client === sender || !client.voiceListening) continue;
+      const peer = this.world.players.get(client.id);
+      if (!peer || peer.isBot || peer.isSpectator || peer.manualSpectate ||
+          peer.spectateMode !== 'none' || peer.team !== p.team) continue;
+      client.sendBinary?.(bytes);
+    }
   }
 
   /**
@@ -851,6 +883,7 @@ export class GameRoom {
     const metaStr = JSON.stringify(metaMsg);
     const scrim = this.getScrimState();
     for (const c of this.clients.values()) {
+      c.voiceListening = false;
       c.send({
         type: 'welcome',
         playerId: c.id,
@@ -859,6 +892,7 @@ export class GameRoom {
         mapSource: this.world.map.source,
         tickRate: SIM_TICK_RATE,
         binaryEnabled: c.binary,
+        teamVoiceVersion: 1,
         settings: { ...this.world.settings },
         maps: catalog,
         rooms: allRooms,

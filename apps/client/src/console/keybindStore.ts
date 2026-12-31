@@ -88,6 +88,7 @@ export const DEFAULT_KEYBINDS: Readonly<Record<string, string>> = Object.freeze(
   // Pure DP2 text chat ([Y] All / [U] Team)
   y: 'messagemode',
   u: 'messagemode2',
+  v: '+voicerecord',
 
   // Scoreboard, menu & drop-down console
   tab: '+scores',
@@ -450,6 +451,7 @@ export interface KeybindStoreOptions {
 
 interface PersistedKeybindsV1 {
   version: 1;
+  voiceBindingKnown?: boolean;
   binds: Record<string, string>;
 }
 
@@ -821,7 +823,7 @@ export class KeybindStore {
       for (const { key, command } of this.listBindings()) {
         binds[key] = command;
       }
-      const payload: PersistedKeybindsV1 = { version: 1, binds };
+      const payload: PersistedKeybindsV1 = { version: 1, binds, voiceBindingKnown: true };
       this.storage.setItem(this.storageKey, JSON.stringify(payload));
       return true;
     } catch {
@@ -853,6 +855,12 @@ export class KeybindStore {
         }
       }
 
+      // Give pre-voice profiles the new default only if V is free. Once saved,
+      // respect intentional unbinds as well as alternate keys.
+      if (this.defaults === DEFAULT_KEYBINDS && !parsed.voiceBindingKnown &&
+          !next.has('v') && next.size > SAFE_DEFAULT_KEYS.length && !Array.from(next.values()).includes('+voicerecord')) {
+        next.set('v', DEFAULT_KEYBINDS.v);
+      }
       this.bindings.clear();
       for (const [k, cmd] of next.entries()) {
         this.bindings.set(k, cmd);

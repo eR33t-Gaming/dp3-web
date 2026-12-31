@@ -99,6 +99,10 @@ export class SoundEngine {
     return this.masterVolume;
   }
 
+  getVoiceOutput(): GainNode | undefined {
+    return this.running?.mixer.master;
+  }
+
   /**
    * Syncs Web Audio 3D listener pose to the player's camera in Three.js meters.
    * Safe to call every frame at 180Hz-360Hz (zero heap allocations, dirty-checked).
