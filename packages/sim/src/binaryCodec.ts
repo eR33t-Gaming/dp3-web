@@ -532,7 +532,8 @@ export function encodeBinarySnapshot(
 
     dv.setUint16(off, Math.min(65535, Math.max(0, p.ammo)), true); off += 2;
     dv.setUint8(off++, Math.min(100, Math.max(0, p.co2Percent)));
-    dv.setUint8(off++, Math.min(255, Math.ceil(Math.max(0, p.respawnMs) / 50)));
+    // 100ms steps (max 25.5s) so the 15s DP2 CTF respawn fits in one byte
+    dv.setUint8(off++, Math.min(255, Math.ceil(Math.max(0, p.respawnMs) / 100)));
     dv.setUint8(off++, Math.min(255, Math.ceil(Math.max(0, p.co2SwappingMs ?? 0) / 50)));
     const sp = p.co2Spares;
     dv.setUint8(off++, clampNibble(sp?.g12 ?? 0) | (clampNibble(sp?.oz7 ?? 0) << 4));
@@ -1083,7 +1084,7 @@ export function decodeBinarySnapshot(
 
     p.ammo = dv.getUint16(off, true); off += 2;
     p.co2Percent = dv.getUint8(off++);
-    p.respawnMs = dv.getUint8(off++) * 50;
+    p.respawnMs = dv.getUint8(off++) * 100;
     p.co2SwappingMs = dv.getUint8(off++) * 50;
     const sp0 = dv.getUint8(off++);
     const sp1 = dv.getUint8(off++);

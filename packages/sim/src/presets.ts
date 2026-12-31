@@ -166,7 +166,7 @@ export interface RulesetConfig {
   pickupProgression: boolean;
   /** Enable cookable DP2 v1.73 directional surface-normal bank-shot paint grenades. */
   cookableBankGrenades: boolean;
-  /** CTF respawn delay in milliseconds. */
+  /** CTF respawn delay in milliseconds (DP2 `elim`; its start-server menu default is 15s). */
   ctfRespawnMs: number;
   /** Elimination round intermission delay in milliseconds. */
   elimIntermissionMs: number;
@@ -183,7 +183,7 @@ export const RULESET_PRESETS: Readonly<Record<RulesetId, Readonly<RulesetConfig>
     co2ChangeDelayMs: 900,
     pickupProgression: true,
     cookableBankGrenades: true,
-    ctfRespawnMs: 2000,
+    ctfRespawnMs: 15_000,
     elimIntermissionMs: 2200,
   }),
   q2_un_nerfed: Object.freeze({
