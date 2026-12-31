@@ -309,7 +309,8 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
         });
-        res.end(JSON.stringify(leaderboard));
+        // Consumers can withhold rankings from older servers that included scrims.
+        res.end(JSON.stringify({ ...leaderboard, publicOnly: true }));
         return;
       }
 

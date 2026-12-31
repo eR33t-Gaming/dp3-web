@@ -50,6 +50,7 @@ import {
 import {
   MAX_PERSISTED_MATCHES,
   MatchHistoryStore,
+  isPublicMatch,
   type MatchHistoryStoreOptions,
 } from './matchStore.js';
 
@@ -1022,7 +1023,7 @@ class SyncedMatchAnalyticsHistory extends MatchAnalyticsHistory {
   }
 
   override push(summary: MatchSummaryRecord): void {
-    super.push(summary);
+    if (isPublicMatch(summary)) super.push(summary);
     if (!this.isInternalSync()) {
       this.onExternalPush(summary);
     }
@@ -1320,6 +1321,8 @@ export class RoomManager {
   }
 
   getTelemetry() {
+    // Public /health and /rooms counts must describe the rooms actually listed.
+    let rooms = 0;
     let activeRooms = 0;
     let humans = 0;
     let bots = 0;
@@ -1327,6 +1330,8 @@ export class RoomManager {
     let activeGrenades = 0;
     let activeSmokeClouds = 0;
     for (const r of this.rooms.values()) {
+      if (r.isScrim) continue;
+      rooms++;
       if (r.humanCount > 0) activeRooms++;
       for (const p of r.world.players.values()) {
         if (p.isBot) bots++;
@@ -1337,7 +1342,7 @@ export class RoomManager {
       activeSmokeClouds += r.world.smokeClouds.length;
     }
     return {
-      rooms: this.rooms.size,
+      rooms,
       activeRooms,
       humans,
       bots,
