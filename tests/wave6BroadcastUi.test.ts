@@ -406,6 +406,33 @@ describe('Wave 6 Phase 1: SpectatorBroadcastHudController (spectatorBroadcastHud
     expect(part4.hotkeySlots.map((p) => p.id)).toEqual(['p1', 'p4', 'p3', 'p5']);
   });
 
+  it('skips duplicate ticks without losing target changes or roster shortcuts on re-entry', () => {
+    const { doc, body } = createFakeDocument();
+    const onJumpToPlayer = vi.fn();
+    const hud = new SpectatorBroadcastHudController({ document: doc, onJumpToPlayer });
+    hud.mount(body as unknown as HTMLElement);
+    const state: BroadcastHudState = {
+      active: true, cameraMode: 'chase_3p', tick: 42,
+      followedPlayerId: 'p1', activeTeamCount: 4, players: buildSamplePlayers(),
+    };
+    expect(hud.update(state)).toBe(true);
+    expect(hud.update(state)).toBe(false);
+    const current = { ...state, followedPlayerId: 'p3' };
+    expect(hud.update(current)).toBe(true);
+    expect(body.querySelector('[data-player-id="p3"]')!.classList.contains('is-followed')).toBe(true);
+    const before = body.querySelector('[data-player-id="p3"]');
+    const players = current.players.map((p) => p.id === 'p3' ? { ...p, ammo: 77 } : p);
+    hud.update({ ...current, players, tick: 43 });
+    expect(body.querySelector('#dp3-sbh-hopper-text')!.textContent).toContain('77/');
+    expect(body.querySelector('[data-player-id="p3"]')).toBe(before);
+    hud.update(null);
+    expect(hud.handleHotkey('Digit2')).toBe(false);
+    hud.update(current);
+    expect(hud.handleHotkey('Digit2')).toBe(true);
+    expect(onJumpToPlayer).toHaveBeenLastCalledWith('p4');
+    hud.destroy();
+  });
+
   it('stays hidden with 0 DOM writes while alive, drives Broadcast controls/rosters/hotkeys & Killcam countdown, and neutralizes XSS', () => {
     // Headless safety
     const headless = new SpectatorBroadcastHudController({ document: null });

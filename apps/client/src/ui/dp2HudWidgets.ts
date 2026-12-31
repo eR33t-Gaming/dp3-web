@@ -1,3 +1,5 @@
+import { HUD_TEAM_COLORS as TEAM_HUD_CSS, updateText } from './hud/presentation.js';
+import type { KeybindStore } from '../console/keybindStore.js';
 import type { TeamColor } from '@dp3/bsp';
 import type {
   Co2BottleSize,
@@ -63,13 +65,6 @@ export type Dp2HudLocalPlayerLike = Pick<PlayerSnapshot, 'team' | 'co2Percent'> 
       'isSpectator' | 'spectateMode' | 'co2Size' | 'co2Spares' | 'noAir' | 'co2SwappingMs'
     >
   >;
-
-const TEAM_HUD_CSS: Record<TeamColor, string> = {
-  red: '#ff4f5e',
-  blue: '#3ea6ff',
-  purple: '#b86bff',
-  yellow: '#ffd24c',
-};
 
 const DEFAULT_TEAM_COLOR_BY_ID: Record<HudTeamId, TeamColor> = {
   1: 'red',
@@ -348,6 +343,7 @@ export class Dp2HudWidgets {
   private teamGroups: Record<HudTeamId, HTMLElement | null> = { 1: null, 2: null, 3: null, 4: null };
   private teamLabels: Record<HudTeamId, HTMLElement | null> = { 1: null, 2: null, 3: null, 4: null };
   private teamScores: Record<HudTeamId, HTMLElement | null> = { 1: null, 2: null, 3: null, 4: null };
+  private teamAlive: Partial<Record<HudTeamId, HTMLElement | null>> = {};
   private matchClockEl: HTMLElement | null = null;
   private aliveCountersEl: HTMLElement | null = null;
   private goggleBadgeEl: HTMLElement | null = null;
@@ -357,6 +353,8 @@ export class Dp2HudWidgets {
   private co2SparesEl: HTMLElement | null = null;
   private co2NoAirEl: HTMLElement | null = null;
   private gearHintEl: HTMLElement | null = null;
+  private gearHint = 'Drop: J Flag · B Marker · N CO₂';
+  private tankKey = 'N';
 
   private readonly clockNow: () => number;
   private readonly breakFlashDurationMs: number;
@@ -395,6 +393,7 @@ export class Dp2HudWidgets {
       this.teamGroups[t] = root.querySelector<HTMLElement>(`#t${t}-group`);
       this.teamLabels[t] = root.querySelector<HTMLElement>(`#t${t}-label`);
       this.teamScores[t] = root.querySelector<HTMLElement>(`#t${t}-score`);
+      this.teamAlive[t] = root.querySelector<HTMLElement>(`#t${t}-alive`);
     }
     this.matchClockEl = root.querySelector<HTMLElement>('#match-clock');
     this.aliveCountersEl = root.querySelector<HTMLElement>('#alive-counters');
@@ -406,6 +405,26 @@ export class Dp2HudWidgets {
     this.co2NoAirEl = root.querySelector<HTMLElement>('#co2-no-air');
     this.gearHintEl = root.querySelector<HTMLElement>('#gear-drop-hint');
     this.resetCaches();
+  }
+
+  /** Resolve labels when bindings change, never in the frame loop. */
+  syncKeyHints(root: HTMLElement, bindings: Pick<KeybindStore, 'getKeysForExactCommand' | 'formatKeyLabel'>): void {
+    const keyFor = (command: string): string => {
+      const key = bindings.getKeysForExactCommand(command)[0];
+      return key ? bindings.formatKeyLabel(key) : '';
+    };
+    root.querySelectorAll<HTMLElement>('[data-hud-bind]').forEach((el) => {
+      const labels = (el.dataset.hudBind ?? '').split('|').map(keyFor).filter(Boolean);
+      updateText(el, labels.join('/') || '—');
+    });
+    this.tankKey = keyFor('emptyco2');
+    const gear = [
+      [keyFor('dropflag'), 'Flag'],
+      [keyFor('dropgun'), 'Marker'],
+      [this.tankKey, 'CO₂'],
+    ].filter(([key]) => key).map(([key, gearName]) => `${key} ${gearName}`);
+    this.gearHint = gear.length ? `Drop: ${gear.join(' · ')}` : '';
+    this.lastCo2Digest = '';
   }
 
   private resetCaches(): void {
@@ -493,6 +512,11 @@ export class Dp2HudWidgets {
     ];
     for (let i = 0; i < entries.length; i++) {
       const [id, col, val] = entries[i];
+      const group = this.teamGroups[id];
+      if (group) {
+        group.dataset.hudTeam = col;
+        group.style.setProperty('--team', TEAM_HUD_CSS[col]);
+      }
       const lbl = this.teamLabels[id];
       const num = this.teamScores[id];
       if (lbl) {
@@ -530,6 +554,7 @@ export class Dp2HudWidgets {
       if (this.lastAliveDigest !== 'hidden') {
         this.lastAliveDigest = 'hidden';
         this.aliveCountersEl.classList.add('hidden');
+        for (const el of Object.values(this.teamAlive)) updateText(el, '');
       }
       return;
     }
@@ -613,42 +638,13 @@ export class Dp2HudWidgets {
     const counts = computeTeamAliveCounts(players, teamColors, activeTeamCount, aliveCounts);
 
     this.aliveCountersEl.classList.remove('hidden');
-    this.aliveCountersEl.textContent = '';
-
-    const frag = document.createDocumentFragment();
-    if (counts.length === 2) {
-      for (let i = 0; i < 2; i++) {
-        if (i === 1) {
-          const vs = document.createElement('span');
-          vs.className = 'alive-vs';
-          vs.textContent = 'v';
-          frag.appendChild(vs);
-        }
-        const pill = document.createElement('span');
-        pill.className = 'alive-pill';
-        pill.style.color = TEAM_HUD_CSS[counts[i].color];
-        pill.textContent = String(counts[i].alive);
-        pill.title = `${counts[i].color.toUpperCase()}: ${counts[i].alive}/${counts[i].total} alive`;
-        frag.appendChild(pill);
-      }
-    } else {
-      for (let i = 0; i < counts.length; i++) {
-        const c = counts[i];
-        const pill = document.createElement('span');
-        pill.className = 'alive-pill four';
-        const dot = document.createElement('span');
-        dot.className = 'alive-dot';
-        dot.style.background = TEAM_HUD_CSS[c.color];
-        const txt = document.createElement('span');
-        txt.textContent = String(c.alive);
-        pill.title = `${c.color.toUpperCase()}: ${c.alive}/${c.total} alive`;
-        pill.appendChild(dot);
-        pill.appendChild(txt);
-        frag.appendChild(pill);
-      }
+    const descriptions: string[] = [];
+    for (const { team, color, alive, total } of counts) {
+      const text = `${alive}/${total} alive`;
+      updateText(this.teamAlive[team] ?? null, text);
+      descriptions.push(`${color.toUpperCase()} ${text}`);
     }
-
-    this.aliveCountersEl.appendChild(frag);
+    this.aliveCountersEl.textContent = descriptions.join(', ');
   }
 
   updateTeamGoggleBadge(teamColor: TeamColor | null): void {
@@ -770,11 +766,13 @@ export class Dp2HudWidgets {
         this.gearHintEl.textContent = 'Swapping fresh CO₂ tank...';
       } else if (state.noAir) {
         this.gearHintEl.textContent =
-          state.spareCount > 0
-            ? 'No Air · Press N to swap spare CO₂'
-            : 'No Air · Pick up CO₂ or press N';
+          !this.tankKey
+            ? 'No Air · Pick up CO₂'
+            : state.spareCount > 0
+              ? `No Air · Press ${this.tankKey} to swap spare CO₂`
+              : `No Air · Pick up CO₂ or press ${this.tankKey}`;
       } else {
-        this.gearHintEl.textContent = 'Drop: J Flag · B Marker · N CO₂';
+        updateText(this.gearHintEl, this.gearHint);
       }
     }
     return state;
@@ -797,6 +795,7 @@ export class Dp2HudWidgets {
     this.setReplayBarActive(false);
     this.goggleBadgeEl?.classList.add('hidden');
     this.aliveCountersEl?.classList.add('hidden');
+    for (const el of Object.values(this.teamAlive)) updateText(el, '');
     this.preRoundEl?.classList.add('hidden');
     this.preRoundEl?.classList.remove('go', 'is-countdown', 'is-break');
     this.co2NoAirEl?.classList.add('hidden');
@@ -809,6 +808,7 @@ export class Dp2HudWidgets {
     this.teamGroups = { 1: null, 2: null, 3: null, 4: null };
     this.teamLabels = { 1: null, 2: null, 3: null, 4: null };
     this.teamScores = { 1: null, 2: null, 3: null, 4: null };
+    this.teamAlive = {};
     this.matchClockEl = null;
     this.aliveCountersEl = null;
     this.goggleBadgeEl = null;

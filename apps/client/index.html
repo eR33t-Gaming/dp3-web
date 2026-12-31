@@ -35,7 +35,7 @@
         <div id="frametime-wrap" class="frametime-wrap hidden">
           <div class="frametime-head">
             <span id="frametime-mode">Balanced</span>
-            <span id="frametime-meta" class="frametime-meta">[F4] Graph</span>
+            <span id="frametime-meta" class="frametime-meta">[<span data-hud-bind="toggle cl_showfps">F4</span>] Graph</span>
           </div>
           <canvas id="frametime-graph" class="frametime-graph" width="248" height="56"></canvas>
         </div>
@@ -55,31 +55,32 @@
           <div id="score-pill" class="score-pill">
             <span id="t1-group" class="team-score-group">
               <span class="team-badge" id="t1-label">Purple</span>
+              <span class="team-alive" id="t1-alive" aria-hidden="true"></span>
               <strong class="score-num" id="t1-score">0</strong>
             </span>
-            <span class="score-divider">·</span>
             <span class="score-center-meta">
               <span class="mode-badge" id="mode-badge">CTF</span>
               <span id="match-clock" class="match-clock">10:00</span>
             </span>
-            <span class="score-divider">·</span>
             <span id="t2-group" class="team-score-group">
-              <strong class="score-num" id="t2-score">0</strong>
               <span class="team-badge" id="t2-label">Blue</span>
+              <span class="team-alive" id="t2-alive" aria-hidden="true"></span>
+              <strong class="score-num" id="t2-score">0</strong>
             </span>
             <span id="t3-group" class="team-score-group hidden">
-              <span class="score-divider">·</span>
               <span class="team-badge" id="t3-label">Yellow</span>
+              <span class="team-alive" id="t3-alive" aria-hidden="true"></span>
               <strong class="score-num" id="t3-score">0</strong>
             </span>
             <span id="t4-group" class="team-score-group hidden">
-              <span class="score-divider">·</span>
               <span class="team-badge" id="t4-label">Red</span>
+              <span class="team-alive" id="t4-alive" aria-hidden="true"></span>
               <strong class="score-num" id="t4-score">0</strong>
             </span>
           </div>
+          <button id="sb-open" type="button" aria-label="Open scoreboard" aria-controls="scoreboard"></button>
         </div>
-        <div id="alive-counters" class="alive-counters hidden" aria-label="Players alive per team"></div>
+        <div id="alive-counters" class="hud-sr-only hidden" aria-label="Players alive per team"></div>
         <div id="preround-countdown" class="preround-countdown hidden" role="status" aria-live="polite"></div>
         <div id="flag-banner" class="flag-banner hidden"></div>
         <div id="announce-banner" class="announce-banner hidden"></div>
@@ -126,16 +127,14 @@
         <div id="elim-timer" class="elim-sub">Respawning...</div>
       </div>
 
-      <div id="spectate-banner" class="spectate-banner hidden" role="status" aria-live="polite">
-        <span id="spectate-mode-pill" class="spectate-mode-pill">3P Chase</span>
-        <span id="spectate-text" class="spectate-text">Spectating</span>
-      </div>
+      <div id="spectate-banner" class="hud-sr-only" role="status" aria-live="polite"></div>
 
       <div class="hud-bottom-left">
         <div class="controls-hint">
-          <kbd>WASD</kbd> Move · <kbd>SPC/RMB</kbd> Jump · <kbd>CTRL</kbd> Slide ·
-          <kbd>1-4</kbd> Marker · <kbd>F</kbd> Inspect · <kbd>G/H</kbd> Gren/Smoke · <kbd>Y/U</kbd> Chat ·
-          <kbd>F2-F4</kbd> GFX · <kbd>F8-F10</kbd> Clip · <kbd>TAB</kbd> Board · <kbd>M</kbd> Menu
+          <span><kbd data-hud-bind="messagemode|messagemode2">Y/U</kbd> Chat</span>
+          <span><kbd data-hud-bind="toggle cl_showfps">F4</kbd> Stats</span>
+          <span><kbd data-hud-bind="+scores">Tab</kbd> Board</span>
+          <span><kbd data-hud-bind="togglemenu">M</kbd> Menu</span>
         </div>
       </div>
 
@@ -159,19 +158,19 @@
               <div id="co2-spares" class="co2-spares" aria-label="Spare CO₂ tanks"></div>
             </div>
             <div class="stat-block">
-              <span class="stat-label">Gren [G]</span>
+              <span class="stat-label">Gren [<span data-hud-bind="+grenade">G</span>]</span>
               <span id="grenade-val" class="stat-value grenade">2</span>
             </div>
             <div class="stat-block" id="smoke-stat">
-              <span class="stat-label">Smoke [H]</span>
+              <span class="stat-label">Smoke [<span data-hud-bind="smoke">H</span>]</span>
               <span id="smoke-val" class="stat-value smoke">1</span>
             </div>
           </div>
           <div class="slot-bar" id="slot-bar">
-            <button type="button" data-marker="autococker" class="slot active">1 Cocker</button>
-            <button type="button" data-marker="automag" class="slot">2 Mag</button>
-            <button type="button" data-marker="carbine" class="slot">3 Carbine</button>
-            <button type="button" data-marker="pgp" class="slot">4 PGP</button>
+            <button type="button" data-marker="autococker" class="slot active"><span data-hud-bind="slot1">1</span> Cocker</button>
+            <button type="button" data-marker="automag" class="slot"><span data-hud-bind="slot2">2</span> Mag</button>
+            <button type="button" data-marker="carbine" class="slot"><span data-hud-bind="slot3">3</span> Carbine</button>
+            <button type="button" data-marker="pgp" class="slot"><span data-hud-bind="slot4">4</span> PGP</button>
           </div>
           <div id="gear-drop-hint" class="gear-drop-hint">Drop: J Flag · B Marker · N CO₂</div>
         </div>
@@ -179,13 +178,20 @@
     </div>
 
     <!-- TAB Scoreboard (2-Team & 4-Team Ready) -->
-    <div id="scoreboard" class="scoreboard hidden">
+    <div id="scoreboard" class="scoreboard hidden" role="region" aria-labelledby="sb-title">
       <div class="sb-header">
         <div>
-          <span class="kicker">eR33t Gaming · DP3: Repainted</span>
+          <div class="sb-brand">
+            <img src="/src/ui/hud/brand-mark.svg" alt="" width="24" height="24" />
+            eR33t Gaming · DP3: Repainted <span id="sb-room"></span>
+          </div>
           <h2 id="sb-title">Arctic Paint (PBCup)</h2>
         </div>
-        <div id="sb-meta" class="sb-meta">Live Match</div>
+        <div class="sb-match">
+          <div id="sb-meta" class="sb-meta"></div>
+          <strong id="sb-clock" class="hidden" aria-label="Time remaining"></strong>
+          <button id="sb-close" type="button" aria-label="Close scoreboard">×</button>
+        </div>
       </div>
       <div id="sb-columns" class="sb-columns">
         <div id="sb-t1-col" class="sb-team">
@@ -205,8 +211,10 @@
           <div id="sb-t4-rows" class="sb-rows"></div>
         </div>
       </div>
-      <div id="sb-spectators" class="sb-spectators hidden"></div>
-      <div id="sb-team-switch-bar" class="team-switch-bar sb-team-switch-bar"></div>
+      <div class="sb-footer">
+        <div id="sb-spectators" class="sb-spectators hidden"></div>
+        <div id="sb-team-switch-bar" class="team-switch-bar sb-team-switch-bar"></div>
+      </div>
     </div>
 
     <!-- Match Intermission Map-Vote & Post-Match Boxscore Overlay -->
@@ -348,23 +356,23 @@
                 </button>
               </div>
 
-              <button type="button" id="play-btn" class="btn-primary btn-play-hero" disabled>Play Now</button>
+              <button type="button" id="play-btn" data-await-renderer disabled class="btn-primary btn-play-hero">Play Now</button>
 
               <div class="play-secondary-row">
                 <div class="play-hero-actions">
                   <button type="button" id="armory-open-bench-btn" class="btn-secondary btn-armory-hero">
                     Armory · 3D Gun Bench
                   </button>
-                  <button type="button" id="solo-practice-btn" class="btn-secondary btn-practice-hero">
+                  <button type="button" id="solo-practice-btn" data-await-renderer disabled class="btn-secondary btn-practice-hero">
                     Solo Practice
                   </button>
                 </div>
-                <button type="button" id="new-room-btn" class="btn-secondary">+ New Room</button>
+                <button type="button" id="new-room-btn" data-await-renderer disabled class="btn-secondary">+ New Room</button>
                 <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">Copy Link</button>
-                <button type="button" id="spectate-btn" class="btn-secondary" disabled>Spectate</button>
+                <button type="button" id="spectate-btn" data-await-renderer disabled class="btn-secondary">Spectate</button>
               </div>
 
-              <div id="status-line" class="status-line">Connecting to live arenas...</div>
+              <div id="status-line" class="status-line" role="status">Starting graphics…</div>
             </div>
 
             <div class="play-rooms-col">

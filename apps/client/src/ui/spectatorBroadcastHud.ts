@@ -5,6 +5,7 @@ import {
   type TeamColorsMap,
   type TeamId,
 } from '@dp3/bsp';
+import { displayPlayerName, HUD_TEAM_COLORS, updateText } from './hud/presentation.js';
 import { MARKER_PROFILES, type HitZone, type MarkerId } from '@dp3/sim';
 
 // ============================================================================
@@ -41,10 +42,7 @@ export const MAX_ROSTER_HOTKEY_SLOTS = 8;
 export const DEFAULT_KILLCAM_DURATION_MS = 3000;
 
 const TEAM_CSS_HEX: Readonly<Record<TeamColor | 'neutral', string>> = Object.freeze({
-  red: '#ff4f5e',
-  blue: '#3ea6ff',
-  yellow: '#ffd24c',
-  purple: '#b86bff',
+  ...HUD_TEAM_COLORS,
   neutral: '#cbd5e1',
 });
 
@@ -66,6 +64,8 @@ export interface BroadcastPlayerInfo {
 }
 
 export interface BroadcastHudState {
+  /** A single network snapshot can be displayed for several high-refresh frames. */
+  readonly tick?: number;
   readonly active: boolean;
   readonly casterClean?: boolean;
   readonly cameraMode: BroadcastCameraMode;
@@ -292,7 +292,8 @@ const BROADCAST_HUD_CSS = `
   inset: 0;
   z-index: 16;
   pointer-events: none;
-  font-family: var(--font-sans, 'Inter', system-ui, -apple-system, sans-serif);
+  font-family: var(--readout, system-ui);
+  font-size: var(--unit, 16px);
   color: var(--text, #eef3f8);
   user-select: none;
 }
@@ -309,7 +310,7 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
 /* 3-Second Instant Killcam Banner */
 #${BROADCAST_HUD_ROOT_ID} .dp3-kc-banner {
   position: fixed;
-  top: 76px;
+  top: max(85px, 6em);
   left: 50%;
   transform: translateX(-50%);
   min-width: 320px;
@@ -405,156 +406,111 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
 /* Bottom-Center Esports Broadcast Control Dock */
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock {
   position: fixed;
-  bottom: 18px;
+  bottom: var(--safe-y, 18px);
   left: 50%;
   transform: translateX(-50%);
-  width: min(690px, calc(100vw - 32px));
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 14px;
-  border-radius: 12px;
-  background: rgba(9, 13, 20, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-top: 2px solid #38bdf8;
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.56);
+  width: min(44em, calc(100vw - 32px));
+  padding: .68em .92em;
+  border-radius: .38em;
+  background: linear-gradient(100deg, #15212afc, #0a0f15f7 58%);
+  border: 1px solid var(--rule, #ffffff21);
+  border-top: .14em solid #38bdf8;
+  box-shadow: 0 4px 20px #0006;
   pointer-events: auto;
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock.dp3-sbh-hidden {
-  display: none;
-}
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock-top {
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock.dp3-sbh-hidden { display: none; }
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock-top,
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-controls,
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-telemetry,
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn-group {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: .85em;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-player-block {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+  display: grid;
+  grid-template-columns: max-content max-content;
+  column-gap: .58em;
+  align-items: baseline;
   min-width: 0;
 }
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-team-badge,
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-cam-pill {
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  padding: 3px 8px;
-  border-radius: 5px;
-  background: rgba(56, 189, 248, 0.16);
-  border: 1px solid rgba(56, 189, 248, 0.5);
-  color: #bae6fd;
-  white-space: nowrap;
-}
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-team-badge {
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.07em;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  white-space: nowrap;
+  font-size: .72em;
+  letter-spacing: .06em;
+  font-weight: 700;
+  color: #bacbdc;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-player-name {
-  font-size: 15px;
-  font-weight: 800;
+  grid-column: 1 / -1;
+  font: 700 1.3em/1.1 var(--display, system-ui);
   color: #f8fafc;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 200px;
+  max-width: 10em;
+}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-player-name.is-bot::after {
+  content: ' BOT';
+  font: 700 .52em var(--readout, system-ui);
+  color: #b8c7d0;
+  letter-spacing: .05em;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-telemetry {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
+  font: 700 .91em var(--readout, system-ui);
+  color: #edf4fc;
+  white-space: nowrap;
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-marker {
-  font-weight: 800;
-  color: #e2e8f0;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-marker { font-family: var(--display, system-ui); }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter-group {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  gap: .24em;
+}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock:not(.has-player) :is(.dp3-sbh-marker, .dp3-sbh-meter-group, .dp3-sbh-cam-pill) {
+  display: none;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter {
-  width: 54px;
-  height: 5px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: #ffffff26;
   overflow: hidden;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter-fill {
-  width: 100%;
+  display: block;
   height: 100%;
   transform-origin: left center;
+  background: var(--accent, #9dff22);
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter-fill.hopper {
-  background: #39d353;
-}
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter-fill.co2 {
-  background: #38bdf8;
-}
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-kdc {
-  color: #cbd5e1;
-  font-weight: 700;
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter-fill.co2 { background: #66c0ff; }
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-kdc { color: #cfdae5; }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding-top: 6px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: .53em;
+  margin-top: .6em;
+  border-top: 1px solid #ffffff1f;
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn-group { gap: .42em; }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn {
   cursor: pointer;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  color: #e2e8f0;
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 5px 9px;
+  white-space: nowrap;
+  border-radius: .32em;
+  border: 1px solid #ffffff26;
+  background: #ffffff0c;
+  color: #f1f5f8;
+  font: 700 .79em var(--readout, system-ui);
+  padding: .43em .65em;
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn:hover {
-  border-color: rgba(56, 189, 248, 0.7);
-  background: rgba(56, 189, 248, 0.16);
-  color: #ffffff;
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-kbd-hint { font-weight: 500; color: #bdcad7; }
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn:hover { background: #ffffff20; }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn.join {
-  border-color: rgba(57, 211, 83, 0.65);
-  background: rgba(57, 211, 83, 0.16);
-  color: #c6ffd3;
+  background: #9dff2217;
+  border-color: #9dff22a8;
+  color: #cbff88;
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn.join:hover {
-  background: rgba(57, 211, 83, 0.28);
-  color: #ffffff;
-}
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn.dp3-sbh-hidden {
-  display: none;
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn.join:hover { background: #9dff223d; }
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn.dp3-sbh-hidden { display: none; }
 
 /* Collapsible Left & Right Broadcast Roster Strips */
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
@@ -566,8 +522,8 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
   position: fixed;
   top: 200px;
-  width: 214px;
-  max-height: calc(100vh - 328px);
+  width: 14.25em;
+  max-height: calc(100dvh - 200px - 8.6em);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -575,10 +531,10 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
   pointer-events: auto;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster.left {
-  left: 14px;
+  left: var(--safe-x, 14px);
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster.right {
-  right: 14px;
+  right: var(--safe-x, 14px);
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster.dp3-sbh-hidden {
   display: none;
@@ -586,60 +542,45 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-team-card {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 6px;
-  border-radius: 8px;
-  background: rgba(9, 13, 20, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  flex: none;
+  overflow: hidden;
+  border-radius: .32em;
+  background: var(--plate, #090e14f0);
+  border: 1px solid #ffffff21;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-team-head {
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 9.5px;
-  font-weight: 800;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  padding: 2px 5px 4px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-weight: 700;
+  font-size: .77em;
+  letter-spacing: .08em;
+  padding: .61em .92em;
+  background: color-mix(in srgb, var(--team) 13%, transparent);
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow {
   cursor: pointer;
-  width: 100%;
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr) auto;
+  grid-template-columns: 1em minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
-  padding: 5px 6px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.03);
-  color: #eef3f8;
+  gap: .56em;
+  padding: .49em .68em;
+  border: 0;
+  border-top: 1px solid #ffffff17;
+  background: transparent;
+  color: #f5f7f8;
   text-align: left;
-  font-family: var(--font-sans, 'Inter', sans-serif);
+  font: 700 .93em/1.28 var(--readout, system-ui);
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow:hover {
-  background: rgba(255, 255, 255, 0.09);
-  border-color: rgba(255, 255, 255, 0.2);
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow:hover { background: #ffffff17; }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow.is-followed {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.65);
+  background: color-mix(in srgb, var(--team) 22%, transparent);
+  box-shadow: inset .2em 0 var(--team);
 }
-#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow.is-tagged {
-  opacity: 0.5;
-}
+#${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow.is-tagged { color: #adb9c5; }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-slot {
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 9.5px;
-  font-weight: 800;
+  font-size: .78em;
   text-align: center;
-  padding: 1px 0;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.08);
   color: #cbd5e1;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-pname {
-  font-size: 11.5px;
-  font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -647,10 +588,10 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-pmeta {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono, 'JetBrains Mono', monospace);
-  font-size: 9.5px;
-  color: #94a3b8;
+  gap: .3em;
+  font-size: .8em;
+  font-weight: 500;
+  color: #c1ccd4;
   white-space: nowrap;
 }
 #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-flag {
@@ -661,6 +602,20 @@ body.${CASTER_CLEAN_BODY_CLASS} #grenade-cook-hud {
   border-color: rgba(56, 189, 248, 0.72);
   background: rgba(56, 189, 248, 0.2);
   color: #ffffff;
+}
+
+@media (min-height: 820px) {
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
+    top: 25vh;
+    max-height: calc(75dvh - 8.6em);
+  }
+}
+@media (max-height: 580px) and (min-width: 901px) and (pointer: fine) {
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
+    top: 89px;
+    max-height: calc(100dvh - 200px);
+    font-size: 12px;
+  }
 }
 
 /* Mobile-First Touch & Safe-Area Broadcast Layout (Pixel 11 Portrait 412x915 & Landscape 915x412) */
@@ -719,7 +674,7 @@ body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawe
   position: fixed;
   left: max(10px, env(safe-area-inset-left));
   right: max(10px, env(safe-area-inset-right));
-  bottom: calc(114px + env(safe-area-inset-bottom));
+  bottom: calc(137px + env(safe-area-inset-bottom));
   max-height: min(44vh, 300px);
   overflow-y: auto;
   display: grid;
@@ -754,98 +709,55 @@ body.${MOBILE_VIEWER_BODY_CLASS} #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow,
   touch-action: manipulation;
 }
 @media (max-width: 900px), (pointer: coarse) {
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-kbd-hint,
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-slot {
-    display: none !important;
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock-top { gap: 6px; }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-telemetry { gap: 7px; font-size: 10.5px; }
+  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-left { flex-wrap: wrap; gap: 5px; }
+}
+/* In landscape use the available width for all four teams, above the camera dock. */
+@media (min-width: 720px) {
+  #hud #${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-roster-drawer {
+    grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+    bottom: calc(137px + env(safe-area-inset-bottom));
+    max-height: min(48dvh, 100dvh - 225px);
   }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock {
-    bottom: max(10px, env(safe-area-inset-bottom));
-    left: max(10px, env(safe-area-inset-left));
-    right: max(10px, env(safe-area-inset-right));
-    transform: none;
-    width: auto;
-    max-width: calc(100vw - 20px);
-    padding: 8px 10px;
-    gap: 6px;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock-top {
-    gap: 6px;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-telemetry {
-    gap: 7px;
-    font-size: 10.5px;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn {
-    min-height: 40px;
-    min-width: 44px;
-    padding: 8px 11px;
-    font-size: 11px;
-    touch-action: manipulation;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-banner {
-    top: max(12px, env(safe-area-inset-top));
-    min-width: 0;
-    width: min(440px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
-    padding: 8px 10px;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-left {
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-kc-skip {
-    min-height: 40px;
-    min-width: 56px;
-    padding: 8px 12px;
-    font-size: 11px;
-    touch-action: manipulation;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
-    position: fixed;
-    left: max(10px, env(safe-area-inset-left));
-    right: max(10px, env(safe-area-inset-right));
-    bottom: calc(114px + env(safe-area-inset-bottom));
-    max-height: min(44vh, 300px);
-    overflow-y: auto;
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-    gap: 8px;
-    padding: 8px;
-    border-radius: 12px;
-    background: rgba(9, 13, 20, 0.95);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.62);
-    pointer-events: auto;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer.dp3-sbh-hidden {
-    display: none;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster {
-    position: static;
-    top: auto;
-    left: auto;
-    right: auto;
-    width: auto;
-    max-height: none;
-    overflow: visible;
-  }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-prow {
-    grid-template-columns: minmax(0, 1fr) auto;
-    min-height: 40px;
-    padding: 8px 9px;
-    touch-action: manipulation;
+  #hud #${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-roster:not(.dp3-sbh-hidden) {
+    display: contents;
   }
 }
-@media (max-height: 480px) and (max-width: 960px), (max-height: 480px) and (pointer: coarse) {
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock {
-    padding: 6px 9px;
-    gap: 4px;
+@media (max-height: 480px) {
+  #${BROADCAST_HUD_ROOT_ID}.dp3-sbh-mobile .dp3-sbh-meter { width: 38px; }
+}
+@media (max-width: 640px) {
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-dock-top {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
   }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-meter {
-    width: 38px;
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-player-block {
+    display: flex;
+    gap: 6px;
+    align-items: center;
   }
-  #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
-    bottom: calc(96px + env(safe-area-inset-bottom));
-    max-height: min(46vh, 210px);
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-player-name {
+    font-size: 16px;
+    max-width: none;
+  }
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-telemetry {
+    font-size: clamp(10px, 3vw, 13px);
+    gap: 5px;
+  }
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-controls {
+    display: grid;
+    grid-template-columns: minmax(40px, auto) minmax(40px, auto) auto 1fr minmax(40px, auto);
+    gap: 3px;
+  }
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn-group { display: contents; }
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-btn {
+    min-width: 0;
+    padding-inline: clamp(4px, 1.6vw, 10px);
+  }
+  #hud #${BROADCAST_HUD_ROOT_ID} .dp3-sbh-roster-drawer {
+    max-height: min(44vh, 300px, 100dvh - 220px);
   }
 }
 `;
@@ -902,6 +814,9 @@ export class SpectatorBroadcastHudController {
   private lastRootVisible: boolean | null = null;
   private lastDockVisible: boolean | null = null;
   private lastKillcamVisible: boolean | null = null;
+  private lastTick?: number;
+  private lastFollowedId: string | null = null;
+  private lastCanJoin = false;
   private lastDockDigest = '';
   private lastRosterDigest = '';
   private lastKillcamDigest = '';
@@ -1124,7 +1039,7 @@ export class SpectatorBroadcastHudController {
     const nextBtn = makeDockButton('dp3-sbh-next-btn', 'Next', '[RMB]');
     this.bindStatic(nextBtn, 'click', () => this.callbacks.onNextPlayer?.());
 
-    const camBtn = makeDockButton('dp3-sbh-cam-btn', 'Cam Mode', '[Space]');
+    const camBtn = makeDockButton('dp3-sbh-cam-btn', 'Camera', '[Space]');
     this.bindStatic(camBtn, 'click', () => {
       const next = getNextBroadcastCameraMode(this.currentCameraMode);
       this.callbacks.onCycleCameraMode?.(next);
@@ -1277,6 +1192,7 @@ export class SpectatorBroadcastHudController {
     const wantVisible = this.broadcastActive || this.killcamActive;
     if (this.rootEl && this.lastRootVisible !== wantVisible) {
       this.lastRootVisible = wantVisible;
+      this.doc?.body?.classList.toggle('dp3-watching', wantVisible);
       this.rootEl.classList.toggle('dp3-sbh-hidden', !wantVisible);
     }
     const wantDock = this.broadcastActive && !this.killcamActive;
@@ -1404,6 +1320,10 @@ export class SpectatorBroadcastHudController {
         return false; // 0 DOM writes while hidden!
       }
       this.broadcastActive = false;
+      this.lastTick = undefined;
+      this.lastRosterDigest = '';
+      this.lastDockDigest = '';
+      updateText(this.doc?.getElementById('spectate-banner') ?? null, '');
       this.setCasterClean(false);
       this.syncRootVisibility();
       return true;
@@ -1411,16 +1331,26 @@ export class SpectatorBroadcastHudController {
 
     const s = state!;
     this.broadcastActive = true;
+    const previousCamera = this.currentCameraMode;
     this.currentCameraMode = isBroadcastCameraMode(s.cameraMode) ? s.cameraMode : 'chase_3p';
     if (s.casterClean !== undefined) {
       this.setCasterClean(s.casterClean);
     }
     if (s.rostersCollapsed !== undefined && s.rostersCollapsed !== this.rostersCollapsed) {
       this.rostersCollapsed = s.rostersCollapsed;
+      this.syncRosterStripVisibility();
     }
 
     const wasDockVisible = this.lastDockVisible;
     this.syncRootVisibility();
+
+    const canJoin = s.canJoinMatch !== false;
+    if (s.tick !== undefined && s.tick === this.lastTick &&
+        previousCamera === this.currentCameraMode && this.lastFollowedId === s.followedPlayerId &&
+        this.lastCanJoin === canJoin && wasDockVisible === this.lastDockVisible) return false;
+    this.lastTick = s.tick;
+    this.lastFollowedId = s.followedPlayerId;
+    this.lastCanJoin = canJoin;
 
     const followed = s.followedPlayerId
       ? s.players.find((p) => p.id === s.followedPlayerId) ?? null
@@ -1430,9 +1360,9 @@ export class SpectatorBroadcastHudController {
     const teamColor = followed ? resolveBroadcastTeamColor(followed.team, s.teamColors) : 'neutral';
     const teamHex = resolveBroadcastTeamHex(teamColor);
     const playerLabel =
-      followed?.name ??
+      followed ? displayPlayerName(followed.name, followed.isBot) :
       (this.currentCameraMode === 'free'
-        ? 'Free Cam'
+        ? 'Free flight'
         : this.currentCameraMode === 'auto_director'
           ? 'Action Director'
           : 'Spectator');
@@ -1440,12 +1370,20 @@ export class SpectatorBroadcastHudController {
     const ammo = followed ? Math.max(0, Math.round(followed.ammo)) : 0;
     const hopperMax = followed ? Math.max(1, Math.round(followed.hopperMax)) : 200;
     const co2Pct = followed ? clamp(Math.round(followed.co2Percent), 0, 100) : 0;
+    // Test the unsorted input first. Ammo, aim and movement never re-sort rosters.
+    let alive = 0;
+    const colors = s.teamColors ?? DEFAULT_TEAM_COLORS;
+    let rosterDigest = `${s.followedPlayerId ?? ''}|${s.activeTeamCount}|${colors[1]}:${colors[2]}:${colors[3]}:${colors[4]}|`;
+    for (const p of s.players) {
+      if (p.isSpectator || !p.team) continue;
+      if (p.alive) alive++;
+      rosterDigest += `${p.id}:${p.team}:${p.name}:${p.isBot ? 1 : 0}:${p.alive ? 1 : 0}:${p.kills}:${p.marker}:${p.carryingFlagId ? 1 : 0}|`;
+    }
     const kdcText = followed
       ? `${followed.kills}K · ${followed.deaths}D · ${followed.captures}C`
-      : `${s.players.filter((p) => !p.isSpectator && p.alive).length} ALIVE`;
-    const canJoin = s.canJoinMatch !== false;
+      : `${alive} ALIVE`;
 
-    const dockDigest = `${camLabel}|${teamColor}|${playerLabel}|${markerLabel}|${ammo}/${hopperMax}|${co2Pct}|${kdcText}|${canJoin ? 1 : 0}|${this.rostersCollapsed ? 1 : 0}`;
+    const dockDigest = `${followed?.isBot ? 1 : 0}|${camLabel}|${teamColor}|${playerLabel}|${markerLabel}|${ammo}/${hopperMax}|${co2Pct}|${kdcText}|${canJoin ? 1 : 0}|${this.rostersCollapsed ? 1 : 0}`;
     let mutated = wasDockVisible !== this.lastDockVisible;
 
     if (dockDigest !== this.lastDockDigest) {
@@ -1453,57 +1391,37 @@ export class SpectatorBroadcastHudController {
       mutated = true;
       if (this.dockEl) {
         this.dockEl.style.borderTopColor = teamHex;
+        this.dockEl.classList.toggle('has-player', !!followed);
       }
-      if (this.camPillEl) this.camPillEl.textContent = camLabel;
+      updateText(this.camPillEl, camLabel);
       if (this.teamBadgeEl) {
-        this.teamBadgeEl.textContent = teamColor === 'neutral' ? 'Live' : teamColor.toUpperCase();
+        updateText(this.teamBadgeEl, teamColor === 'neutral' ? 'Live' : teamColor.toUpperCase());
         this.teamBadgeEl.style.color = teamHex;
         this.teamBadgeEl.style.borderColor = teamHex;
       }
-      if (this.playerNameEl) this.playerNameEl.textContent = playerLabel;
-      if (this.markerEl) this.markerEl.textContent = markerLabel;
-      if (this.hopperTextEl) {
-        this.hopperTextEl.textContent = followed ? `HOP ${ammo}/${hopperMax}` : 'HOP —';
-      }
+      updateText(this.playerNameEl, playerLabel);
+      this.playerNameEl?.classList.toggle('is-bot', !!followed?.isBot);
+      updateText(this.doc?.getElementById('spectate-banner') ?? null, `${camLabel} · ${playerLabel}`);
+      updateText(this.markerEl, markerLabel);
+      updateText(this.hopperTextEl, followed ? `HOP ${ammo}/${hopperMax}` : 'HOP —');
       if (this.hopperFillEl) {
         const hopFrac = followed ? clamp(ammo / hopperMax, 0, 1) : 0;
         this.hopperFillEl.style.transform = `scaleX(${hopFrac.toFixed(3)})`;
       }
-      if (this.co2TextEl) {
-        this.co2TextEl.textContent = followed ? `CO₂ ${co2Pct}%` : 'CO₂ —';
-      }
+      updateText(this.co2TextEl, followed ? `CO₂ ${co2Pct}%` : 'CO₂ —');
       if (this.co2FillEl) {
         const co2Frac = followed ? co2Pct / 100 : 0;
         this.co2FillEl.style.transform = `scaleX(${co2Frac.toFixed(3)})`;
       }
-      if (this.kdcEl) this.kdcEl.textContent = kdcText;
+      updateText(this.kdcEl, kdcText);
       if (this.joinBtnEl) {
         this.joinBtnEl.classList.toggle('dp3-sbh-hidden', !canJoin);
       }
-      this.syncRosterStripVisibility();
     }
 
-    // Partition & dirty-check left/right team rosters
-    const rosters = partitionBroadcastRosters(s.players, s.activeTeamCount, s.teamColors);
-    this.hotkeyPlayerIds = rosters.hotkeySlots.map((p) => p.id);
-
-    let rosterDigest = `${s.followedPlayerId ?? ''}|`;
-    const appendGroupDigest = (groups: readonly BroadcastRosterTeamGroup[]) => {
-      for (let g = 0; g < groups.length; g++) {
-        const grp = groups[g];
-        rosterDigest += `T${grp.team}:${grp.color}[`;
-        for (let i = 0; i < grp.players.length; i++) {
-          const p = grp.players[i];
-          rosterDigest += `${p.id}:${p.name}:${p.alive ? 1 : 0}:${p.marker}:${p.carryingFlagId ? 1 : 0},`;
-        }
-        rosterDigest += ']|';
-      }
-    };
-    appendGroupDigest(rosters.leftTeams);
-    rosterDigest += '/';
-    appendGroupDigest(rosters.rightTeams);
-
     if (rosterDigest !== this.lastRosterDigest) {
+      const rosters = partitionBroadcastRosters(s.players, s.activeTeamCount, s.teamColors);
+      this.hotkeyPlayerIds = rosters.hotkeySlots.map((p) => p.id);
       this.lastRosterDigest = rosterDigest;
       mutated = true;
       this.renderRostersDom(rosters, s.followedPlayerId);
@@ -1534,13 +1452,14 @@ export class SpectatorBroadcastHudController {
         const card = this.doc!.createElement('div');
         card.className = 'dp3-sbh-team-card';
         card.style.borderLeftColor = grp.hex;
+        card.style.setProperty?.('--team', grp.hex);
         card.style.borderLeftWidth = '2px';
 
         const head = this.doc!.createElement('div');
         head.className = 'dp3-sbh-team-head';
         head.style.color = grp.hex;
-        const aliveCount = grp.players.filter((p) => p.alive).length;
-        head.textContent = `${grp.color.toUpperCase()} · ${aliveCount}/${grp.players.length} ALIVE`;
+        const kills = grp.players.reduce((total, player) => total + player.kills, 0);
+        head.textContent = `${grp.color.toUpperCase()} · ${kills} ${kills === 1 ? 'kill' : 'kills'}`;
         card.appendChild(head);
 
         for (let i = 0; i < grp.players.length; i++) {
@@ -1560,7 +1479,10 @@ export class SpectatorBroadcastHudController {
 
           const nameEl = this.doc!.createElement('span');
           nameEl.className = 'dp3-sbh-pname';
-          nameEl.textContent = p.name;
+          nameEl.textContent = displayPlayerName(p.name, p.isBot);
+          row.title = p.name;
+          row.setAttribute('aria-label', `Watch ${p.name}`);
+          row.setAttribute('aria-pressed', String(p.id === followedPlayerId));
 
           const metaEl = this.doc!.createElement('span');
           metaEl.className = 'dp3-sbh-pmeta';
@@ -1571,7 +1493,11 @@ export class SpectatorBroadcastHudController {
             metaEl.appendChild(flagEl);
           }
           const mkEl = this.doc!.createElement('span');
-          mkEl.textContent = p.alive ? formatMarkerShortLabel(p.marker).slice(0, 6) : 'OUT';
+          mkEl.textContent = !p.alive ? 'OUT'
+            : p.marker === 'autococker' ? 'Cocker'
+            : p.marker === 'automag' ? 'Mag'
+            : p.marker === 'carbine' ? 'Carbine'
+            : formatMarkerShortLabel(p.marker);
           metaEl.appendChild(mkEl);
 
           row.appendChild(slotEl);
@@ -1661,6 +1587,7 @@ export class SpectatorBroadcastHudController {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.doc?.body?.classList.remove('dp3-watching');
     this.clearRosterListeners();
     for (let i = 0; i < this.staticCleanups.length; i++) {
       this.staticCleanups[i]();

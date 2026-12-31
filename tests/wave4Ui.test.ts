@@ -594,6 +594,7 @@ describe('Wave 4 Phase 1: Private Scrim Pure Helpers & @dp3/sim Contract (scrimP
       // 6. HUD Banner: visible in warmup & halftime, hidden during live, 0 idle renders!
       expect(ctrl.updateBanner(warmupState, { localPlayerId: 'h1', players, countdownMs: 4900 })).toBe(true);
       expect(hudHost.querySelector('#dp3-scrim-banner')!.style.display).toBe('flex');
+      expect(hudHost.querySelector('#dp3-scrim-banner-sub')!.textContent).toBe('You are READY');
       const bRenders = ctrl.getBannerRenderCount();
       expect(ctrl.updateBanner(warmupState, { localPlayerId: 'h1', players, countdownMs: 4300 })).toBe(false);
       expect(ctrl.getBannerRenderCount()).toBe(bRenders);
@@ -608,6 +609,7 @@ describe('Wave 4 Phase 1: Private Scrim Pure Helpers & @dp3/sim Contract (scrimP
         ctrl.updateBanner({ ...warmupState, phase: 'halftime', halftimeSwapped: true }, { localPlayerId: 'h1', players }),
       ).toBe(true);
       expect(hudHost.querySelector('#dp3-scrim-banner')!.style.display).toBe('flex');
+      expect(hudHost.querySelector('#dp3-scrim-banner-sub')!.textContent).not.toContain('er33t-scrim');
 
       ctrl.dispose();
     });

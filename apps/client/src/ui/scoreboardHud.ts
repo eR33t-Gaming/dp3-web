@@ -8,6 +8,8 @@ import {
   getTeamColor,
 } from '@dp3/bsp';
 import type { GameMode, SpectateMode } from '@dp3/sim';
+import { formatMatchClock } from './dp2HudWidgets.js';
+import { displayPlayerName, displayRoomName, HUD_TEAM_COLORS, updateText } from './hud/presentation.js';
 
 export type { TeamAliveMap, TeamColor, TeamColorsMap, TeamId, TeamScoresMap } from '@dp3/bsp';
 
@@ -58,6 +60,9 @@ export interface ScoreboardInput {
   mvpId?: string | null;
   players: readonly ScoreboardPlayerRow[];
   localPlayerId?: string | null;
+  followedPlayerId?: string | null;
+  roomId?: string;
+  matchTimeRemainingMs?: number;
   roundNumber?: number;
   metaText?: string;
   backendLabel?: string;
@@ -112,6 +117,8 @@ export interface ScoreboardDomRefs {
   scoreboard: HTMLElement | null;
   title: HTMLElement | null;
   meta: HTMLElement | null;
+  clock: HTMLElement | null;
+  room: HTMLElement | null;
   columns: HTMLElement | null;
   teamCols: Partial<Record<TeamId, HTMLElement | null>>;
   teamHeads: Partial<Record<TeamId, HTMLElement | null>>;
@@ -136,12 +143,7 @@ export interface PartitionedScoreboardRoster {
   botCount: number;
 }
 
-export const SCOREBOARD_TEAM_CSS: Readonly<Record<TeamColor, string>> = Object.freeze({
-  red: '#ff4f5e',
-  blue: '#3ea6ff',
-  purple: '#b86bff',
-  yellow: '#ffd24c',
-});
+export const SCOREBOARD_TEAM_CSS = HUD_TEAM_COLORS;
 
 export const SCOREBOARD_MODE_LABELS: Readonly<Record<GameMode, string>> = Object.freeze({
   ctf: 'CTF',
@@ -177,148 +179,8 @@ const TWO_TEAM_IDS: readonly TeamId[] = [1, 2];
 
 const SCOREBOARD_STYLE_ID = 'dp3-scoreboard-hud-styles';
 
+// The in-game board is styled by hud/match.css. These controls also mount in the lobby.
 const SCOREBOARD_FALLBACK_CSS = `
-.scoreboard {
-  max-height: min(88vh, 680px);
-  overflow-y: auto;
-}
-.scoreboard.scoreboard-four-team {
-  width: min(960px, 95vw);
-  max-height: min(90vh, 720px);
-  overflow-y: auto;
-}
-.sb-mode-badge {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 8px;
-  padding: 2px 7px;
-  border-radius: 5px;
-  border: 1px solid rgba(57, 211, 83, 0.52);
-  background: rgba(57, 211, 83, 0.14);
-  color: #b8ffc9;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  vertical-align: middle;
-}
-.sb-columns.sb-four-team {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.sb-row.sb-col-head {
-  background: transparent;
-  color: rgba(148, 163, 184, 0.85);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  padding: 2px 8px 4px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 0;
-}
-.sb-row.sb-player-row,
-.sb-row.sb-col-head {
-  display: grid;
-  grid-template-columns: minmax(110px, 1fr) 32px 32px 36px 36px 40px 52px;
-  align-items: center;
-  gap: 4px;
-}
-.sb-row.sb-player-row.is-out {
-  opacity: 0.62;
-}
-.sb-col-player {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-}
-.sb-player-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.sb-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  flex-shrink: 0;
-}
-.sb-status-dot.alive {
-  background: #39d353;
-  box-shadow: 0 0 6px rgba(57, 211, 83, 0.65);
-}
-.sb-status-dot.out {
-  background: rgba(148, 163, 184, 0.45);
-}
-.sb-flag-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: rgba(255, 210, 76, 0.2);
-  border: 1px solid rgba(255, 210, 76, 0.65);
-  color: #ffd24c;
-  font-size: 10px;
-  line-height: 1.3;
-  flex-shrink: 0;
-}
-.sb-bot-pill {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: rgba(148, 163, 184, 0.16);
-  color: #94a3b8;
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  flex-shrink: 0;
-}
-.sb-col-num,
-.sb-col-ping {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-.sb-col-strk.hot-streak {
-  color: #fbbf24;
-  font-weight: 800;
-}
-.sb-row-empty {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11px;
-  color: rgba(148, 163, 184, 0.65);
-  padding: 8px;
-  text-align: center;
-}
-.sb-spectators {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11px;
-  color: #94a3b8;
-}
-.sb-spec-label {
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: #cbd5e1;
-  margin-right: 4px;
-}
-.sb-spec-chip {
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: #e2e8f0;
-}
-.sb-spec-chip.me {
-  border-color: var(--signal, #39d353);
-  background: rgba(57, 211, 83, 0.15);
-}
 .sb-team-switch-bar {
   margin-top: 12px;
   padding-top: 10px;
@@ -456,20 +318,7 @@ const SCOREBOARD_FALLBACK_CSS = `
   color: #cbd5e1;
   font-variant-numeric: tabular-nums;
 }
-@media (max-width: 1280px) {
-  .scoreboard.scoreboard-four-team {
-    width: min(940px, 96vw);
-  }
-  .sb-row.sb-player-row,
-  .sb-row.sb-col-head {
-    grid-template-columns: minmax(96px, 1fr) 28px 28px 34px 34px 36px 46px;
-    gap: 3px;
-  }
-}
 @media (max-width: 720px) {
-  .sb-columns.sb-four-team {
-    grid-template-columns: 1fr;
-  }
   .pm-awards-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -488,6 +337,14 @@ function ensureScoreboardFallbackStyles(): void {
   } else {
     document.head.appendChild(style);
   }
+}
+
+function span(parent: HTMLElement, className: string, text = ''): HTMLSpanElement {
+  const el = document.createElement('span');
+  el.className = className;
+  el.textContent = text;
+  parent.appendChild(el);
+  return el;
 }
 
 function clearElement(el: HTMLElement): void {
@@ -1092,7 +949,7 @@ export function buildScoreboardDigest(
   const teamIds = activeTeamCount === 4 ? ALL_TEAM_IDS : TWO_TEAM_IDS;
   let digest =
     `${input.mapName}|${input.mapTitle ?? ''}|${input.mode ?? ''}|${activeTeamCount}|` +
-    `${input.localPlayerId ?? ''}|${String(localChoice ?? '')}|` +
+    `${input.localPlayerId ?? ''}|${input.followedPlayerId ?? ''}|${input.roomId ?? ''}|${String(localChoice ?? '')}|` +
     `${input.metaText ?? ''}|${input.backendLabel ?? ''}|${input.netModeLabel ?? ''}|`;
 
   for (let i = 0; i < teamIds.length; i++) {
@@ -1138,6 +995,8 @@ export class ScoreboardHudController {
     scoreboard: null,
     title: null,
     meta: null,
+    clock: null,
+    room: null,
     columns: null,
     teamCols: {},
     teamHeads: {},
@@ -1151,6 +1010,14 @@ export class ScoreboardHudController {
   private onSelectTeam: ((choice: TeamSwitchChoice) => void) | null = null;
   private visible = false;
   private lastDigest = '';
+  private lastTitle = '';
+  private lastClock: string | null = null;
+  private readonly teamBands = new WeakMap<HTMLElement, {
+    alive: HTMLElement;
+    kills: HTMLElement;
+    label: HTMLElement;
+    score: HTMLElement;
+  }>();
   private lastInput: ScoreboardInput | null = null;
   private renderCount = 0;
 
@@ -1182,6 +1049,8 @@ export class ScoreboardHudController {
         customRefs?.meta !== undefined
           ? customRefs.meta
           : (doc?.getElementById('sb-meta') ?? null),
+      clock: customRefs?.clock ?? doc?.getElementById('sb-clock') ?? null,
+      room: customRefs?.room ?? doc?.getElementById('sb-room') ?? null,
       columns:
         customRefs?.columns !== undefined
           ? customRefs.columns
@@ -1223,7 +1092,7 @@ export class ScoreboardHudController {
     };
 
     this.visible = Boolean(scoreboard && !scoreboard.classList.contains('hidden'));
-    this.lastDigest = '';
+    this.resetDirty();
   }
 
   setOnSelectTeam(handler: ((choice: TeamSwitchChoice) => void) | null): void {
@@ -1257,6 +1126,8 @@ export class ScoreboardHudController {
 
   resetDirty(): void {
     this.lastDigest = '';
+    this.lastTitle = '';
+    this.lastClock = null;
   }
 
   /**
@@ -1270,8 +1141,18 @@ export class ScoreboardHudController {
 
     const activeTeamCount = resolveActiveTeamCount(input);
     const localChoice = inferLocalTeamChoice(input);
+    // A clock tick must never invalidate a sorted roster or its focusable controls.
+    const remaining = input.matchTimeRemainingMs;
+    const clock = remaining === undefined ? '' : formatMatchClock(remaining);
+    const clockChanged = clock !== this.lastClock && !!this.refs.clock;
+    if (clockChanged && this.refs.clock) {
+      this.lastClock = clock;
+      this.refs.clock.classList.toggle('hidden', !clock);
+      this.refs.clock.classList.toggle('urgent', !!remaining && remaining > 0 && remaining <= 30_000);
+      this.refs.clock.textContent = clock;
+    }
     const digest = buildScoreboardDigest(input, activeTeamCount, localChoice);
-    if (digest === this.lastDigest) return false;
+    if (digest === this.lastDigest) return clockChanged;
 
     ensureScoreboardFallbackStyles();
     this.lastDigest = digest;
@@ -1280,33 +1161,35 @@ export class ScoreboardHudController {
 
     const modeBadgeLabel = formatScoreboardModeLabel(input.mode);
 
-    if (this.refs.title) {
-      const baseTitle = input.mapTitle
-        ? `${input.mapTitle} (${input.mapName})`
-        : input.mapName;
-      clearElement(this.refs.title);
-      const titleText = document.createElement('span');
-      titleText.textContent = baseTitle;
-      this.refs.title.appendChild(titleText);
-      if (modeBadgeLabel) {
-        const modePill = document.createElement('span');
-        modePill.className = 'sb-mode-badge';
-        modePill.dataset.modeBadge = modeBadgeLabel.toLowerCase();
-        modePill.textContent = modeBadgeLabel;
-        this.refs.title.appendChild(modePill);
+    const titleKey = `${input.mapTitle ?? ''}|${input.mapName}|${modeBadgeLabel}`;
+    if (this.refs.title && this.lastTitle !== titleKey) {
+      this.lastTitle = titleKey;
+      const title = this.refs.title;
+      title.title = input.mapName;
+      clearElement(title);
+      const map = input.mapTitle || input.mapName;
+      const author = /\s+-\s+by:\s*(.+)$/i.exec(map);
+      span(title, 'sb-map', author ? map.slice(0, author.index) : map);
+      if (author) span(title, 'sb-author', ` by ${author[1]}`);
+      if (input.mapTitle && input.mapTitle !== input.mapName) {
+        span(title, 'sb-map-id', ` (${input.mapName})`);
       }
+      if (modeBadgeLabel) span(title, 'sb-mode-badge', modeBadgeLabel).dataset.modeBadge = modeBadgeLabel.toLowerCase();
     }
 
+    updateText(this.refs.room, displayRoomName(input.roomId ?? ''));
     if (this.refs.meta) {
+      const meta = this.refs.meta;
+      const humans = `${roster.humanCount} human${roster.humanCount === 1 ? '' : 's'}`;
+      const bots = `${roster.botCount} bot${roster.botCount === 1 ? '' : 's'}`;
+      const population = [humans, bots, input.backendLabel].filter(Boolean).join(' · ');
+      const status = [input.netModeLabel, modeBadgeLabel].filter(Boolean).join(' · ');
       if (input.metaText) {
-        this.refs.meta.textContent = input.metaText;
-      } else {
-        const parts: string[] = [];
-        if (modeBadgeLabel) parts.push(modeBadgeLabel);
-        parts.push(`${roster.humanCount} Humans`, `${roster.botCount} Bots`);
-        if (input.backendLabel) parts.push(input.backendLabel);
-        if (input.netModeLabel) parts.push(input.netModeLabel);
-        this.refs.meta.textContent = parts.join(' · ');
+        updateText(meta, input.metaText);
+      } else if (meta.textContent !== status + population) {
+        clearElement(meta);
+        span(meta, 'sb-status', status);
+        span(meta, 'sb-population', population);
       }
     }
 
@@ -1346,13 +1229,30 @@ export class ScoreboardHudController {
 
       const head = this.refs.teamHeads[team];
       if (head) {
-        head.textContent = `${color.toUpperCase()} — SCORE ${score} (${aliveCount}/${members.length}) · ${teamKills}K`;
-        head.style.color = colorCss;
+        let band = this.teamBands.get(head);
+        if (!band || head.dataset.hudTeam !== color) {
+          head.dataset.hudTeam = color;
+          this.refs.teamCols[team]?.style.setProperty('--team', colorCss);
+          clearElement(head);
+          span(head, 'sb-side', color.toUpperCase());
+          const alive = span(head, 'sb-alive');
+          const total = span(head, 'sb-kills');
+          const kills = span(total, 'sb-kills-count');
+          const label = span(total, 'sb-kills-label');
+          const points = span(head, 'sb-points');
+          span(points, 'hud-sr-only', 'SCORE ');
+          band = { alive, kills, label, score: span(points, 'sb-score') };
+          this.teamBands.set(head, band);
+        }
+        updateText(band.alive, `${aliveCount}/${members.length} alive`);
+        updateText(band.kills, String(teamKills));
+        updateText(band.label, teamKills === 1 ? 'Kill' : 'Kills');
+        updateText(band.score, String(score));
       }
 
       const rowsEl = this.refs.teamRows[team];
       if (rowsEl) {
-        this.renderTeamRows(rowsEl, members, input.localPlayerId ?? null);
+        this.renderTeamRows(rowsEl, members, input.localPlayerId ?? null, input.followedPlayerId ?? null);
       }
     }
 
@@ -1428,109 +1328,72 @@ export class ScoreboardHudController {
     rowsEl: HTMLElement,
     members: readonly ScoreboardPlayerRow[],
     localPlayerId: string | null,
+    followedPlayerId: string | null,
   ): void {
-    clearElement(rowsEl);
-
-    const header = document.createElement('div');
-    header.className = 'sb-row sb-col-head';
-    const headers = ['PLAYER', 'K', 'D', 'CAP', 'RET', 'STRK', 'PING'];
-    for (let i = 0; i < headers.length; i++) {
-      const col = document.createElement('span');
-      col.className = i === 0 ? 'sb-col-player' : i === 6 ? 'sb-col-ping' : 'sb-col-num';
-      col.textContent = headers[i];
-      header.appendChild(col);
+    // Keep row and cell nodes in rank order. A changing ping only edits the ping cell.
+    if (!rowsEl.firstChild) {
+      const header = document.createElement('div');
+      header.className = 'sb-row sb-col-head';
+      const headers = ['Player', 'K', 'D', 'Cap', 'Ret', 'Strk', 'Ping'];
+      const descriptions = ['Player', 'Kills', 'Deaths', 'Captures', 'Returns', 'Streak', 'Ping in milliseconds'];
+      headers.forEach((label, i) => {
+        span(header, i === 0 ? 'sb-col-player' : i === 6 ? 'sb-col-ping' : 'sb-col-num', label).title = descriptions[i];
+      });
+      rowsEl.appendChild(header);
     }
-    rowsEl.appendChild(header);
-
+    const rows = rowsEl.children;
     if (members.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'sb-row-empty';
-      empty.textContent = 'No players on team';
-      rowsEl.appendChild(empty);
+      if (rows[1]?.className !== 'sb-row-empty') {
+        while (rows.length > 1) rowsEl.removeChild(rows[1]);
+        span(rowsEl, 'sb-row-empty', 'No players on team');
+      }
       return;
     }
+    if (rows[1]?.className === 'sb-row-empty') rowsEl.removeChild(rows[1]);
+    while (rows.length > members.length + 1) rowsEl.removeChild(rows[rows.length - 1]);
 
     for (let i = 0; i < members.length; i++) {
       const p = members[i];
-      const isMe = Boolean(localPlayerId && p.id === localPlayerId);
-      const isAlive = p.alive !== false;
-      const hasFlag = Boolean(p.carryingFlagId);
-      const returns = getPlayerReturns(p);
+      let row = rows[i + 1] as HTMLElement | undefined;
+      if (!row) {
+        row = document.createElement('div');
+        span(row, 'sb-col-player');
+        span(row, 'sb-col-num');
+        span(row, 'sb-col-num');
+        span(row, 'sb-col-num sb-col-cap');
+        span(row, 'sb-col-num sb-col-ret');
+        span(row, 'sb-col-num sb-col-strk');
+        span(row, 'sb-col-ping');
+        rowsEl.appendChild(row);
+      }
+
+      const isMe = p.id === localPlayerId;
+      const watched = p.id === followedPlayerId;
+      const alive = p.alive !== false;
+      const flag = !!p.carryingFlagId;
+      const classes = `sb-row sb-player-row${isMe ? ' me' : ''}${watched ? ' is-followed' : ''}${alive ? '' : ' is-out'}${flag ? ' has-flag' : ''}${p.isBot ? ' is-bot' : ''}`;
+      const cells = row.children as HTMLCollectionOf<HTMLElement>;
+      if (row.dataset.playerId !== p.id || row.className !== classes || row.title !== p.name) {
+        row.className = classes;
+        row.dataset.playerId = p.id;
+        row.title = p.name;
+        const player = cells[0];
+        clearElement(player);
+        span(player, `sb-status-dot ${alive ? 'alive' : 'out'}`).title = alive ? 'Alive' : 'Out';
+        span(player, 'sb-player-name', displayPlayerName(p.name, p.isBot));
+        if (!alive) span(player, 'sb-out-label', 'Out');
+        if (flag) span(player, 'sb-flag-badge', '⚑').title = 'Carrying flag';
+        if (watched) span(player, 'sb-watching', 'Watching').title = 'Watching';
+        if (isMe) span(player, 'sb-you', 'You');
+      }
       const streak = getPlayerCurrentStreak(p);
-
-      const row = document.createElement('div');
-      row.className =
-        `sb-row sb-player-row${isMe ? ' me' : ''}${!isAlive ? ' is-out' : ''}${hasFlag ? ' has-flag' : ''}`;
-      row.dataset.playerId = p.id;
-
-      // 1. Player cell: alive/out dot + safe name + flag badge + BOT pill
-      const playerCell = document.createElement('span');
-      playerCell.className = 'sb-col-player';
-
-      const statusDot = document.createElement('span');
-      statusDot.className = `sb-status-dot ${isAlive ? 'alive' : 'out'}`;
-      statusDot.title = isAlive ? 'Alive' : 'Out';
-      playerCell.appendChild(statusDot);
-
-      const nameEl = document.createElement('span');
-      nameEl.className = 'sb-player-name';
-      nameEl.textContent = p.name;
-      playerCell.appendChild(nameEl);
-
-      if (hasFlag) {
-        const flagBadge = document.createElement('span');
-        flagBadge.className = 'sb-flag-badge';
-        flagBadge.title = 'Carrying Flag';
-        flagBadge.textContent = '⚑';
-        playerCell.appendChild(flagBadge);
-      }
-
-      if (p.isBot) {
-        const botPill = document.createElement('span');
-        botPill.className = 'sb-bot-pill';
-        botPill.textContent = 'BOT';
-        playerCell.appendChild(botPill);
-      }
-
-      row.appendChild(playerCell);
-
-      // 2. K
-      const kEl = document.createElement('span');
-      kEl.className = 'sb-col-num';
-      kEl.textContent = String(finiteOrZero(p.kills));
-      row.appendChild(kEl);
-
-      // 3. D
-      const dEl = document.createElement('span');
-      dEl.className = 'sb-col-num';
-      dEl.textContent = String(finiteOrZero(p.deaths));
-      row.appendChild(dEl);
-
-      // 4. CAP
-      const capEl = document.createElement('span');
-      capEl.className = 'sb-col-num sb-col-cap';
-      capEl.textContent = String(finiteOrZero(p.captures));
-      row.appendChild(capEl);
-
-      // 5. RET
-      const retEl = document.createElement('span');
-      retEl.className = 'sb-col-num sb-col-ret';
-      retEl.textContent = String(returns);
-      row.appendChild(retEl);
-
-      // 6. STRK
-      const strkEl = document.createElement('span');
-      strkEl.className = `sb-col-num sb-col-strk${streak >= 3 ? ' hot-streak' : ''}`;
-      strkEl.textContent = String(streak);
-      row.appendChild(strkEl);
-
-      // 7. PING
-      const pingEl = document.createElement('span');
-      pingEl.className = 'sb-col-ping';
-      pingEl.textContent = p.isBot ? 'BOT' : `${Math.max(0, Math.round(finiteOrZero(p.pingMs)))}ms`;
-      row.appendChild(pingEl);
-
-      rowsEl.appendChild(row);
+      updateText(cells[1], String(finiteOrZero(p.kills)));
+      updateText(cells[2], String(finiteOrZero(p.deaths)));
+      updateText(cells[3], String(finiteOrZero(p.captures)));
+      updateText(cells[4], String(getPlayerReturns(p)));
+      updateText(cells[5], String(streak));
+      cells[5].classList.toggle('hot-streak', streak >= 3);
+      updateText(cells[6], p.isBot ? 'BOT' : `${Math.max(0, Math.round(finiteOrZero(p.pingMs)))}ms`);
     }
   }
 
@@ -1541,27 +1404,18 @@ export class ScoreboardHudController {
     const el = this.refs.spectators;
     if (!el) return;
 
-    clearElement(el);
-    if (spectators.length === 0) {
-      el.classList.add('hidden');
-      return;
-    }
-
-    el.classList.remove('hidden');
-
-    const label = document.createElement('span');
-    label.className = 'sb-spec-label';
-    label.textContent = `SPECTATORS (${spectators.length}):`;
-    el.appendChild(label);
-
-    for (let i = 0; i < spectators.length; i++) {
+    el.classList.toggle('hidden', spectators.length === 0);
+    const count = spectators.length;
+    const cells = el.children as HTMLCollectionOf<HTMLElement>;
+    while (cells.length > count + 1) el.removeChild(cells[cells.length - 1]);
+    if (!count) return;
+    updateText(cells[0] ?? span(el, 'sb-spec-label'), `Spectators (${count})`);
+    for (let i = 0; i < count; i++) {
       const sp = spectators[i];
-      const chip = document.createElement('span');
-      const isMe = Boolean(localPlayerId && sp.id === localPlayerId);
-      chip.className = `sb-spec-chip${isMe ? ' me' : ''}`;
-      const pingSuffix = sp.isBot ? ' · BOT' : ` · ${Math.max(0, Math.round(finiteOrZero(sp.pingMs)))}ms`;
-      chip.textContent = `${sp.name}${pingSuffix}`;
-      el.appendChild(chip);
+      const chip = cells[i + 1] ?? span(el, 'sb-spec-chip');
+      chip.classList.toggle('me', sp.id === localPlayerId);
+      const ping = sp.isBot ? 'BOT' : `${Math.max(0, Math.round(finiteOrZero(sp.pingMs)))} ms`;
+      updateText(chip, `${displayPlayerName(sp.name, sp.isBot)} · ${ping}`);
     }
   }
 }

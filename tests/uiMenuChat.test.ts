@@ -3,6 +3,8 @@ import path from 'node:path';
 import * as THREE from 'three/webgpu';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChatMessageEvent, WorldSnapshot } from '@dp3/sim';
+import { KeybindStore } from '../apps/client/src/console/keybindStore.js';
+import { displayPlayerName, displayRoomName, feedPlayerName } from '../apps/client/src/ui/hud/presentation.js';
 import {
   DEFAULT_CHAT_FADE_MS,
   DEFAULT_CHAT_MAX_LENGTH,
@@ -132,6 +134,10 @@ class FakeElement {
     for (const tok of val.split(/\s+/)) {
       if (tok) this.classList.add(tok);
     }
+  }
+
+  get firstChild(): FakeElement | null {
+    return this.children[0] ?? null;
   }
 
   get textContent(): string {
@@ -836,6 +842,120 @@ describe('Wave 2 Phase 1: 2/4-Team Scoreboard, Team Switch, Post-Match Boxscore 
     // Authoritative WorldSnapshot.mvpId overrides computed fallback
     const authBox = computeMatchBoxscore({ ...fourTeamInput, mvpId: 'p1' });
     expect(authBox.mvp?.playerId).toBe('p1');
+  });
+
+  it('only abbreviates generated names for confirmed bots, including ambiguous feed entries', () => {
+    const bot = { team: 1, name: '[BOT] BunkerRat', isBot: true };
+    const human = { ...bot, isBot: false };
+    expect(displayPlayerName(bot.name, true)).toBe('BunkerRat');
+    expect(displayPlayerName(human.name, false)).toBe(human.name);
+    expect(displayPlayerName('[eR33t]Blitz', true)).toBe('[eR33t]Blitz');
+    expect(feedPlayerName(bot.name, 1, [bot])).toBe('BunkerRat');
+    expect(feedPlayerName(bot.name, 2, [bot])).toBe(bot.name);
+    expect(feedPlayerName(bot.name, 1, [bot, human])).toBe(bot.name);
+  });
+
+  it('keeps invite codes off the match HUD while preserving public room names', () => {
+    expect(displayRoomName('room-7')).toBe('room-7');
+    expect(displayRoomName('scrim-team-practice')).toBe('Private scrim');
+    expect(displayRoomName('  SCRIM-team-practice ')).toBe('Private scrim');
+  });
+
+  it('keeps scoreboard cells stable across time and latency changes, including after a team count switch', () => {
+    withFakeDocument(({ body }) => {
+      const sb = new FakeElement('div');
+      sb.id = 'scoreboard';
+      body.appendChild(sb);
+      const add = (id: string): FakeElement => {
+        const child = new FakeElement('div');
+        child.id = id;
+        sb.appendChild(child);
+        return child;
+      };
+      const clock = add('sb-clock');
+      const room = add('sb-room');
+      const redHead = add('sb-t1-head');
+      const red = add('sb-t1-rows');
+      const purple = add('sb-t4-rows');
+      const hud = new ScoreboardHudController();
+      const me = { id: 'me', name: '[BOT] Human', team: 1 as const, alive: true, kills: 2, deaths: 0, captures: 1, pingMs: 25 };
+      const bot = { ...me, id: 'p4', name: '[BOT] Bandit', isBot: true, team: 4 as const, alive: false };
+      const input: ScoreboardInput = {
+        mapName: 'castle1', scores: { 1: 2, 2: 0, 3: 1, 4: 0 },
+        teamColors: { 1: 'red', 2: 'blue', 3: 'yellow', 4: 'purple' },
+        activeTeamCount: 4, players: [me, bot], localPlayerId: 'me',
+        matchTimeRemainingMs: 31_000, roomId: 'scrim-testing',
+      };
+      expect(hud.update(input)).toBe(true);
+      expect(room.textContent).toBe('Private scrim');
+      const row = red.querySelector('.sb-player-row')!;
+      expect(row.querySelector('.sb-player-name')?.textContent).toBe(me.name);
+      expect(row.querySelector('.sb-you')).not.toBeNull();
+      expect(purple.querySelector('.sb-player-name')?.textContent).toBe('Bandit');
+      expect(purple.querySelector('.is-out')).not.toBeNull();
+      const next = { ...input, matchTimeRemainingMs: 30_000 };
+      expect(hud.update(next)).toBe(true);
+      expect(clock.textContent).toBe('00:30');
+      expect(clock.classList.contains('urgent')).toBe(true);
+      expect(hud.getRenderCount()).toBe(1);
+      const score = redHead.querySelector('.sb-score');
+      const name = row.querySelector('.sb-player-name');
+      hud.update({ ...next, players: [{ ...me, pingMs: 42 }, bot] });
+      expect(red.querySelector('.sb-player-row')).toBe(row);
+      expect(row.querySelector('.sb-player-name')).toBe(name);
+      expect(row.querySelector('.sb-col-ping')?.textContent).toBe('42ms');
+      hud.update({ ...next, followedPlayerId: bot.id, scores: { ...input.scores, 1: 3 } });
+      expect(redHead.querySelector('.sb-score')).toBe(score);
+      expect(score?.textContent).toBe('3');
+      expect(purple.querySelector('.is-followed')).not.toBeNull();
+      hud.resetDirty();
+      hud.update({ ...next, activeTeamCount: 2, players: [me], matchTimeRemainingMs: undefined });
+      expect(purple.children.length).toBe(0);
+      expect(clock.classList.contains('hidden')).toBe(true);
+      hud.update(input);
+      expect(purple.querySelector('.sb-player-name')?.textContent).toBe('Bandit');
+      expect(purple.querySelector('.is-followed')).toBeNull();
+    });
+  });
+
+  it('shows actual bindings for equipment and chat, even with a spare tank and no air', () => {
+    withFakeDocument(({ body }) => {
+      const el = (cmd: string) => {
+        const label = new FakeElement('span');
+        label.dataset.hudBind = cmd;
+        body.appendChild(label);
+        return label;
+      };
+      const grenade = el('+grenade');
+      const chat = el('messagemode|messagemode2');
+      const gear = new FakeElement('div');
+      gear.id = 'gear-drop-hint';
+      body.appendChild(gear);
+      const root = body as unknown as HTMLElement;
+      const hud = new Dp2HudWidgets();
+      hud.mount(root);
+      const keys = new KeybindStore({ storage: null });
+      hud.syncKeyHints(root, keys);
+      expect(chat.textContent).toBe('Y/U');
+      expect(grenade.textContent).toBe('G');
+      keys.unbind('g');
+      keys.unbind('y');
+      keys.unbind('n');
+      keys.bind('mouse4', '+grenade');
+      keys.bind('p', 'emptyco2');
+      hud.syncKeyHints(root, keys);
+      expect(grenade.textContent).toBe(keys.formatKeyLabel('mouse4'));
+      expect(chat.textContent).toBe('U');
+      hud.updateCo2Indicator(0, 2);
+      expect(gear.textContent).toContain('Press P to swap');
+      keys.unbind('p');
+      hud.syncKeyHints(root, keys);
+      hud.updateCo2Indicator(0, 2);
+      expect(gear.textContent).not.toContain('Press');
+      hud.updateCo2Indicator(100, 2);
+      expect(gear.textContent).not.toContain('N CO₂');
+      hud.dispose();
+    });
   });
 
   it('renders 2/4-team scoreboard, team-switch bar, and post-match boxscore with strict dirty-check', () => {

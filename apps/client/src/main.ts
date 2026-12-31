@@ -85,7 +85,7 @@ import {
   type AnodizedFinishId,
 } from './render/armory/gunsmithMaterials.js';
 import type { ArmoryBenchController } from './render/armory/armoryBench.js';
-import { PaintVfxSystem, TEAM_CSS, TEAM_HEX } from './render/paintVfx.js';
+import { PaintVfxSystem, TEAM_HEX } from './render/paintVfx.js';
 import { PballAssetLoader } from './render/textures.js';
 import {
   DEFAULT_Q2_M_PITCH,
@@ -217,8 +217,10 @@ import { WorldEntitiesVfxSystem } from './visuals/worldEntitiesVfx.js';
 import { WorldPickupsSystem } from './visuals/worldPickups.js';
 import { ContactShadowPool } from './visuals/contactShadows.js';
 import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
+import { displayRoomName, feedPlayerName, HUD_TEAM_COLORS, updateText } from './ui/hud/presentation.js';
 import './style.css';
 import './lobby.css';
+import './ui/hud/match.css';
 import { mapThumbnail, mountArenaPicker } from './ui/mapThumbnail.js';
 
 interface ReactiveFlagUserData {
@@ -616,9 +618,6 @@ class Dp3WebApp {
   private readonly killfeedEl = document.getElementById('killfeed')!;
   private readonly elimOverlay = document.getElementById('elim-overlay')!;
   private readonly elimTimer = document.getElementById('elim-timer')!;
-  private readonly spectateBannerEl = document.getElementById('spectate-banner')!;
-  private readonly spectateModePillEl = document.getElementById('spectate-mode-pill')!;
-  private readonly spectateTextEl = document.getElementById('spectate-text')!;
   private readonly markerNameEl = document.getElementById('marker-name')!;
   private readonly barrelNameEl = document.getElementById('barrel-name')!;
   private readonly ammoValEl = document.getElementById('ammo-val')!;
@@ -747,7 +746,6 @@ class Dp3WebApp {
   private freeCamActive = false;
   private readonly freeCamOriginQ2: Vec3 = [0, 0, 128];
   private readonly lastCameraQ2: Vec3 = [0, 0, 64];
-  private lastSpectateBannerDigest = '';
   private voteStateSyncPerfMs = 0;
   private wasIntermissionVoteActive = false;
   private suppressLobbyOnPointerUnlock = false;
@@ -906,22 +904,16 @@ class Dp3WebApp {
       initialVolume: this.settings.ambientVolume,
     });
     this.killcam = new KillcamController({ enabled: this.settings.killcam });
-    this.gamemodeHud.mount(this.hudEl);
+    const matchStatus = this.hudEl.querySelector<HTMLElement>('.hud-top-center') ?? this.hudEl;
+    this.gamemodeHud.mount(matchStatus);
     this.spectatorBroadcastHud = new SpectatorBroadcastHudController({
-      onPrevPlayer: () => {
-        this.broadcastJumpTargetId = null;
-        this.broadcastAutoDirector = false;
-        this.net.cycleSpectate(-1);
-      },
-      onNextPlayer: () => {
-        this.broadcastJumpTargetId = null;
-        this.broadcastAutoDirector = false;
-        this.net.cycleSpectate(1);
-      },
+      onPrevPlayer: () => this.cycleBroadcastPlayer(-1),
+      onNextPlayer: () => this.cycleBroadcastPlayer(1),
       onCycleCameraMode: (nextMode) => {
         this.applyBroadcastCameraMode(nextMode);
       },
       onJumpToPlayer: (targetId) => {
+        this.releaseSpectatorCursor();
         this.broadcastJumpTargetId = targetId;
         this.broadcastAutoDirector = false;
         this.lastChaseTargetId = targetId;
@@ -933,6 +925,7 @@ class Dp3WebApp {
         this.broadcastJumpTargetId = null;
         this.spectatorBroadcastHud.setCasterClean(false);
         this.net.joinTeam('auto');
+        this.requestRawPointerLock();
       },
       onSkipKillcam: () => {
         this.killcam.skip();
@@ -1007,7 +1000,7 @@ class Dp3WebApp {
         this.hudEl.classList.remove('hidden');
         if (!this.isIntermissionVoteActive()) {
           this.pointerLockGuard.markResumeClick();
-          this.requestRawPointerLock(true);
+          this.resumePointerLock(true);
         }
       },
       onOpenArmory: () => {
@@ -1091,7 +1084,7 @@ class Dp3WebApp {
           } else {
             this.lobbyEl.classList.add('hidden');
             this.hudEl.classList.remove('hidden');
-            this.requestRawPointerLock();
+            this.resumePointerLock();
           }
         } else if (this.lobbyInvite.scrimSlug || this.lobbyInvite.invalid) {
           this.joinFromInvite('play', entry.name);
@@ -1126,7 +1119,7 @@ class Dp3WebApp {
           if (finalUrl && navigator.clipboard?.writeText) {
             void navigator.clipboard.writeText(finalUrl).catch(() => {});
           }
-          this.showStudioToast(`Copied Scrim Invite: ?scrim=${slug}`, 2000);
+          this.showStudioToast('Scrim invite copied', 2000);
         },
       },
     });
@@ -1134,7 +1127,7 @@ class Dp3WebApp {
     if (scrimMountRoot) {
       this.scrimPanel.mount(scrimMountRoot);
     }
-    this.scrimPanel.mountBanner(this.hudEl);
+    this.scrimPanel.mountBanner(matchStatus);
 
     this.chatHud = new ChatHudController({
       onSend: (scope, text) => {
@@ -1158,7 +1151,7 @@ class Dp3WebApp {
             !this.dp2Console.isOpen() &&
             !this.isDemoReplaying()
           ) {
-            this.requestRawPointerLock();
+            this.resumePointerLock();
           }
         }
       },
@@ -1276,7 +1269,7 @@ class Dp3WebApp {
         } else {
           this.controlsPanel?.cancelCapture(true);
           this.lobbyEl.classList.add('hidden');
-          if (!this.isIntermissionVoteActive()) this.requestRawPointerLock(true);
+          if (!this.isIntermissionVoteActive()) this.resumePointerLock(true);
         }
       },
       wipeVisor: () => {
@@ -1426,8 +1419,9 @@ class Dp3WebApp {
       this.controlsPanel.mount(controlsMount);
     }
 
-    // Keep Practice HUD keybind pills synced whenever keybinds change (lazy Practice HUD loads on demand!)
+    this.dp2Hud.syncKeyHints(this.hudEl, this.dp2Console.keybinds);
     this.dp2Console.keybinds.onChange(() => {
+      this.dp2Hud.syncKeyHints(this.hudEl, this.dp2Console.keybinds);
       this.syncPracticeHudKeyLabels();
     });
 
@@ -1595,12 +1589,10 @@ class Dp3WebApp {
           this.activeCallvoteKey = '';
           this.lastIntermissionDigest = '';
           this.lastCallvoteDigest = '';
-          this.lastSpectateBannerDigest = '';
           this.platTracks.length = 0;
           this.interpPlats.length = 0;
           this.prevPlatSnapAtPerfMs = 0;
           this.currPlatSnapAtPerfMs = 0;
-          this.spectateBannerEl.classList.add('hidden');
           this.intermissionVoteOverlayEl.classList.add('hidden');
           this.callvoteBannerEl.classList.add('hidden');
           this.engine.setUnderwaterState(false);
@@ -1768,8 +1760,27 @@ class Dp3WebApp {
     return this.chasePov === 'first' ? 'follow_1p' : 'chase_3p';
   }
 
+  private cycleBroadcastPlayer(direction: 1 | -1): void {
+    this.releaseSpectatorCursor();
+    this.broadcastJumpTargetId = null;
+    this.broadcastAutoDirector = false;
+    this.net.cycleSpectate(direction);
+  }
+
+  private releaseSpectatorCursor(): void {
+    // Players awaiting a respawn still need mouse look the moment they return.
+    if (!this.pointerLocked || !this.getLocalPlayerSnap()?.isSpectator) return;
+    this.suppressLobbyOnPointerUnlock = true;
+    document.exitPointerLock?.();
+  }
+
   private applyBroadcastCameraMode(nextMode: BroadcastCameraMode): void {
     if (!this.joinedRoomId) return;
+    if (nextMode === 'free' && !this.mobileViewer.isMobileActive()) {
+      this.requestRawPointerLock();
+    } else {
+      this.releaseSpectatorCursor();
+    }
     if (nextMode === 'follow_1p') {
       this.broadcastAutoDirector = false;
       this.chasePov = 'first';
@@ -1786,7 +1797,6 @@ class Dp3WebApp {
       this.broadcastJumpTargetId = null;
       this.net.setSpectateMode('auto');
     }
-    this.lastSpectateBannerDigest = '';
   }
 
   private syncMobileViewerState(mode: MobileViewerMode, freeCamActive: boolean): void {
@@ -2342,7 +2352,6 @@ class Dp3WebApp {
     this.postmatchHeatmapMountEl?.classList.add('hidden');
     this.elimOverlay.classList.add('hidden');
     this.callvoteBannerEl.classList.add('hidden');
-    this.spectateBannerEl.classList.add('hidden');
     this.engine.clearIntermissionCamera();
     this.clearLocalPredictedBalls();
     this.contactShadows.clear();
@@ -3020,6 +3029,7 @@ class Dp3WebApp {
     this.spectatorBroadcastHud.renderKillcam(null);
     const target = toJoinTeamTarget(choice);
     this.net.joinTeam(target);
+    this.scoreboardHud.setVisible(false);
     this.scoreboardHud.resetDirty();
     const label =
       choice === 'spectate'
@@ -3031,9 +3041,12 @@ class Dp3WebApp {
     if (!this.lobbyEl.classList.contains('hidden')) {
       this.lobbyEl.classList.add('hidden');
       this.hudEl.classList.remove('hidden');
-      if (!this.isIntermissionVoteActive()) {
-        this.requestRawPointerLock();
-      }
+    }
+    if (choice === 'spectate' && this.pointerLocked) {
+      this.suppressLobbyOnPointerUnlock = true;
+      document.exitPointerLock?.();
+    } else if (choice !== 'spectate' && !this.pointerLocked && !this.isIntermissionVoteActive()) {
+      this.requestRawPointerLock();
     }
   }
 
@@ -3097,6 +3110,9 @@ class Dp3WebApp {
       mvpId: snap.mvpId,
       players: snap.players,
       localPlayerId: this.playerId,
+      followedPlayerId: this.lastChaseTargetId,
+      roomId: snap.roomId,
+      matchTimeRemainingMs: snap.matchTimeRemainingMs,
       roundNumber: snap.roundNumber,
       backendLabel: this.engine.backendLabel,
       netModeLabel: 'Live Match',
@@ -3197,7 +3213,7 @@ class Dp3WebApp {
     this.net.send({ type: 'switch_map', mapName: targetMap, mode });
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
-    this.requestRawPointerLock();
+    this.resumePointerLock();
   }
 
   private syncRoomSettingsUi(): void {
@@ -3277,7 +3293,7 @@ class Dp3WebApp {
   }
 
   private syncPresetHeaderLabel(): void {
-    this.frametimeModeEl.textContent = this.getModeTag();
+    updateText(this.frametimeModeEl, this.getModeTag());
   }
 
   private syncVisualQualityPresets(preset: QualityPreset): void {
@@ -3538,7 +3554,7 @@ class Dp3WebApp {
       el.setAttribute('role', 'status');
       el.setAttribute('aria-live', 'polite');
       el.style.cssText =
-        'position:fixed;bottom:50px;left:50%;transform:translate3d(-50%,8px,0);z-index:84;pointer-events:none;' +
+        'position:fixed;bottom:var(--match-toast-bottom,50px);left:50%;transform:translate3d(-50%,8px,0);z-index:84;pointer-events:none;' +
         'padding:7px 14px;border-radius:999px;background:rgba(9,13,20,0.92);border:1px solid rgba(57,211,83,0.68);' +
         'box-shadow:0 6px 24px rgba(0,0,0,0.52);font-family:var(--font-mono,"JetBrains Mono",monospace);' +
         'font-size:11px;font-weight:700;letter-spacing:0.08em;color:#e6ffec;opacity:0;transition:opacity 150ms ease,transform 150ms ease;';
@@ -3832,9 +3848,13 @@ class Dp3WebApp {
     this.gpuPill.textContent = `${backend} · 64Hz BIN`;
     this.bindUiEvents();
     this.bindInputEvents();
-    this.playBtn.disabled = false;
-    if (this.spectateBtn) this.spectateBtn.disabled = false;
+    // First paint can precede GPU setup. Only offer actions once their click handlers exist.
+    this.statusLine.textContent = 'Connecting to live arenas…';
     this.net.connect();
+    this.lobbyEl.querySelectorAll<HTMLButtonElement>('[data-await-renderer]').forEach((button) => {
+      button.disabled = false;
+      button.removeAttribute('data-await-renderer');
+    });
     await this.refreshLobbyMeta();
 
     const deepLinkSearch = this.pendingDemoDeepLinkSearch;
@@ -3998,7 +4018,19 @@ class Dp3WebApp {
     }
   }
 
+  private showMatchScoreboard(): void {
+    if (!this.joinedRoomId) return;
+    this.scoreboardHud.setVisible(true);
+    if (this.latestSnap) this.scoreboardHud.update(this.buildScoreboardInput(this.latestSnap));
+  }
+
   private bindUiEvents(): void {
+    document.getElementById('sb-open')?.addEventListener('click', () => {
+      this.showMatchScoreboard();
+      this.scoreboardEl.scrollTop = 0;
+    });
+    document.getElementById('sb-close')?.addEventListener('click', () => this.scoreboardHud.setVisible(false));
+
     this.nameInput.addEventListener('change', () => {
       const cleaned = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
       this.nameInput.value = cleaned;
@@ -4239,7 +4271,7 @@ class Dp3WebApp {
         this.lobbyEl.classList.add('hidden');
         this.hudEl.classList.remove('hidden');
         this.pointerLockGuard.markResumeClick();
-        this.requestRawPointerLock(true);
+        this.resumePointerLock(true);
       } else if (!this.joinedRoomId) {
         this.joinFromInvite('play');
       } else {
@@ -4248,7 +4280,7 @@ class Dp3WebApp {
         this.hudEl.classList.remove('hidden');
         if (!this.isIntermissionVoteActive()) {
           this.pointerLockGuard.markResumeClick();
-          this.requestRawPointerLock(true);
+          this.resumePointerLock(true);
         }
       }
     });
@@ -4293,7 +4325,7 @@ class Dp3WebApp {
       }
       this.lobbyEl.classList.add('hidden');
       this.hudEl.classList.remove('hidden');
-      if (!this.isIntermissionVoteActive()) {
+      if (currentlySpec && !this.isIntermissionVoteActive()) {
         this.requestRawPointerLock();
       }
     });
@@ -4387,7 +4419,14 @@ class Dp3WebApp {
     if (!opts?.scrimSlug && chosenMap && this.mapLoadTarget === chosenMap && this.mapLoadPromise) {
       this.loadingBarrier.promotePrewarmToFull({ modeLabel: chosenMode.toUpperCase() });
     }
-    this.requestRawPointerLock();
+    // A spectator needs a cursor for the roster and broadcast controls.
+    if (!opts?.spectate) this.requestRawPointerLock();
+  }
+
+  private resumePointerLock(fromResumeClick = false): void {
+    const me = this.getLocalPlayerSnap();
+    if (me?.isSpectator && (me.spectateMode !== 'free' || this.mobileViewer.isMobileActive())) return;
+    this.requestRawPointerLock(fromResumeClick);
   }
 
   private requestRawPointerLock(fromResumeClick = false): void {
@@ -4413,6 +4452,7 @@ class Dp3WebApp {
   }
 
   private hideGrenadeCookHud(): void {
+    if (this.lastCookHudTenths === -1 && this.lastCookHudTier === -1) return;
     this.grenadeCookHud.classList.add('hidden');
     this.grenadeCookHud.classList.remove('cook-warn', 'cook-hot');
     this.lastCookHudTenths = -1;
@@ -4960,30 +5000,6 @@ class Dp3WebApp {
     return fallback;
   }
 
-  private updateSpectateBanner(
-    visible: boolean,
-    mode: 'chase' | 'free',
-    pillText: string,
-    bodyText: string,
-    accentColor: string,
-  ): void {
-    if (!visible) {
-      if (this.lastSpectateBannerDigest !== 'hidden') {
-        this.lastSpectateBannerDigest = 'hidden';
-        this.spectateBannerEl.classList.add('hidden');
-      }
-      return;
-    }
-    const digest = `${mode}|${pillText}|${bodyText}|${accentColor}`;
-    if (digest === this.lastSpectateBannerDigest) return;
-    this.lastSpectateBannerDigest = digest;
-    this.spectateBannerEl.classList.remove('hidden');
-    this.spectateBannerEl.classList.toggle('free-mode', mode === 'free');
-    this.spectateBannerEl.style.borderLeftColor = accentColor;
-    this.spectateModePillEl.textContent = pillText;
-    this.spectateTextEl.textContent = bodyText;
-  }
-
   private syncPlatTargets(plats: readonly PlatSnapshot[] | undefined, nowPerfMs: number): void {
     const count = plats ? plats.length : 0;
     if (count === 0) {
@@ -5102,7 +5118,7 @@ class Dp3WebApp {
           if (this.isCurrentlySpectating()) {
             if (!repeat) {
               const curMode = this.getLocalPlayerSnap()?.spectateMode;
-              this.net.setSpectateMode(curMode === 'free' ? 'chase' : 'free');
+              this.applyBroadcastCameraMode(curMode === 'free' ? 'chase_3p' : 'free');
             }
             handled = true;
             continue;
@@ -5120,10 +5136,7 @@ class Dp3WebApp {
       } else if (cmd === '+scores') {
         ev?.preventDefault?.();
         if (this.joinedRoomId) {
-          this.scoreboardHud.setVisible(true);
-          if (this.latestSnap) {
-            this.scoreboardHud.update(this.buildScoreboardInput(this.latestSnap));
-          }
+          this.showMatchScoreboard();
           handled = true;
         }
       } else if (cmd === 'togglemenu') {
@@ -5140,7 +5153,7 @@ class Dp3WebApp {
             this.controlsPanel.cancelCapture(true);
             this.lobbyEl.classList.add('hidden');
             if (!this.isIntermissionVoteActive()) {
-              this.requestRawPointerLock(true);
+              this.resumePointerLock(true);
             }
           }
           handled = true;
@@ -5394,14 +5407,10 @@ class Dp3WebApp {
           return;
         }
         if (e.button === 0) {
-          this.broadcastJumpTargetId = null;
-          this.broadcastAutoDirector = false;
-          this.net.cycleSpectate(-1);
+          this.cycleBroadcastPlayer(-1);
         } else if (e.button === 2) {
           e.preventDefault();
-          this.broadcastJumpTargetId = null;
-          this.broadcastAutoDirector = false;
-          this.net.cycleSpectate(1);
+          this.cycleBroadcastPlayer(1);
         }
         return;
       }
@@ -5416,7 +5425,7 @@ class Dp3WebApp {
           if (this.pointerLockGuard.isPendingRelock()) {
             this.pointerLockGuard.retryPendingOnGesture(this.canvas, performance.now());
           } else {
-            this.requestRawPointerLock();
+            this.resumePointerLock();
           }
           if (this.pointerLockGuard.consumeResumeClick()) {
             return;
@@ -5591,7 +5600,6 @@ class Dp3WebApp {
       // Spectator 1st/3rd person POV toggle ([V] while spectating)
       if (e.code === 'KeyV' && !e.repeat && this.joinedRoomId && lobbyHidden && this.isCurrentlySpectating()) {
         this.chasePov = this.chasePov === 'third' ? 'first' : 'third';
-        this.lastSpectateBannerDigest = '';
         return;
       }
 
@@ -6689,10 +6697,10 @@ class Dp3WebApp {
     this.syncWeaponSlotHighlight(me.marker);
 
     // Dirty-guard core HUD text nodes so 64Hz ticks don't force layout thrash!
-    const hudDigest = `${getTeamScore(snap.scores, 1)}:${getTeamScore(snap.scores, 2)}:${getTeamScore(snap.scores, 3)}:${getTeamScore(snap.scores, 4)}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.hopperMax}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}:${this.net.rttMs}`;
+    const hudDigest = `${snap.roomId}:${getTeamScore(snap.scores, 1)}:${getTeamScore(snap.scores, 2)}:${getTeamScore(snap.scores, 3)}:${getTeamScore(snap.scores, 4)}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.hopperMax}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}`;
     if (hudDigest !== this.lastHudDigest) {
       this.lastHudDigest = hudDigest;
-      this.modeBadge.textContent =
+      updateText(this.modeBadge,
         snap.mode === 'ctf'
           ? 'CTF'
           : snap.mode === 'instagib'
@@ -6707,21 +6715,22 @@ class Dp3WebApp {
                     ? `SIEGE R${snap.roundNumber}`
                     : snap.mode === 'pong'
                       ? 'PONG'
-                      : `ELIM R${snap.roundNumber}`;
+                      : `ELIM R${snap.roundNumber}`);
 
-      this.roomChip.textContent = `${snap.roomId.toUpperCase()} · ${humans}H / ${bots}B`;
+      updateText(this.roomChip, `${displayRoomName(snap.roomId).toUpperCase()} · ${humans}H / ${bots}B`);
 
       const prof = MARKER_PROFILES[me.marker];
-      this.markerNameEl.textContent = prof.name;
-      this.barrelNameEl.textContent = formatBarrelDisplay(me.barrel);
-      this.ammoValEl.textContent = `${me.ammo}/${me.hopperMax}`;
-      this.co2ValEl.textContent = `${me.co2Percent}%`;
-      this.grenadeValEl.textContent = String(grenCount);
+      updateText(this.markerNameEl, prof.name);
+      updateText(this.barrelNameEl, formatBarrelDisplay(me.barrel));
+      updateText(this.ammoValEl, `${me.ammo}/${me.hopperMax}`);
+      this.ammoValEl.classList.toggle('low', me.ammo <= Math.ceil(me.hopperMax * 0.15));
+      updateText(this.co2ValEl, `${me.co2Percent}%`);
+      updateText(this.grenadeValEl, String(grenCount));
       this.grenadeValEl.classList.toggle('empty', grenCount <= 0);
       if (this.smokeStatEl) {
         this.smokeStatEl.classList.toggle('hidden', !smokeEnabled);
       }
-      this.smokeValEl.textContent = String(smokeCount);
+      updateText(this.smokeValEl, String(smokeCount));
       this.smokeValEl.classList.toggle('empty', smokeCount <= 0);
 
       if (this.spectateBtn) {
@@ -6730,14 +6739,14 @@ class Dp3WebApp {
           me.spectateMode === 'chase' ||
           me.spectateMode === 'free' ||
           me.spectateMode === 'auto';
-        this.spectateBtn.textContent = manualSpec ? 'Join Match' : 'Spectate';
+        updateText(this.spectateBtn, manualSpec ? 'Join Match' : 'Spectate');
       }
 
       if (me.carryingFlagId) {
-        this.flagBanner.textContent = 'You Have the Flag · Bring It Home!';
-        this.flagBanner.classList.remove('hidden');
+        updateText(this.flagBanner, 'You have the flag · Bring it home!');
+        this.flagBanner.classList.toggle('hidden', false);
       } else {
-        this.flagBanner.classList.add('hidden');
+        this.flagBanner.classList.toggle('hidden', true);
       }
 
       if (!me.alive && !matchOver && !(spectating && hasChaseTarget)) {
@@ -6747,7 +6756,7 @@ class Dp3WebApp {
             ? `Respawning in ${(me.respawnMs / 1000).toFixed(1)}s`
             : 'Eliminated — watching round finish...';
       } else {
-        this.elimOverlay.classList.add('hidden');
+        this.elimOverlay.classList.toggle('hidden', true);
       }
     }
 
@@ -6800,20 +6809,18 @@ class Dp3WebApp {
         div.className = 'kill-item';
 
         const killerSpan = document.createElement('span');
-        killerSpan.style.color = TEAM_CSS[getTeamColor(snap.teamColors, k.killerTeam)];
-        killerSpan.textContent = k.killerName;
+        killerSpan.style.color = HUD_TEAM_COLORS[getTeamColor(snap.teamColors, k.killerTeam)];
+        killerSpan.textContent = feedPlayerName(k.killerName, k.killerTeam, snap.players);
+        killerSpan.title = k.killerName;
 
         const weaponSpan = document.createElement('span');
-        if (k.cause === 'grenade') {
-          weaponSpan.style.color = '#38bdf8';
-          weaponSpan.textContent = ' [GRENADE] ';
-        } else {
-          weaponSpan.textContent = ` [${k.marker}] `;
-        }
+        weaponSpan.className = 'kill-weapon';
+        weaponSpan.textContent = k.cause === 'grenade' ? 'Grenade' : (MARKER_PROFILES[k.marker]?.name ?? k.marker);
 
         const victimSpan = document.createElement('span');
-        victimSpan.style.color = TEAM_CSS[getTeamColor(snap.teamColors, k.victimTeam)];
-        victimSpan.textContent = k.victimName;
+        victimSpan.style.color = HUD_TEAM_COLORS[getTeamColor(snap.teamColors, k.victimTeam)];
+        victimSpan.textContent = feedPlayerName(k.victimName, k.victimTeam, snap.players);
+        victimSpan.title = k.victimName;
 
         div.appendChild(killerSpan);
         div.appendChild(weaponSpan);
@@ -6901,21 +6908,22 @@ class Dp3WebApp {
     const netTag = `${netHz} ${this.net.binaryActive ? 'BIN' : 'JSON'}`;
     const mapLabel = this.latestSnap?.mapName || this.loadedMapName || 'pbcup';
 
-    this.perfChip.textContent = formatPerfChipText(this.engine.backendLabel, fps, onePctLow, p99Ms, nativeHz);
+    updateText(this.perfChip, formatPerfChipText(this.engine.backendLabel, fps, onePctLow, p99Ms, nativeHz));
     if (this.isDemoReplaying()) {
       const replayMap =
         this.demoStudio?.player.getDemo()?.header.mapName ||
         this.activeReplayMapName ||
         this.loadedMapName ||
         'pbcup';
-      this.mapChip.textContent = `${formatMapLabel(replayMap)} · Replay`;
+      updateText(this.mapChip, `${formatMapLabel(replayMap)} · Replay`);
     } else {
-      this.mapChip.textContent = `${formatMapLabel(mapLabel)} · ${netTag} · ${this.net.netKbps.toFixed(0)}KB/s · ${this.net.rttMs}ms · ${calls}c`;
+      updateText(this.mapChip, `${formatMapLabel(mapLabel)} · ${netTag} · ${this.net.netKbps.toFixed(0)}KB/s · ${this.net.rttMs}ms · ${calls}c`);
     }
-    this.frametimeModeEl.textContent = this.getModeTag();
+    updateText(this.frametimeModeEl, this.getModeTag());
 
     if (
       nowPerfMs >= this.lowFpsGraceUntilPerfMs &&
+      !this.mobileViewer.isMobileActive() &&
       this.joinedRoomId &&
       this.lobbyEl.classList.contains('hidden') &&
       !this.isDemoReplaying()
@@ -7357,8 +7365,7 @@ class Dp3WebApp {
     const snap = kcFrame.snapshot;
     if (!snap) return;
 
-    this.elimOverlay.classList.add('hidden');
-    this.updateSpectateBanner(false, 'chase', '', '', '');
+    this.elimOverlay.classList.toggle('hidden', true);
     this.fpRig.root.visible = false;
     this.dp2Console.crosshair.setVisible(true);
     this.engine.setFov(this.settings.fov);
@@ -7556,7 +7563,6 @@ class Dp3WebApp {
       this.freeCamActive = false;
       this.chaseCamInitialized = false;
       this.lastChaseTargetId = null;
-      this.updateSpectateBanner(false, 'chase', '', '', '');
       this.updateGrenadeCookHud(nowPerfMs);
       const physicsCfg = PHYSICS_PRESETS[this.roomSettings.physicsPreset];
       const liveDynBoxes = this.refreshDynamicColliderBoxes();
@@ -7751,7 +7757,7 @@ class Dp3WebApp {
         this.practiceHud.update(this.practiceSession.getSnapshot());
         if (this.latestSnap && me) {
           this.updateHud(this.latestSnap, me);
-          this.roomChip.textContent = `Solo Practice · ${formatMapLabel(this.currentMap?.name ?? 'Arena')}`;
+          updateText(this.roomChip, `Solo Practice · ${formatMapLabel(this.currentMap?.name ?? 'Arena')}`);
         }
       }
 
@@ -7866,7 +7872,7 @@ class Dp3WebApp {
         this.freeCamActive = false;
         this.chaseCamInitialized = false;
         this.lastChaseTargetId = null;
-        this.elimOverlay.classList.add('hidden');
+        this.elimOverlay.classList.toggle('hidden', true);
         this.lobbyDirector.update(
           dtSec,
           this.latestSnap,
@@ -7945,19 +7951,12 @@ class Dp3WebApp {
         this.engine.camera.position.copy(TMP_CAM);
         this.engine.camera.lookAt(TMP_LOOK);
         this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
-        this.elimOverlay.classList.add('hidden');
-        this.updateSpectateBanner(
-          true,
-          'free',
-          'Free Cam',
-          'Free Spectator · WASD Fly · [LMB] Chase Player · [Space] Return to Chase',
-          '#38bdf8',
-        );
+        this.elimOverlay.classList.toggle('hidden', true);
       } else {
         this.freeCamActive = false;
         const target = this.resolveChaseTarget(this.latestSnap, me);
         if (target) {
-          this.elimOverlay.classList.add('hidden');
+          this.elimOverlay.classList.toggle('hidden', true);
           const rem = this.remotes.get(target.id);
           let tx = target.origin[0];
           let ty = target.origin[1];
@@ -8085,18 +8084,9 @@ class Dp3WebApp {
           this.engine.camera.lookAt(TMP_LOOK);
           this.sound.updateListener(TMP_CAM, TMP_FWD, TMP_UP);
 
-          const teamColor = getTeamColor(this.latestSnap.teamColors, target.team);
-          this.updateSpectateBanner(
-            true,
-            'chase',
-            this.chasePov === 'first' ? 'CHASE 1P' : 'CHASE 3P',
-            `SPECTATING: ${target.name} [${teamColor.toUpperCase()}] · [LMB] Next · [RMB] Prev · [V] 1st/3rd · [SPACE] Free-Cam`,
-            TEAM_CSS[teamColor],
-          );
         } else {
           this.lastChaseTargetId = null;
           this.chaseCamInitialized = false;
-          this.updateSpectateBanner(false, 'chase', '', '', '');
           this.lobbyDirector.update(
             dtSec,
             this.latestSnap,
@@ -8129,12 +8119,12 @@ class Dp3WebApp {
         this.cachedViewportW,
         this.cachedViewportH,
       );
-      this.updateSpectateBanner(false, 'chase', '', '', '');
       this.spectatorBroadcastHud.update({
         active: true,
         casterClean: this.broadcastCasterClean,
         cameraMode: this.getBroadcastCameraMode(me),
         followedPlayerId: broadcastFollowedId,
+        tick: this.latestSnap.tick,
         players: this.latestSnap.players,
         teamColors: this.latestSnap.teamColors,
         activeTeamCount: this.latestSnap.activeTeamCount,
@@ -8147,7 +8137,6 @@ class Dp3WebApp {
       this.freeCamActive = false;
       this.chaseCamInitialized = false;
       this.lastChaseTargetId = null;
-      this.updateSpectateBanner(false, 'chase', '', '', '');
       this.engine.setUnderwaterState(false);
       this.cancelGrenadeCook();
       this.fpRig.root.visible = false;

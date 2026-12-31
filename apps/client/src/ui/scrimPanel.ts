@@ -1252,7 +1252,6 @@ export class ScrimPanelController {
     const active = scrim!;
     const summary = computeScrimReadySummary(active, ctx);
     const titleText = formatScrimPhaseBanner(active, ctx);
-    const safeSlug = sanitizeDisplayToken(active.slug ?? '', 32, 'scrim');
 
     this.bannerEl.style.display = 'flex';
     this.bannerVisible = true;
@@ -1262,10 +1261,10 @@ export class ScrimPanelController {
     this.bannerTitleEl.textContent = titleText;
     if (active.phase === 'warmup' || active.phase === 'halftime') {
       const readyHint = summary.localReady ? 'You are READY' : 'Press ESC to Ready Up';
-      this.bannerSubEl.textContent = `Scrim #${safeSlug} • ${readyHint}`;
+      this.bannerSubEl.textContent = readyHint;
       this.bannerSubEl.style.display = 'block';
     } else {
-      this.bannerSubEl.textContent = `Scrim #${safeSlug}`;
+      this.bannerSubEl.textContent = 'Private scrim';
       this.bannerSubEl.style.display = 'block';
     }
 
