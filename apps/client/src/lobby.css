@@ -1,0 +1,281 @@
+/* Keep the game and pause HUD independent of the opening menu. */
+#lobby-overlay {
+  --signal: #9dff22;
+  --muted: #bdc5c9;
+  --line: #ffffff32;
+  --mono: 650 12px var(--font-mono);
+  --gutter: clamp(24px, 6vw, 132px);
+  padding: 0;
+  background: #070b0d;
+  backdrop-filter: none;
+}
+#arena-stage, #arena-stage::after, #arena-stage .map-thumbnail {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+#arena-stage { overflow: hidden; }
+.map-thumbnail { display: block; background: linear-gradient(135deg,#213235,#0e151b); }
+.map-thumbnail img { width: 100%; height: 100%; object-fit: cover; display: block; }
+#arena-stage::after {
+  content: '';
+  background:
+    linear-gradient(90deg, #030708f5, #030708bb 26%, #03070830 65%, transparent),
+    linear-gradient(0deg, #040809fa 1%, #040809af 21%, transparent 60%, #040809ab);
+}
+#lobby-overlay .lobby-card {
+  position: relative;
+  width: 100%;
+  max-height: 100%;
+  padding: 0 var(--gutter) 32px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  scroll-padding-top: 16px;
+  scrollbar-width: thin;
+}
+#lobby-overlay:not(.in-match-pause):has(#lobby-tab-play.active) .lobby-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+#lobby-overlay .lobby-header { margin: 0; }
+.studio-mark {
+  position: absolute;
+  top: 0;
+  height: 80px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-weight: 800;
+  font-size: 17px;
+  letter-spacing: -.04em;
+}
+#lobby-overlay .lobby-tabs {
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  gap: clamp(12px,3vw,64px);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 0;
+  margin: 0;
+  min-height: 80px;
+  background: none;
+  border-radius: 0;
+}
+#lobby-overlay .lobby-tab {
+  position: relative;
+  padding: 0 3px;
+  color: #d3d7d9;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  font: 700 15px var(--font-sans);
+  letter-spacing: -.015em;
+}
+#lobby-overlay .lobby-tab.active, #lobby-overlay .lobby-tab:hover { color: var(--signal); }
+.lobby-tab::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 3px;
+  background: currentColor;
+  transform: scaleX(0);
+}
+.lobby-tab.active::after { transform: scaleX(1); }
+#lobby-overlay :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+#lobby-overlay .lobby-brand, #lobby-overlay .lobby-cam-badge { display: none; }
+#lobby-overlay:not(.in-match-pause):has(#lobby-tab-play.active) .lobby-brand {
+  display: block;
+  position: absolute;
+  top: clamp(110px, 18vh, 240px);
+  pointer-events: none;
+}
+#lobby-overlay .lobby-brand h1 {
+  font-size: clamp(52px,6.7vw,126px);
+  font-weight: 950;
+  font-style: italic;
+  letter-spacing: -.052em;
+  line-height: 1;
+  margin: 0 0 12px -.05em;
+  text-shadow: 0 4px 28px #05090b55;
+}
+.lobby-brand .subtitle { font-size: 14px; color: #e0e5e6; }
+#tab-panel-play { margin-top: auto; }
+#lobby-overlay .play-tab-grid {
+  grid-template-columns: minmax(328px, 388px) minmax(360px, 535px);
+  justify-content: space-between;
+  align-items: end;
+  gap: 42px;
+  padding-top: calc(clamp(110px, 18vh, 240px) - 80px + clamp(52px,6.7vw,126px) + 76px);
+  padding-bottom: 3vh;
+}
+#lobby-overlay .play-hero-col { min-width: 0; }
+#lobby-overlay .field-label, .arena-kicker {
+  font: var(--mono);
+  color: #e9ecee;
+  letter-spacing: .045em;
+  margin-bottom: 9px;
+}
+#lobby-overlay .callsign-input {
+  background: #060b10c9;
+  border: 1px solid var(--line);
+  font: 650 16px var(--font-sans);
+  border-radius: 6px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+#lobby-overlay .btn-play-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: 850 21px var(--font-sans);
+  letter-spacing: -.04em;
+  color: #091103;
+  border: 0;
+  border-radius: 6px;
+  background: var(--signal);
+  padding: 16px 20px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  box-shadow: 0 5px 24px #9dff2214;
+}
+#lobby-overlay .btn-play-hero::after { content: '→'; font-size: 25px; line-height: 1; }
+#lobby-overlay .btn-play-hero:hover { background: #baff67; }
+#lobby-overlay .play-secondary-row .btn-secondary {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #0e1418d9;
+  color: #f6f8f9;
+  font: 650 13px var(--font-sans);
+  letter-spacing: -.01em;
+  box-shadow: none;
+  padding: 12px 8px;
+}
+#lobby-overlay .play-hero-actions { grid-template-columns: 1.35fr 1fr; }
+#lobby-overlay .play-secondary-row button:hover, #lobby-overlay .room-row:hover { background:#263027; border-color: var(--signal); }
+#status-line { min-height: 16px; margin: 14px 0 0; font-size: 11px; overflow-wrap:anywhere; }
+#invite-text { overflow-wrap: anywhere; }
+.play-rooms-col { min-width: 0; }
+.arena-line { display: flex; gap: 12px; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+#arena-name { margin: 0; font-size: clamp(28px,3vw,54px); letter-spacing: -.055em; line-height: 1; overflow-wrap: anywhere; }
+.arena-kicker { color: var(--signal); text-shadow: 0 1px 5px #000; }
+.browse-maps {
+  color: white;
+  cursor: pointer;
+  padding: 8px 0;
+  background: none;
+  border: 0;
+  font: 700 14px var(--font-sans);
+  white-space: nowrap;
+}
+.browse-maps span { color: var(--signal); }
+#arena-rail { display: grid; gap: 9px; grid-template-columns: repeat(4, minmax(0,1fr)); }
+#arena-rail button {
+  padding: 0;
+  border-radius: 6px;
+  border: 0;
+  outline: 1px solid var(--line);
+  background: #0b1012;
+  cursor: pointer;
+  font: 700 12px var(--font-sans);
+  color: #f3f6f7;
+  overflow: hidden;
+  line-height: 28px;
+}
+#arena-rail .map-thumbnail { aspect-ratio: 16/9; overflow: hidden; }
+#arena-rail [aria-pressed=true], #arena-rail button:hover, #arena-rail button:focus-visible {
+  color: var(--signal);
+  outline: 2px solid currentColor;
+}
+#lobby-overlay .room-label { margin-top: 28px; }
+#lobby-overlay .room-label .hint-inline { color: #c0c9cc; }
+#lobby-overlay:not(.in-match-pause):has(#lobby-tab-play.active) #dp3-mobile-lobby-banner {
+  order: 3;
+  flex-shrink: 0;
+  margin: 12px 0 0;
+}
+#lobby-overlay[data-private-invite] :is(.room-label, #rooms-list, #new-room-btn, #arena-rail, .browse-maps) { display: none; }
+#lobby-overlay[data-private-invite] .arena-chooser { display: block; }
+#lobby-overlay[data-private-invite] #arena-name { text-shadow: 0 2px 12px #000; }
+.room-label::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; background: var(--signal); }
+#rooms-list { margin-bottom: 0; max-height: 172px; padding: 3px; margin-inline: -3px; }
+#lobby-overlay .room-row {
+  flex: none;
+  padding: 9px 12px 9px 9px;
+  gap: 12px;
+  font-family: var(--font-sans);
+  background: #0d1316eb;
+  color: white;
+  text-align: left;
+  border-radius: 7px;
+  border-color: var(--line);
+}
+.room-row .map-thumbnail { width: 85px; height: 54px; flex: none; border-radius: 4px; overflow: hidden; }
+.room-row > div:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.room-row .room-name { font-size: 14px; }
+.room-row .room-pop { font-size: 11px; }
+.room-row .room-sub { margin-top: 5px; }
+#lobby-overlay:is(.in-match-pause,:not(:has(#lobby-tab-play.active))) .lobby-card {
+  width: min(1160px,96vw);
+  max-height: 94dvh;
+  padding: 0 24px 24px;
+  background: #070c10f5;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+#lobby-overlay:is(.in-match-pause,:not(:has(#lobby-tab-play.active))) .studio-mark { display:none; }
+#lobby-overlay:is(.in-match-pause,:not(:has(#lobby-tab-play.active))) .lobby-tabs { margin-bottom: 20px; min-height: 56px; }
+#lobby-overlay.in-match-pause .play-tab-grid { padding: 0; }
+#lobby-overlay.in-match-pause { background: #060c0f80; }
+.in-match-pause #arena-stage, .in-match-pause .arena-chooser,
+#lobby-overlay:has(#invite-banner:not(.hidden)) .arena-chooser { display: none; }
+#lobby-overlay.in-match-pause .pause-quick-bar { margin-top: 16px; }
+@media(max-width:1020px) {
+  #lobby-overlay .lobby-tabs { justify-content:flex-end; }
+  #lobby-overlay { --gutter: 4vw; }
+  #lobby-overlay .play-tab-grid { gap: 26px; }
+}
+@media(max-width:800px) {
+  #lobby-overlay .play-tab-grid { grid-template-columns: minmax(0,1fr); gap: 24px; padding: 138px 0 12px; }
+  #tab-panel-play { flex: none; }
+  #lobby-overlay .lobby-tabs { flex-shrink: 0; }
+  #lobby-overlay .btn-play-hero { font-size: 18px; }
+  #lobby-overlay:not(.in-match-pause) .play-secondary-row .btn-secondary { font-size: 12px; }
+  #lobby-overlay .room-sub { overflow-wrap: anywhere; }
+  #lobby-overlay .lobby-brand h1 { font-size: clamp(32px,9.8vw,60px); }
+  #lobby-overlay:not(.in-match-pause):has(#lobby-tab-play.active) .lobby-brand { top: 138px; }
+  #lobby-overlay .lobby-tabs { justify-content:space-between; gap:4px; min-height: 46px; margin-top: 54px; }
+  #lobby-overlay .lobby-tab { font-size: clamp(11px,3vw,14px); }
+  .studio-mark { height:56px; font-size:14px; }
+  .studio-mark img { width:26px; height:26px; }
+  #lobby-overlay .lobby-brand .subtitle { font-size:12px; }
+  #lobby-overlay .play-tab-grid { align-items:start; }
+  #lobby-overlay:is(.in-match-pause,:not(:has(#lobby-tab-play.active))) .lobby-card { padding: 0 11px 16px; }
+  #lobby-overlay:is(.in-match-pause,:not(:has(#lobby-tab-play.active))) .lobby-tabs { margin-top:0; }
+  #arena-stage::after { background:linear-gradient(180deg,#060b0ebd, #060b0e42 18%,#060b0ed9 54%,#060b0ef5); }
+  #arena-stage img { object-position: 65% center; }
+  #lobby-overlay .room-label { margin-top: 22px; }
+  .room-row .map-thumbnail { width: 60px; height: 48px; }
+  .room-row .room-pop { max-width: 70px; }
+}
+@media(min-width:801px) and (max-height:760px) {
+  #lobby-overlay .lobby-brand h1 { font-size: min(6.7vw, 76px); }
+  #lobby-overlay:not(.in-match-pause):has(#lobby-tab-play.active) .lobby-brand { top: 114px; }
+  #lobby-overlay .play-tab-grid { padding-bottom: 0; }
+  #lobby-overlay .lobby-card { padding-bottom: 20px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lobby-tab::after, #arena-rail img, .btn-play-hero::after { transition: transform .22s ease; }
+  #arena-rail button:hover img { transform: scale(1.065); }
+  .btn-play-hero:hover::after { transform: translateX(4px); }
+  #arena-stage img { animation: arena-in .42s ease-out; }
+  #lobby-overlay:not(.in-match-pause) .lobby-brand { animation: reveal-title .36s ease-out; }
+  @keyframes arena-in { from { opacity:.4; transform:scale(1.035); } }
+  @keyframes reveal-title { from { opacity:0; transform:translateY(8px); } }
+}
+
+#play-btn:disabled, #spectate-btn:disabled { opacity: .58; cursor: progress; }

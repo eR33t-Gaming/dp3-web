@@ -202,6 +202,26 @@ export function tryWaterExitStepInto(
   return -1;
 }
 
+// Slots 0..2 are the three walk modes, 3..4 the two ramp modes.
+// Each direction from a node shares the same initial vertical clearance.
+type LiftHeights = (number | null)[];
+
+function probeLift(
+  x: number, y: number, z: number, maxs: Vec3, lift: number,
+  collider: BspCollider, heights: LiftHeights | undefined, slot: number,
+): number | null {
+  const cached = heights?.[slot];
+  if (cached !== undefined) return cached;
+  SCRATCH_P0[0] = SCRATCH_P1[0] = x;
+  SCRATCH_P0[1] = SCRATCH_P1[1] = y;
+  SCRATCH_P0[2] = z;
+  SCRATCH_P1[2] = z + lift;
+  const up = collider.traceBoxInto(PLAYER_MINS, maxs, SCRATCH_P0, SCRATCH_P1, MASK_PLAYERSOLID, TR_A);
+  const topZ = up.allsolid ? null : up.endpos[2];
+  if (heights) heights[slot] = topZ;
+  return topZ;
+}
+
 /**
  * Multi-substep continuous DP2 ramp & stair probe (`<= 45°` walkable slopes and `<= 18u` Q2 stair risers).
  *
@@ -218,6 +238,13 @@ export function tryRampClimbStepInto(
   toY: number,
   collider: BspCollider,
   outPos: Vec3,
+): number {
+  return probeRamp(fx, fy, fz, toX, toY, collider, outPos);
+}
+
+function probeRamp(
+  fx: number, fy: number, fz: number, toX: number, toY: number,
+  collider: BspCollider, outPos: Vec3, liftZ?: LiftHeights,
 ): number {
   const dist2d = Math.hypot(toX - fx, toY - fy);
   if (dist2d < 24) return -1;
@@ -239,18 +266,11 @@ export function tryRampClimbStepInto(
       const nx = s === steps ? toX : fx + dx * s;
       const ny = s === steps ? toY : fy + dy * s;
 
-      SCRATCH_P0[0] = cx;
-      SCRATCH_P0[1] = cy;
-      SCRATCH_P0[2] = cz;
-      SCRATCH_P1[0] = cx;
-      SCRATCH_P1[1] = cy;
-      SCRATCH_P1[2] = cz + lift;
-      const upTr = collider.traceBoxInto(PLAYER_MINS, maxs, SCRATCH_P0, SCRATCH_P1, MASK_PLAYERSOLID, TR_A);
-      if (upTr.allsolid) {
+      const topZ = probeLift(cx, cy, cz, maxs, lift, collider, s === 1 ? liftZ : undefined, 3 + crouchMode);
+      if (topZ === null) {
         ok = false;
         break;
       }
-      const topZ = upTr.endpos[2];
 
       SCRATCH_P0[0] = cx;
       SCRATCH_P0[1] = cy;
@@ -424,6 +444,7 @@ export class BspNavGraph {
     toY: number,
     collider: BspCollider,
     outPos: Vec3,
+    liftZ?: LiftHeights,
   ): number {
     // Physics-faithful single substep:
     //  mode 0: standard walk/stair/gentle slope (PM_STEPSIZE = 18u -> lift 20u)
@@ -435,15 +456,8 @@ export class BspNavGraph {
       const maxs = mode === 2 ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS;
       const lift = mode === 1 ? 45 : 20;
 
-      SCRATCH_P0[0] = fx;
-      SCRATCH_P0[1] = fy;
-      SCRATCH_P0[2] = fz;
-      SCRATCH_P1[0] = fx;
-      SCRATCH_P1[1] = fy;
-      SCRATCH_P1[2] = fz + lift;
-      const upTr = collider.traceBoxInto(PLAYER_MINS, maxs, SCRATCH_P0, SCRATCH_P1, MASK_PLAYERSOLID, TR_A);
-      if (upTr.allsolid) continue;
-      const topZ = upTr.endpos[2];
+      const topZ = probeLift(fx, fy, fz, maxs, lift, collider, liftZ, mode);
+      if (topZ === null) continue;
 
       SCRATCH_P0[0] = fx;
       SCRATCH_P0[1] = fy;
@@ -486,6 +500,7 @@ export class BspNavGraph {
     toY: number,
     collider: BspCollider,
     outPos: Vec3,
+    liftZ?: LiftHeights,
   ): number {
     // Returns -1 if blocked, otherwise edgeFlags (>= 0)
     const fx = from[0];
@@ -493,13 +508,13 @@ export class BspNavGraph {
     const fz = from[2];
 
     // Fast path: flat walk or low single-jump step directly across cell
-    const directFlags = this.trySubStep(fx, fy, fz, toX, toY, collider, outPos);
+    const directFlags = this.trySubStep(fx, fy, fz, toX, toY, collider, outPos, liftZ);
     if (directFlags >= 0) return directFlags;
 
     // 2-substep ramp/stair probe (climbs gentle/medium ramps & stairs)
     const midX = (fx + toX) * 0.5;
     const midY = (fy + toY) * 0.5;
-    const f1 = this.trySubStep(fx, fy, fz, midX, midY, collider, SCRATCH_P2);
+    const f1 = this.trySubStep(fx, fy, fz, midX, midY, collider, SCRATCH_P2, liftZ);
     if (f1 >= 0) {
       const mx = SCRATCH_P2[0];
       const my = SCRATCH_P2[1];
@@ -511,7 +526,7 @@ export class BspNavGraph {
     }
 
     // 3..6-substep continuous 40-45 deg ramp/stair probe (bridges coarse 104-112u cells cleanly!)
-    const rampFlags = tryRampClimbStepInto(fx, fy, fz, toX, toY, collider, outPos);
+    const rampFlags = probeRamp(fx, fy, fz, toX, toY, collider, outPos, liftZ);
     if (rampFlags >= 0) return rampFlags;
 
     // Deep water moat swim-up & water-jump bank exit probe (`castle1`, `pbcup_2fort5`, `midnight2`)
@@ -908,7 +923,9 @@ export class BspNavGraph {
       let merged = false;
       for (let k = 0; k < ladCols.length; k++) {
         const c = ladCols[k];
-        if (b.maxs[0] >= c.minX - 48 && b.mins[0] <= c.maxX + 48 && b.maxs[1] >= c.minY - 48 && b.mins[1] <= c.maxY + 48) {
+        // Rungs can have vertical gaps, but their footprints must touch or overlap.
+        // Merging nearby ladders can pair one ladder's approach with another's height.
+        if (b.maxs[0] >= c.minX && b.mins[0] <= c.maxX && b.maxs[1] >= c.minY && b.mins[1] <= c.maxY) {
           if (b.mins[0] < c.minX) c.minX = b.mins[0];
           if (b.maxs[0] > c.maxX) c.maxX = b.maxs[0];
           if (b.mins[1] < c.minY) c.minY = b.mins[1];
@@ -960,7 +977,12 @@ export class BspNavGraph {
     let qHead = 0;
     const stepPos: Vec3 = [0, 0, 0];
     const revCheckPos: Vec3 = [0, 0, 0];
+    // The initial vertical trace depends only on the origin and movement mode.
+    // Reuse its height (null if blocked) across outbound directions,
+    // never for reverse checks or the second half of a step.
+    const liftZ: LiftHeights = [];
     while (qHead < bfsQueue.length) {
+      liftZ.length = 0;
       const curId = bfsQueue[qHead++];
       const curPos = this.nodes[curId].pos;
 
@@ -970,7 +992,7 @@ export class BspNavGraph {
         const tx = curPos[0] + dx * cell;
         const ty = curPos[1] + dy * cell;
 
-        let flags = this.tryWalkStep(curPos, tx, ty, collider, stepPos);
+        let flags = this.tryWalkStep(curPos, tx, ty, collider, stepPos, liftZ);
         if (flags >= 0) {
           const nextId = addOrGetNode(stepPos);
           if (nextId >= 0 && nextId !== curId) {
@@ -991,7 +1013,7 @@ export class BspNavGraph {
           // Narrow doorway / ramp throat rescue: half-step along cardinal axis
           const hx = curPos[0] + dx * (cell * 0.56);
           const hy = curPos[1] + dy * (cell * 0.56);
-          flags = this.tryWalkStep(curPos, hx, hy, collider, stepPos);
+          flags = this.tryWalkStep(curPos, hx, hy, collider, stepPos, liftZ);
           if (flags >= 0) {
             const nextId = addOrGetNode(stepPos);
             if (nextId >= 0 && nextId !== curId) {

@@ -207,6 +207,24 @@ export class BspCollider {
     contentMask: number,
     out: TraceResult,
   ): TraceResult {
+    return this.traceRayInternal(start, end, contentMask, out, false);
+  }
+
+  // An obstruction is final for visibility, even if a later brush is closer.
+  // Keep the partial result private so full traces always resolve the nearest hit.
+  private readonly visibilityTrace = createTraceResult();
+
+  rayBlocked(start: Vec3, end: Vec3, contentMask: number = MASK_SHOT): boolean {
+    return this.traceRayInternal(start, end, contentMask, this.visibilityTrace, true).hit;
+  }
+
+  private traceRayInternal(
+    start: Vec3,
+    end: Vec3,
+    contentMask: number,
+    out: TraceResult,
+    anyHit: boolean,
+  ): TraceResult {
     const sx = start[0];
     const sy = start[1];
     const sz = start[2];
@@ -333,6 +351,10 @@ export class BspCollider {
           if (missed) continue;
 
           if (!startout) {
+            if (anyHit) {
+              out.hit = true;
+              return out;
+            }
             out.startsolid = true;
             if (!getout) {
               out.allsolid = true;
@@ -343,6 +365,10 @@ export class BspCollider {
           }
 
           if (enterFrac < leaveFrac && enterFrac > -1 && enterFrac < out.fraction) {
+            if (anyHit) {
+              out.hit = true;
+              return out;
+            }
             out.fraction = enterFrac < 0 ? 0 : enterFrac;
             if (hasClip) {
               out.planeNormal[0] = clipNX;

@@ -557,7 +557,9 @@ export function buildScrimInviteUrl(slug: string, baseOriginAndPath?: string): s
       base = '/';
     }
   }
-  const normalizedBase = base.replace(/\?.*$/, '').replace(/#.*$/, '') || '/';
+  // Never carry a previous path-based invite into a different room's share link.
+  const normalizedBase = (base.split(/[?#]/, 1)[0] || '/')
+    .replace(/^((?:https?:\/\/[^/]+)?)\/scrim(?:\/.*|%2f.*)?$/i, '$1/');
   return `${normalizedBase}?scrim=${encodeURIComponent(normalized)}`;
 }
 

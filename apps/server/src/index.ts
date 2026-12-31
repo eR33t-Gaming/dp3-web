@@ -724,6 +724,12 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
         }
 
         if (msg.type === 'join') {
+          // A stale room card may send a private room ID without the invite slug.
+          // Reject it before leaving the current game or using public matchmaking.
+          if (msg.scrimSlug === undefined && typeof msg.roomId === 'string' && /^scrim-/i.test(msg.roomId.trim())) {
+            conn.send({ type: 'error', message: 'Use the private scrim invite to join this room.' });
+            return;
+          }
           let scrimSlug: string | undefined;
           if (msg.scrimSlug !== undefined) {
             const normalized = normalizeScrimSlug(msg.scrimSlug);

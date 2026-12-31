@@ -661,8 +661,7 @@ export class BotDirector {
       !this.world.isLineBlockedBySmoke(eye, SCRATCH_EYE_B) &&
       !this.isLineBlockedByDoor(eye, SCRATCH_EYE_B, doors)
     ) {
-      const tr = this.world.collider.traceRayInto(eye, SCRATCH_EYE_B, MASK_SHOT, TR_LOS);
-      if (!tr.hit) return true;
+      if (!this.world.collider.rayBlocked(eye, SCRATCH_EYE_B, MASK_SHOT)) return true;
     }
     // Check head peek over waist-high bunkers within medium range (tightened slightly on dense maps for <0.15ms AI budget)
     const headPeekDistSq = this.nav.nodes.length > 650 ? 820 * 820 : 1150 * 1150;
@@ -672,8 +671,7 @@ export class BotDirector {
         !this.world.isLineBlockedBySmoke(eye, SCRATCH_EYE_B) &&
         !this.isLineBlockedByDoor(eye, SCRATCH_EYE_B, doors)
       ) {
-        const trHead = this.world.collider.traceRayInto(eye, SCRATCH_EYE_B, MASK_SHOT, TR_LOS);
-        if (!trHead.hit) return true;
+        if (!this.world.collider.rayBlocked(eye, SCRATCH_EYE_B, MASK_SHOT)) return true;
       }
     }
     return false;

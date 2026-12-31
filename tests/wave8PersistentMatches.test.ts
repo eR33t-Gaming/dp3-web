@@ -652,6 +652,63 @@ describe('Wave 8 Team 1: Corrupt, empty, truncated & invalid-shape JSON startup 
     });
   }
 
+  it('keeps private matches out of public reads, recaps and rankings before and after restart', async () => {
+    const dataDir = makeTempDataDir();
+    const historyFile = path.join(dataDir, MATCH_HISTORY_FILENAME);
+    const make = (matchId: string, roomId: string, name: string, endedAtMs: number) =>
+      makeMatchSummary({
+        matchId, roomId, mapName: 'pbcup', endedAtMs,
+        players: [makePlayerSummary({ id: name, name, team: 1, kills: 9, mvpScore: 99 })],
+      });
+    const open = make('public-match', 'room-1', 'PublicPlayer', 1000);
+    const legacy = make('hidden-legacy', 'scrim-closed', 'PrivateLegacy', 2000);
+    const tagged = { ...make('hidden-tagged', 'room-2', 'PrivateTagged', 3000), scrimSlug: 'closed' };
+    const unknown = make('hidden-unknown', '', 'PrivateUnknown', 4000);
+    const flagged = { ...make('hidden-flag', 'room-3', 'PrivateFlagged', 5000), isScrim: true };
+    fs.writeFileSync(historyFile, JSON.stringify([legacy, open]));
+    for (const initial of [true, false]) {
+      const srv = createDp3Server({ pballDir: '__standalone__', dataDir });
+      try {
+        const port = await listenServer(srv);
+        if (initial) {
+          srv.manager.recordCompletedMatch(tagged);
+          srv.manager.recordCompletedMatch(unknown);
+          srv.manager.recordCompletedMatch(flagged);
+        }
+        expect(srv.manager.matchHistory.size).toBe(1);
+        expect(srv.manager.matchStore.size).toBe(1);
+        expect(srv.manager.matchStore.getLatest()?.matchId).toBe(open.matchId);
+        const recent = await rawHttpGet(port, '/api/matches/recent?limit=1');
+        expect(recent.status).toBe(200);
+        expect(JSON.parse(recent.body)).toMatchObject({ count: 1, matches: [{ matchId: open.matchId }] });
+        const all = await rawHttpGet(port, '/api/matches/recent');
+        expect(JSON.parse(all.body).count).toBe(1);
+        expect(all.body).not.toMatch(/Private|closed|hidden-/);
+        expect(JSON.parse(all.body).matches[0].discordRecap).toBeTruthy();
+        expect((await rawHttpGet(port, '/api/matches/public-match')).status).toBe(200);
+        const missing = await rawHttpGet(port, '/api/matches/no-such-match');
+        expect(missing.status).toBe(404);
+        for (const match of [tagged, legacy, unknown, flagged]) {
+          expect(srv.manager.matchStore.has(match.matchId)).toBe(false);
+          const detail = await rawHttpGet(port, '/api/matches/' + match.matchId);
+          expect(detail.status).toBe(404);
+          expect(detail.body).toBe(missing.body);
+          expect(detail.headers['cache-control']).toBe('no-store');
+        }
+        const leaders = await rawHttpGet(port, '/api/leaderboard?map=pbcup');
+        expect(JSON.parse(leaders.body)).toMatchObject({
+          publicOnly: true, totalMatchesAnalyzed: 1, updatedAtMs: open.endedAtMs,
+        });
+        expect(leaders.body).toContain('PublicPlayer');
+        expect(leaders.body).not.toContain('Private');
+        // Visibility must not erase historical data on the next atomic save.
+        expect(JSON.parse(fs.readFileSync(historyFile, 'utf8')).matches).toHaveLength(5);
+      } finally {
+        await srv.close();
+      }
+    }
+  });
+
   it('tolerates legacy bare-array JSON while filtering out malformed entries', () => {
     const dataDir = makeTempDataDir();
     const historyFile = path.join(dataDir, MATCH_HISTORY_FILENAME);

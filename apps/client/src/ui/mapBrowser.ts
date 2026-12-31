@@ -1,4 +1,12 @@
 import { TeamColor, TeamColorsMap, TeamId, getTeamColor } from '@dp3/bsp';
+import { mapThumbnail } from './mapThumbnail.js';
+
+// BSP titles can include a tournament, map credit and edit history. Preserve that
+// exact string on hover and in search, and show a short recognizable arena name.
+function shortMapName(entry: MapBrowserEntry): string {
+  const label = entry.name.replace(/^builtin_/, '').replaceAll('_', ' ');
+  return label.replace(/\bpbcup\b/gi, 'PBCup');
+}
 
 export type MapVaultTag =
   | 'speedball'
@@ -97,316 +105,298 @@ export interface MapBrowserOptions extends MapBrowserCallbacks {
 const MAP_BROWSER_STYLE_ID = 'dp3-map-browser-styles';
 
 const MAP_BROWSER_FALLBACK_CSS = `
+
 .dp3-map-browser {
+  --accent-map: #9dff22;
+  --map-row: clamp(132px, 17vh, 182px);
   display: flex;
   flex-direction: column;
+  container: vault / inline-size;
   gap: 10px;
   width: 100%;
   min-width: 0;
+  color: #fafcf8;
 }
-.dp3-map-toolbar {
+.dp3-map-browser button {
+  cursor: pointer;
+  font-family: inherit;
+}
+.dp3-map-browser button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -3px;
+}
+.dp3-map-toolbar, .dp3-map-tags, .dp3-map-swatches {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
+.dp3-map-toolbar { justify-content: space-between; }
 .dp3-map-search-wrap {
   position: relative;
-  flex: 1 1 210px;
-  min-width: 160px;
-  display: flex;
-  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+.dp3-map-search-wrap::before, .dp3-map-search-wrap::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  color: #a8b5ae;
+}
+.dp3-map-search-wrap::before {
+  left: 13px;
+  top: 10px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid;
+  border-radius: 50%;
+}
+.dp3-map-search-wrap::after {
+  left: 22px;
+  top: 22px;
+  width: 6px;
+  height: 2px;
+  background: currentColor;
+  transform: rotate(45deg);
 }
 .dp3-map-search {
+  box-sizing: border-box;
   width: 100%;
-  padding: 7px 30px 7px 11px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(12, 18, 27, 0.88);
-  color: var(--text, #eef3f8);
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
-  outline: none;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  height: 36px;
+  padding: 0 34px 0 36px;
+  background: #080b0bd9;
+  border-radius: 6px;
+  border: 1px solid #ffffff26;
+  font: 500 13px var(--font-sans, sans-serif);
+  color: inherit;
 }
-.dp3-map-search:focus {
-  border-color: var(--signal, #39d353);
-  box-shadow: 0 0 0 2px rgba(57, 211, 83, 0.18);
-}
-.dp3-map-search::placeholder {
-  color: rgba(148, 163, 184, 0.72);
-}
+.dp3-map-search:focus { outline: 1px solid var(--accent-map); }
+.dp3-map-search::-webkit-search-cancel-button { display: none; }
+.dp3-map-search::placeholder { color: #9fa9a6; }
 .dp3-map-search-clear {
   position: absolute;
-  right: 6px;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
+  inset: 0 0 0 auto;
+  width: 34px;
   border: none;
-  background: rgba(255, 255, 255, 0.1);
-  color: #cbd5e1;
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  background: transparent;
+  color: #dbdfde;
+  font-size: 19px;
 }
-.dp3-map-search-clear:hover {
-  background: rgba(255, 255, 255, 0.2);
-  color: #ffffff;
-}
-.dp3-map-search-clear.hidden {
-  display: none;
-}
-.dp3-map-count {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--muted, #94a3b8);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+.dp3-map-search-clear.hidden { display: none; }
+.dp3-map-count, .dp3-map-detail, .dp3-map-kicker {
+  font: 600 11px/1.4 var(--font-mono, monospace);
+  color: #bec8c5;
 }
 .dp3-map-tags {
-  display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-}
-.dp3-map-tag-btn {
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
   gap: 5px;
-  padding: 4px 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.045);
-  color: #cbd5e1;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
+}
+.dp3-map-tag-btn, .dp3-map-reset-btn, .dp3-map-load-btn {
+  color: #dbe2de;
+  background: #ffffff0a;
+  border: 1px solid #ffffff1f;
+  padding: 7px 10px;
+  border-radius: 5px;
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.03em;
-  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
-}
-.dp3-map-tag-btn:hover {
-  border-color: rgba(255, 255, 255, 0.34);
-  color: #ffffff;
-}
-.dp3-map-tag-btn.active {
-  border-color: var(--signal, #39d353);
-  background: rgba(57, 211, 83, 0.16);
-  color: #d6ffe0;
-}
-.dp3-map-tag-btn[data-map-tag='4-team'].active {
-  border-color: var(--amber, #fbbf24);
-  background: rgba(251, 191, 36, 0.16);
-  color: #fef3c7;
+  transition: background .15s, color .15s;
 }
 .dp3-map-tag-count {
-  font-size: 9.5px;
-  opacity: 0.74;
+  font-size: 10px;
+  margin-left: 6px;
+  opacity: .74;
   font-variant-numeric: tabular-nums;
+}
+.dp3-map-tag-btn:hover, .dp3-map-reset-btn:hover { background: #ffffff20; }
+.dp3-map-tag-btn.active, .dp3-map-preview .dp3-map-load-btn,
+.dp3-map-load-btn:hover, .dp3-map-load-btn:focus-visible {
+  background: var(--accent-map);
+  color: #0a1004;
+}
+.dp3-map-gallery {
+  display: grid;
+  grid-template-columns: 37% minmax(0, 1fr);
+  gap: 10px;
 }
 .dp3-map-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(170px, 100%), 1fr));
+  grid-auto-rows: var(--map-row);
   gap: 8px;
-  max-height: 296px;
+  max-height: calc(2 * var(--map-row) + 8px);
   overflow-y: auto;
-  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: #647068 transparent;
 }
-.dp3-map-card {
-  cursor: pointer;
+.dp3-map-card, .dp3-map-preview {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 8px;
+  min-width: 0;
+  background: #121816;
+}
+.dp3-map-gallery .map-thumbnail, .dp3-map-gallery .map-thumbnail img,
+.dp3-map-card::before, .dp3-map-preview::before, .dp3-map-card::after, .dp3-map-pick {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.dp3-map-gallery .map-thumbnail { z-index: -2; }
+.dp3-map-gallery .map-thumbnail img { object-fit: cover; }
+.dp3-map-card::before, .dp3-map-preview::before {
+  content: '';
+  z-index: -1;
+  background: linear-gradient(0deg, #040707fa, #040707ab 26%, transparent 62%);
+}
+.dp3-map-card::after {
+  content: '';
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px #ffffff2b;
+  border-radius: inherit;
+}
+.dp3-map-card:hover::after { box-shadow: inset 0 0 0 1px #ffffffaa; }
+.dp3-map-card.is-selected::after { box-shadow: inset 0 0 0 2px var(--accent-map); }
+.dp3-map-pick {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 11px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(15, 22, 33, 0.78);
-  color: var(--text, #eef3f8);
-  transition: border-color 0.12s ease, background 0.12s ease, transform 0.08s ease;
-  min-width: 0;
-}
-.dp3-map-card:hover {
-  transform: translateY(-1px);
-  border-color: rgba(255, 255, 255, 0.3);
-  background: rgba(22, 31, 45, 0.9);
-}
-.dp3-map-card.is-selected {
-  border-color: var(--signal, #39d353);
-  background: rgba(57, 211, 83, 0.1);
-  box-shadow: 0 0 0 1px rgba(57, 211, 83, 0.28);
-}
-.dp3-map-card.is-active {
-  border-color: var(--cyan, #38bdf8);
-}
-.dp3-map-card.is-selected.is-active {
-  border-color: var(--signal, #39d353);
-}
-.dp3-map-card-top {
-  display: flex;
+  justify-content: flex-end;
   align-items: flex-start;
-  justify-content: space-between;
-  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 10px;
+  text-align: left;
+  color: #fff;
 }
-.dp3-map-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: #f8fafc;
-  line-height: 1.25;
-  overflow: hidden;
+.dp3-map-title, .dp3-map-feature-title {
+  display: block;
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: -.035em;
+  text-transform: uppercase;
+  line-height: 1.1;
+  text-shadow: 0 1px 5px #000b;
+}
+.dp3-map-title, .dp3-map-detail, .dp3-map-tags-line {
+  max-width: 100%;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
-}
-.dp3-map-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.dp3-map-badge {
-  padding: 1.5px 5px;
-  border-radius: 4px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 9.5px;
-  font-weight: 800;
-  letter-spacing: 0.05em;
-  line-height: 1.25;
-}
-.dp3-map-badge-2t {
-  background: rgba(148, 163, 184, 0.16);
-  color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-}
-.dp3-map-badge-4t {
-  background: linear-gradient(135deg, rgba(251, 191, 36, 0.24), rgba(184, 107, 255, 0.24));
-  color: #fde68a;
-  border: 1px solid rgba(251, 191, 36, 0.62);
-}
-.dp3-map-badge-pbr {
-  background: rgba(57, 211, 83, 0.15);
-  color: #a6f3b2;
-  border: 1px solid rgba(57, 211, 83, 0.36);
-}
-.dp3-map-badge-bsp {
-  background: rgba(56, 189, 248, 0.14);
-  color: #bae6fd;
-  border: 1px solid rgba(56, 189, 248, 0.34);
-}
-.dp3-map-badge-web {
-  background: rgba(148, 163, 184, 0.14);
-  color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.25);
-}
-.dp3-map-meta-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
-  color: var(--muted, #94a3b8);
-}
-.dp3-map-slug {
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
+.dp3-map-card .dp3-map-detail { display: block; margin-top: 5px; max-width: calc(100% - 56px); }
 .dp3-map-swatches {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
+  position: absolute;
+  left: 9px;
+  top: 9px;
+  background: #050805ce;
+  padding: 5px 7px;
+  border-radius: 4px;
+  gap: 4px;
 }
 .dp3-map-swatch {
   width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--dp3-swatch-color, #94a3b8);
-}
-.dp3-map-desc {
-  font-size: 11px;
-  color: rgba(203, 213, 225, 0.8);
-  line-height: 1.3;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dp3-map-card-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: auto;
-  padding-top: 2px;
-}
-.dp3-map-chips {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.dp3-map-chip {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
-  color: #94a3b8;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 9px;
-  font-weight: 600;
+  height: 9px;
+  transform: skew(-12deg);
+  background: var(--dp3-swatch-color);
 }
 .dp3-map-load-btn {
-  cursor: pointer;
-  padding: 3.5px 9px;
-  border-radius: 6px;
-  border: 1px solid rgba(57, 211, 83, 0.55);
-  background: rgba(57, 211, 83, 0.14);
-  color: #d6ffe0;
-  font-family: var(--font-mono, ui-monospace, monospace);
   font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  flex-shrink: 0;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  font-weight: 850;
+  letter-spacing: .05em;
 }
-.dp3-map-load-btn:hover {
-  background: var(--signal, #39d353);
-  border-color: var(--signal, #39d353);
-  color: #051409;
+.dp3-map-card .dp3-map-load-btn {
+  position: absolute;
+  bottom: 5px;
+  right: 6px;
+  padding: 6px 7px;
 }
-.dp3-map-empty {
-  grid-column: 1 / -1;
+.dp3-map-card.is-active .dp3-map-load-btn { color: #9af5ff; background: #073239; }
+.dp3-map-card.is-selected .dp3-map-title { color: var(--accent-map); }
+.dp3-map-preview {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 20px 12px;
-  border-radius: 10px;
-  border: 1px dashed rgba(255, 255, 255, 0.16);
-  color: var(--muted, #94a3b8);
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 11.5px;
-  text-align: center;
+  justify-content: flex-end;
+  align-items: flex-start;
+  padding: 18px;
+  gap: 7px;
 }
-.dp3-map-reset-btn {
-  cursor: pointer;
-  padding: 4px 10px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.06);
-  color: #e2e8f0;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
+.dp3-map-preview::before {
+  background: linear-gradient(0deg, #050707, #050707a8 44%, transparent 83%);
+}
+.dp3-map-kicker {
+  margin-bottom: auto;
+  padding: 4px 7px;
+  font-weight: 800;
+  letter-spacing: .1em;
+  color: var(--accent-map);
+  background: #060b06e6;
+  border-left: 3px solid currentColor;
+}
+.dp3-map-feature-title {
+  font-size: clamp(23px, 3.2cqw, 38px);
+  max-width: 100%;
+  font-style: italic;
+  padding-right: .12em;
+  overflow-wrap: anywhere;
+}
+.dp3-map-feature-title, .dp3-map-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.dp3-map-tags-line {
+  font-size: 12px;
   font-weight: 700;
 }
-.dp3-map-reset-btn:hover {
-  border-color: rgba(255, 255, 255, 0.42);
-  background: rgba(255, 255, 255, 0.12);
+.dp3-map-desc { font-size: 12px; color: #dbdfde; }
+.dp3-map-preview .dp3-map-load-btn {
+  margin-top: 6px;
+  padding: 10px 18px;
+  font-size: 12px;
+}
+.dp3-map-preview .dp3-map-load-btn:hover { background: #c0ff76; }
+.dp3-map-preview .dp3-map-load-btn:focus-visible { outline-color: #172400; }
+.dp3-map-empty {
+  grid-column: 1 / -1;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  border: 1px dashed #ffffff40;
+  border-radius: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.dp3-map-preview:empty { display: none; }
+.dp3-map-grid:has(.dp3-map-card:only-child) {
+  grid-template-columns: 1fr;
+  grid-auto-rows: minmax(200px, 1fr);
+}
+.dp3-map-preview:empty + .dp3-map-grid { grid-column: 1 / -1; grid-template-columns: 1fr; }
+@container vault (max-width: 760px) {
+  .dp3-map-gallery { grid-template-columns: minmax(0, 1fr); }
+  .dp3-map-preview { min-height: 160px; padding: 12px; gap: 4px; }
+  .dp3-map-preview .dp3-map-load-btn { position: absolute; top: 6px; right: 12px; }
+  .dp3-map-desc { display: none; }
+  .dp3-map-grid:has(.dp3-map-card:only-child) { grid-auto-rows: var(--map-row); }
+  .dp3-map-tags { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .dp3-map-tag-btn { padding-inline: 0; }
+  .dp3-map-grid { grid-template-columns: repeat(auto-fill, minmax(min(140px, 100%), 1fr)); }
+}
+@container vault (max-width: 420px) {
+  .dp3-map-tag-count { display: none; }
+  .dp3-map-tag-btn { font-size: 11px; }
+  .dp3-map-count { max-width: 90px; font-size: 10px; text-align: right; }
+  .dp3-map-search { font-size: 16px; }
+  .dp3-map-title { font-size: 14px; }
+  .dp3-map-feature-title { font-size: 20px; }
+  .dp3-map-preview .dp3-map-detail { font-size: 10px; }
+  .dp3-map-preview .dp3-map-load-btn { padding: 8px 12px; }
+}
+@media (prefers-reduced-motion: no-preference) and (hover: hover) {
+  .dp3-map-card .map-thumbnail { transition: transform .35s ease-out; }
+  .dp3-map-card:hover .map-thumbnail, .dp3-map-card:focus-within .map-thumbnail { transform: scale(1.06); }
 }
 `;
 
@@ -742,6 +732,8 @@ export class MapBrowserController {
   private searchInputEl: HTMLInputElement | null = null;
   private clearBtnEl: HTMLButtonElement | null = null;
   private countEl: HTMLElement | null = null;
+  private previewEl: HTMLElement | null = null;
+  private readonly cards = new Map<string, { card: HTMLElement; pick: HTMLButtonElement; load: HTMLButtonElement }>();
   private gridEl: HTMLElement | null = null;
   private readonly tagButtons = new Map<MapBrowserTag, { btn: HTMLButtonElement; countEl: HTMLElement }>();
   private readonly cleanups: Array<() => void> = [];
@@ -852,11 +844,17 @@ export class MapBrowserController {
     }
     root.appendChild(tagsBar);
 
-    // 3. Scrollable map cards grid
+    // 3. Featured map and scrollable thumbnail gallery
+    const gallery = document.createElement('div');
+    gallery.className = 'dp3-map-gallery';
+    this.previewEl = document.createElement('div');
+    this.previewEl.className = 'dp3-map-preview';
+    gallery.appendChild(this.previewEl);
     const grid = document.createElement('div');
     grid.id = 'dp3-map-grid';
     grid.className = 'dp3-map-grid';
-    root.appendChild(grid);
+    gallery.appendChild(grid);
+    root.appendChild(gallery);
 
     const onSearchInput = (e?: Event) => {
       const targetVal = (e?.target as HTMLInputElement | undefined)?.value;
@@ -1042,7 +1040,7 @@ export class MapBrowserController {
     }
 
     this.syncTagPills();
-    this.renderCardsGrid();
+    this.syncSelection();
 
     this.renderCount++;
     return true;
@@ -1061,6 +1059,8 @@ export class MapBrowserController {
     this.searchInputEl = null;
     this.clearBtnEl = null;
     this.countEl = null;
+    this.previewEl = null;
+    this.cards.clear();
     this.gridEl = null;
     this.tagButtons.clear();
     this.lastRenderDigest = '';
@@ -1073,6 +1073,7 @@ export class MapBrowserController {
       tag: this.activeTag,
       teamCount: this.teamCount,
     });
+    this.renderCardsGrid();
     if (notify) {
       this.callbacks.onFilterChange?.(
         this.getFilter(),
@@ -1103,7 +1104,9 @@ export class MapBrowserController {
     const grid = this.gridEl;
     if (!grid) return;
 
+    this.cards.clear();
     clearElement(grid);
+    grid.scrollTop = 0;
 
     if (this.filteredEntries.length === 0) {
       const empty = document.createElement('div');
@@ -1134,137 +1137,105 @@ export class MapBrowserController {
       return;
     }
 
-    for (let i = 0; i < this.filteredEntries.length; i++) {
-      const entry = this.filteredEntries[i];
-      const isSelected = this.selectedMapName === entry.name;
-      const isActive = this.activeMapName === entry.name;
-      const teamBadge = formatMapTeamBadge(entry);
-      const sourceBadge = formatMapSourceBadge(entry);
-      const teamCount = teamBadge === '4T' ? 4 : 2;
-      const tags = inferMapBrowserTags(entry);
-
+    for (const entry of this.filteredEntries) {
+      const teamCount = inferMapTeamCount(entry);
       const card = document.createElement('div');
-      card.className =
-        `dp3-map-card${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`;
+      card.className = 'dp3-map-card';
       card.dataset.mapName = entry.name;
       card.dataset.teamCount = String(teamCount);
-      card.setAttribute('role', 'button');
-      card.setAttribute('tabindex', '0');
-      card.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      card.appendChild(mapThumbnail(entry.name));
 
-      // Card top: title + team/source badges
-      const top = document.createElement('div');
-      top.className = 'dp3-map-card-top';
+      // Sibling buttons keep select and load independently keyboard accessible.
+      const pick = document.createElement('button');
+      pick.type = 'button';
+      pick.className = 'dp3-map-pick';
+      pick.title = entry.title || entry.name;
+      pick.setAttribute('aria-label', `Select ${shortMapName(entry)}, ${teamCount} teams, ${pick.title}`);
+      const title = document.createElement('span');
+      title.className = 'dp3-map-title';
+      title.textContent = shortMapName(entry);
+      pick.appendChild(title);
 
-      const titleEl = document.createElement('div');
-      titleEl.className = 'dp3-map-title';
-      titleEl.textContent = entry.title || entry.name;
-      titleEl.title = entry.title || entry.name;
-      top.appendChild(titleEl);
-
-      const badges = document.createElement('div');
-      badges.className = 'dp3-map-badges';
-
-      const teamPill = document.createElement('span');
-      teamPill.className = `dp3-map-badge ${teamBadge === '4T' ? 'dp3-map-badge-4t' : 'dp3-map-badge-2t'}`;
-      teamPill.textContent = teamBadge;
-      badges.appendChild(teamPill);
-
-      const srcPill = document.createElement('span');
-      const srcClass =
-        sourceBadge === 'PBR'
-          ? 'dp3-map-badge-pbr'
-          : sourceBadge === 'BSP'
-            ? 'dp3-map-badge-bsp'
-            : 'dp3-map-badge-web';
-      srcPill.className = `dp3-map-badge ${srcClass}`;
-      srcPill.textContent = sourceBadge;
-      badges.appendChild(srcPill);
-
-      top.appendChild(badges);
-      card.appendChild(top);
-
-      // Meta row: slug + optional author + team color swatches
-      const metaRow = document.createElement('div');
-      metaRow.className = 'dp3-map-meta-row';
-
-      const slugEl = document.createElement('span');
-      slugEl.className = 'dp3-map-slug';
-      slugEl.textContent = entry.author ? `${entry.name} · ${entry.author}` : entry.name;
-      metaRow.appendChild(slugEl);
+      const detail = document.createElement('span');
+      detail.className = 'dp3-map-detail';
+      detail.textContent = entry.title || `${teamCount} teams`;
+      pick.appendChild(detail);
 
       const swatches = document.createElement('span');
       swatches.className = 'dp3-map-swatches';
       swatches.setAttribute('aria-hidden', 'true');
       const teamIds: readonly TeamId[] = teamCount === 4 ? [1, 2, 3, 4] : [1, 2];
-      for (let t = 0; t < teamIds.length; t++) {
-        const tc = getTeamColor(entry.teamColors, teamIds[t]);
+      for (const id of teamIds) {
         const dot = document.createElement('span');
         dot.className = 'dp3-map-swatch';
-        dot.style.setProperty('--dp3-swatch-color', TEAM_SWATCH_CSS[tc] ?? '#94a3b8');
+        dot.style.setProperty('--dp3-swatch-color', TEAM_SWATCH_CSS[getTeamColor(entry.teamColors, id)]);
         swatches.appendChild(dot);
       }
-      metaRow.appendChild(swatches);
-      card.appendChild(metaRow);
-
-      // Optional 1-line description
-      if (entry.description) {
-        const descEl = document.createElement('div');
-        descEl.className = 'dp3-map-desc';
-        descEl.textContent = entry.description;
-        descEl.title = entry.description;
-        card.appendChild(descEl);
-      }
-
-      // Footer: subtle tag chips + 1-click LOAD button
-      const foot = document.createElement('div');
-      foot.className = 'dp3-map-card-foot';
-
-      const chips = document.createElement('div');
-      chips.className = 'dp3-map-chips';
-      const maxChips = Math.min(tags.length, 3);
-      for (let c = 0; c < maxChips; c++) {
-        const chip = document.createElement('span');
-        chip.className = 'dp3-map-chip';
-        chip.textContent = TAG_LABEL_MAP[tags[c]] ?? tags[c];
-        chips.appendChild(chip);
-      }
-      foot.appendChild(chips);
-
-      const loadBtn = document.createElement('button');
-      loadBtn.type = 'button';
-      loadBtn.className = 'dp3-map-load-btn';
-      loadBtn.dataset.loadMap = entry.name;
-      loadBtn.textContent = isActive ? 'ACTIVE' : 'LOAD';
-      loadBtn.addEventListener('click', (e?: Event) => {
-        e?.stopPropagation?.();
-        this.selectedMapName = entry.name;
-        this.render();
-        this.callbacks.onSelectMap?.(entry);
-        this.callbacks.onLoadMap?.(entry);
-      });
-      foot.appendChild(loadBtn);
-
-      card.appendChild(foot);
-
+      pick.appendChild(swatches);
+      card.appendChild(pick);
       card.addEventListener('click', () => {
-        const changed = this.selectedMapName !== entry.name;
-        this.selectedMapName = entry.name;
-        if (changed) this.render();
+        this.setSelectedMap(entry.name);
         this.callbacks.onSelectMap?.(entry);
       });
 
-      card.addEventListener('keydown', (e?: Event) => {
-        const key = (e as KeyboardEvent | undefined)?.key;
-        if (key === 'Enter' || key === ' ') {
-          e?.preventDefault?.();
-          this.selectedMapName = entry.name;
-          this.render();
-          this.callbacks.onSelectMap?.(entry);
-        }
-      });
-
+      const load = this.loadButton(entry);
+      load.dataset.loadMap = entry.name;
+      card.appendChild(load);
+      this.cards.set(entry.name, { card, pick, load });
       grid.appendChild(card);
     }
+  }
+
+  private loadButton(entry: MapBrowserEntry): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'dp3-map-load-btn';
+    button.setAttribute('aria-label', `Load ${entry.title || entry.name}`);
+    button.addEventListener('click', (event) => {
+      event.stopPropagation();
+      this.setSelectedMap(entry.name);
+      this.callbacks.onSelectMap?.(entry);
+      this.callbacks.onLoadMap?.(entry);
+    });
+    return button;
+  }
+
+  // Keep focus, scroll position and decoded images intact when changing maps.
+  private syncSelection(): void {
+    for (const [name, { card, pick, load }] of this.cards) {
+      const selected = name === this.selectedMapName;
+      const active = name === this.activeMapName;
+      card.classList.toggle('is-selected', selected);
+      card.classList.toggle('is-active', active);
+      pick.setAttribute('aria-pressed', String(selected));
+      load.textContent = active ? 'ACTIVE' : 'LOAD';
+    }
+
+    const preview = this.previewEl;
+    if (!preview) return;
+    clearElement(preview);
+    const entry = this.filteredEntries.find((map) => map.name === this.selectedMapName)
+      ?? this.filteredEntries.find((map) => map.name === this.activeMapName)
+      ?? this.filteredEntries[0];
+    if (!entry) return;
+
+    preview.appendChild(mapThumbnail(entry.name, true));
+    const line = (className: string, text: string) => {
+      const el = document.createElement('div');
+      el.className = className;
+      el.textContent = text;
+      el.title = text;
+      preview.appendChild(el);
+    };
+    const active = entry.name === this.activeMapName;
+    const selected = entry.name === this.selectedMapName;
+    line('dp3-map-kicker', active ? 'ACTIVE MAP' : selected ? 'SELECTED MAP' : 'PREVIEW');
+    line('dp3-map-feature-title', shortMapName(entry));
+    line('dp3-map-detail', [entry.title, entry.author].filter(Boolean).join(' · ') || entry.name);
+    line('dp3-map-tags-line', inferMapBrowserTags(entry).map(tag => TAG_LABEL_MAP[tag]).join(' / '));
+    if (entry.description) line('dp3-map-desc', entry.description);
+    const load = this.loadButton(entry);
+    load.textContent = 'LOAD MAP';
+    preview.appendChild(load);
   }
 }

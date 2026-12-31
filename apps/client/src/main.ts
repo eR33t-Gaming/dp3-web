@@ -124,17 +124,15 @@ import {
   isWeaponVisualStyle,
   parsePlaytestQueryParam,
   parseReplayDeepLink,
-  parseScrimDeepLink,
-  parseSpectateDeepLink,
   toJoinTeamTarget,
   type BroadcastCameraMode,
   type DemoCatalogEntry,
   type MobileViewerMode,
   type PlaytestMoveState,
   type ScoreboardInput,
-  type ScrimDeepLink,
   type TeamSwitchChoice,
 } from './ui/index.js';
+import { LobbyInvite, parseScrimDeepLinkIntent, publicLobbyPath, roomHistoryPath } from './ui/lobbyInvite.js';
 import {
   PlayerInputState,
   createMoveAxesOutput,
@@ -220,6 +218,8 @@ import { WorldPickupsSystem } from './visuals/worldPickups.js';
 import { ContactShadowPool } from './visuals/contactShadows.js';
 import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
 import './style.css';
+import './lobby.css';
+import { mapThumbnail, mountArenaPicker } from './ui/mapThumbnail.js';
 
 interface ReactiveFlagUserData {
   flagMaterial?: ReactiveFlagMaterialHandle;
@@ -405,7 +405,7 @@ class Dp3WebApp {
   private readonly reconnectBanner: ReconnectBannerController;
   private pendingDemoDeepLinkSearch: string | null = null;
   private pendingDemoDeepLinkFilename: string | null = null;
-  private pendingScrimDeepLink: ScrimDeepLink | null = null;
+  private lobbyInvite = new LobbyInvite();
   private readonly remoteInterpClock = new AdaptiveInterpClock();
   private activeScrimState: ScrimState | null = null;
   private lastSession: {
@@ -504,7 +504,6 @@ class Dp3WebApp {
   private practiceActive = false;
   private readonly practicePlayerId = 'practice_local';
   private pendingPracticeDeepLink = false;
-  private pendingSpectateDeepLink = false;
   private broadcastCasterClean = false;
   private broadcastAutoDirector = false;
   private broadcastJumpTargetId: string | null = null;
@@ -555,6 +554,12 @@ class Dp3WebApp {
   private readonly clearInviteBtn = document.getElementById('clear-invite-btn') as HTMLButtonElement;
   private readonly nameInput = document.getElementById('player-name') as HTMLInputElement;
   private readonly mapSelect = document.getElementById('map-select') as HTMLSelectElement;
+  private readonly syncArenaPicker = mountArenaPicker(this.mapSelect, formatMapLabel, (name) => {
+    this.inviteMapName = null;
+    this.mapSelect.value = name;
+    this.mapBrowser.setSelectedMap(name);
+    this.syncArenaPicker();
+  });
   private readonly modeSelect = document.getElementById('mode-select') as HTMLSelectElement;
   private readonly modeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('#mode-group .mode-btn'));
   private readonly lagCompSelect = document.getElementById('lagcomp-select') as HTMLSelectElement;
@@ -1026,7 +1031,7 @@ class Dp3WebApp {
         },
         onCopyDemoLink: (demo, shareUrl) => {
           const finalUrl =
-            buildReplayShareUrl(demo.filename, `${window.location.origin}${window.location.pathname}`) || shareUrl;
+            buildReplayShareUrl(demo.filename, `${window.location.origin}${publicLobbyPath(window.location.pathname)}`) || shareUrl;
           if (finalUrl && navigator.clipboard?.writeText) {
             void navigator.clipboard.writeText(finalUrl).catch(() => {});
           }
@@ -1057,7 +1062,9 @@ class Dp3WebApp {
     this.mapBrowser = new MapBrowserController({
       onSelectMap: (entry) => {
         if (this.mapSelect.value !== entry.name) {
+          if (!this.lobbyInvite.scrimSlug && !this.inviteRoomId) this.inviteMapName = null;
           this.mapSelect.value = entry.name;
+          this.syncArenaPicker();
         }
         // If player changed selectedMode in Maps & Match and clicked the currently ACTIVE map card,
         // dispatch switch_map for the same map + new mode instead of silently ignoring!
@@ -1074,6 +1081,7 @@ class Dp3WebApp {
       onLoadMap: (entry) => {
         this.sound.unlock();
         this.mapSelect.value = entry.name;
+        this.syncArenaPicker();
         if (this.practiceActive) {
           void this.enterSoloPractice(entry.name);
         } else if (this.joinedRoomId) {
@@ -1085,6 +1093,8 @@ class Dp3WebApp {
             this.hudEl.classList.remove('hidden');
             this.requestRawPointerLock();
           }
+        } else if (this.lobbyInvite.scrimSlug || this.lobbyInvite.invalid) {
+          this.joinFromInvite('play', entry.name);
         } else {
           this.joinMatch(undefined, entry.name, this.selectedMode);
         }
@@ -1441,16 +1451,18 @@ class Dp3WebApp {
           this.net.send({
             type: 'join',
             name: prev.name,
-            ...(prev.roomId ? { roomId: prev.roomId } : {}),
+            ...(prev.roomId && !prev.scrimSlug ? { roomId: prev.roomId } : {}),
             ...(prev.scrimSlug ? { scrimSlug: prev.scrimSlug } : {}),
             ...(prev.mapName ? { mapName: prev.mapName } : {}),
             ...(prev.mode ? { mode: prev.mode } : {}),
             ...(prev.spectate ? { spectate: true } : {}),
             binary: true,
           });
+        } else if (this.lobbyInvite.invalid) {
+          this.statusLine.textContent = 'Invalid private scrim invite. Clear it to play publicly.';
         } else {
-          this.statusLine.textContent = this.pendingScrimDeepLink
-            ? `Connected — private scrim #${this.pendingScrimDeepLink.slug} ready!`
+          this.statusLine.textContent = this.lobbyInvite.scrimSlug
+            ? `Connected — private scrim #${this.lobbyInvite.scrimSlug} ready!`
             : this.inviteRoomId
               ? `Connected · Invite ready for ${this.inviteRoomId.toUpperCase()}`
               : 'Connected · Click Play Now or pick a live room.';
@@ -1459,8 +1471,9 @@ class Dp3WebApp {
       },
       onClose: () => {
         const hadRoom = Boolean(this.joinedRoomId);
+        const awaitingScrim = Boolean(this.lastSession?.scrimSlug && this.lobbyInvite.scrimSlug);
         const shouldAutoRejoin =
-          (hadRoom || this.pendingAutoRejoin) && !this.userDisconnected && Boolean(this.lastSession);
+          (hadRoom || awaitingScrim || this.pendingAutoRejoin) && !this.userDisconnected && Boolean(this.lastSession);
         this.sendNeutralSuspendInput();
         this.clearRemoteRigs();
         this.contactShadows.clear();
@@ -1468,6 +1481,11 @@ class Dp3WebApp {
         this.spectatorBroadcastHud.renderKillcam(null);
         this.pendingAutoRejoin = shouldAutoRejoin;
         this.joinedRoomId = null;
+        if (shouldAutoRejoin && this.lastSession?.scrimSlug) {
+          this.lobbyInvite = new LobbyInvite(this.lastSession.scrimSlug);
+          this.inviteMapName = this.lastSession.mapName ?? null;
+          this.syncInviteBanner();
+        }
         this.playerId = null;
         this.latestSnap = null;
         this.activeScrimState = null;
@@ -1515,10 +1533,13 @@ class Dp3WebApp {
           this.joinedRoomId = msg.roomId;
           this.activeScrimState = msg.scrim ?? null;
           this.pendingAutoRejoin = false;
+          this.lobbyInvite = new LobbyInvite();
+          this.syncInviteBanner();
           this.lastSession = {
             name: this.settings.callsign,
             roomId: msg.roomId,
             scrimSlug: msg.scrim?.isScrim ? msg.scrim.slug : undefined,
+            spectate: this.lastSession?.spectate,
             mapName: msg.mapName,
             mode: this.selectedMode,
           };
@@ -1650,10 +1671,14 @@ class Dp3WebApp {
             });
           }
           if (this.lastSession && this.joinedRoomId === msg.roomId) {
+            const mapOrModeChanged = this.lastSession.mapName !== msg.mapName || this.lastSession.mode !== msg.mode;
             this.lastSession.mapName = msg.mapName;
             this.lastSession.mode = msg.mode;
             if (msg.scrim?.isScrim && msg.scrim.slug) {
               this.lastSession.scrimSlug = msg.scrim.slug;
+            }
+            if (mapOrModeChanged && this.lastSession.scrimSlug) {
+              this.syncBrowserUrl(msg.roomId, msg.mapName, msg.mode);
             }
           }
           this.applyAuthoritativeRoomSettings(msg.settings);
@@ -1661,6 +1686,21 @@ class Dp3WebApp {
           this.renderRoomsListIfDirty();
           this.updateVoteUi(this.voteStateSyncPerfMs);
         } else if (msg.type === 'error') {
+          if (!this.joinedRoomId && this.lobbyInvite.scrimSlug && this.lastSession?.scrimSlug) {
+            // A rejected private join (e.g. full room) must leave a retryable private lobby.
+            this.lastSession = null;
+            this.pendingAutoRejoin = false;
+            this.reconnectBanner.hide();
+            this.broadcastCasterClean = false;
+            this.broadcastAutoDirector = false;
+            this.lobbyEl.classList.remove('hidden');
+            this.hudEl.classList.add('hidden');
+            this.pointerLockGuard.clearPending();
+            if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
+            this.lobbyInvite.rejection = msg.message;
+            this.syncInviteBanner();
+            this.statusLine.textContent = msg.message;
+          }
           this.showStudioToast(msg.message, 2800);
         } else if (msg.type === 'snapshot') {
           this.voteStateSyncPerfMs = performance.now();
@@ -1687,10 +1727,10 @@ class Dp3WebApp {
       const parsedDemoLink = parseReplayDeepLink(window.location.search);
       this.pendingDemoDeepLinkSearch = parsedDemoLink ? window.location.search : null;
       this.pendingDemoDeepLinkFilename = parsedDemoLink ? parsedDemoLink.filename : null;
-      this.pendingScrimDeepLink = parseScrimDeepLink(window.location.search, window.location.pathname);
+      this.lobbyInvite = parseScrimDeepLinkIntent(window.location.search, window.location.pathname);
+      if (this.lobbyInvite.scrimSlug || this.lobbyInvite.invalid) this.inviteRoomId = null;
       this.pendingArmoryDeepLink = armoryRaw === '1' || armoryRaw === 'true';
       this.pendingPracticeDeepLink = practiceRaw === '1' || practiceRaw === 'true';
-      this.pendingSpectateDeepLink = parseSpectateDeepLink(window.location.search);
       this.playtestQueryEnabled = parsePlaytestQueryParam(window.location.search);
       this.pendingMatchPermalinkId =
         matchRaw &&
@@ -1706,10 +1746,9 @@ class Dp3WebApp {
       this.inviteMode = null;
       this.pendingDemoDeepLinkSearch = null;
       this.pendingDemoDeepLinkFilename = null;
-      this.pendingScrimDeepLink = null;
+      this.lobbyInvite = new LobbyInvite(undefined, true);
       this.pendingArmoryDeepLink = false;
       this.pendingPracticeDeepLink = false;
-      this.pendingSpectateDeepLink = false;
       this.pendingMatchPermalinkId = null;
     }
   }
@@ -1799,6 +1838,7 @@ class Dp3WebApp {
     this.hudEl.classList.add('hidden');
     this.playBtn.textContent = 'Play Now';
     this.statusLine.textContent = 'Connection Lost · Returned to Lobby';
+    this.syncInviteBanner();
     this.renderRoomsListIfDirty();
     if (showExhaustedToast) {
       this.showStudioToast('Connection Lost · Returned to Lobby', 3200);
@@ -2239,6 +2279,7 @@ class Dp3WebApp {
   }
 
   private async enterSoloPractice(mapName?: string): Promise<void> {
+    this.lobbyInvite.autoSpectate = false;
     this.sound.unlock();
     if (this.demoStudio?.isReplaying()) this.demoStudio.exitReplay();
     if (this.armoryBench?.isOpen()) this.armoryBench.close();
@@ -2696,6 +2737,11 @@ class Dp3WebApp {
   }
 
   private createPrivateScrim(opts?: { slug?: string; botsEnabled?: boolean }): void {
+    if (!this.lobbyInvite.allowsPublicJoin()) {
+      this.showStudioToast('Clear the current invite before creating another scrim.', 2400);
+      return;
+    }
+    this.lobbyInvite.autoSpectate = false;
     if (this.practiceActive) this.exitSoloPractice(false);
     this.sound.unlock();
     const callsign = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
@@ -3195,10 +3241,17 @@ class Dp3WebApp {
   }
 
   private syncInviteBanner(): void {
-    if (this.pendingScrimDeepLink && !this.joinedRoomId) {
-      this.inviteText.textContent = `Private Scrim · Ready to join #${this.pendingScrimDeepLink.slug}`;
+    this.lobbyEl.toggleAttribute('data-private-invite', !this.joinedRoomId && Boolean(this.lobbyInvite.scrimSlug || this.lobbyInvite.invalid));
+    if (this.lobbyInvite.invalid && !this.joinedRoomId) {
+      this.inviteText.textContent = 'Invalid private scrim invite. Clear it to play publicly.';
       this.inviteBanner.classList.remove('hidden');
-      this.playBtn.textContent = `Join Scrim #${this.pendingScrimDeepLink.slug}`;
+      this.playBtn.textContent = 'Invalid Scrim Invite';
+    } else if (this.lobbyInvite.scrimSlug && !this.joinedRoomId) {
+      this.inviteText.textContent = this.lobbyInvite.rejection
+        ? `Private Scrim · ${this.lobbyInvite.rejection}`
+        : `Private Scrim · Ready to join #${this.lobbyInvite.scrimSlug}`;
+      this.inviteBanner.classList.remove('hidden');
+      this.playBtn.textContent = `Join Scrim #${this.lobbyInvite.scrimSlug}`;
     } else if (this.inviteRoomId && !this.joinedRoomId) {
       const mapSuffix = this.inviteMapName ? ` (${formatMapLabel(this.inviteMapName)})` : '';
       this.inviteText.textContent = `Invite Link · Ready to join ${this.inviteRoomId.toUpperCase()}${mapSuffix}`;
@@ -3700,7 +3753,11 @@ class Dp3WebApp {
   }
 
   private buildShareUrl(): string {
-    const roomId = this.joinedRoomId ?? this.inviteRoomId ?? this.rooms[0]?.id ?? 'room-1';
+    const slug = this.activeScrimState?.slug ?? this.lobbyInvite.scrimSlug ??
+      (this.pendingAutoRejoin ? this.lastSession?.scrimSlug : undefined);
+    if (slug) return buildScrimInviteUrl(slug);
+    const roomId = this.joinedRoomId ?? this.inviteRoomId ??
+      this.rooms.find((room) => this.lobbyInvite.allowsPublicJoin(room.id))?.id ?? 'room-1';
     const activeRoom = this.rooms.find((r) => r.id === roomId);
     const mapName =
       (this.joinedRoomId ? this.loadedMapName : activeRoom?.mapName || this.mapSelect.value || this.inviteMapName) ||
@@ -3708,6 +3765,7 @@ class Dp3WebApp {
       'pbcup';
     const mode = this.latestSnap?.mode ?? activeRoom?.mode ?? this.selectedMode;
     const url = new URL(window.location.href);
+    url.pathname = publicLobbyPath(url.pathname);
     url.search = '';
     url.searchParams.set('room', roomId);
     url.searchParams.set('map', mapName);
@@ -3718,23 +3776,19 @@ class Dp3WebApp {
   private syncBrowserUrl(roomId: string, mapName: string, mode: GameMode, scrim?: ScrimState): void {
     try {
       const url = new URL(window.location.href);
-      if (scrim?.isScrim && scrim.slug) {
-        url.search = '';
-        url.searchParams.set('scrim', scrim.slug);
-      } else {
-        url.searchParams.delete('scrim');
-        url.searchParams.set('room', roomId);
-        url.searchParams.set('map', mapName);
-        if (mode !== 'ctf') url.searchParams.set('mode', mode);
-        else url.searchParams.delete('mode');
-      }
-      window.history.replaceState(null, '', url.pathname + url.search);
+      const slug = scrim?.isScrim ? scrim.slug : this.lastSession?.scrimSlug;
+      const path = roomHistoryPath(url, roomId, mapName, mode, slug, this.lastSession?.spectate);
+      window.history.replaceState(null, '', path);
     } catch {
       // Ignore history restrictions in embedded frames
     }
   }
 
   private async copyJoinLink(): Promise<void> {
+    if (this.lobbyInvite.invalid) {
+      this.showStudioToast('Invalid private scrim invite', 2000);
+      return;
+    }
     const shareUrl = this.buildShareUrl();
     let ok = false;
     try {
@@ -3764,9 +3818,7 @@ class Dp3WebApp {
     if (this.copyResetTimer !== null) window.clearTimeout(this.copyResetTimer);
     this.copyLinkBtn.classList.add('copied');
     this.copyLinkBtn.textContent = ok ? '✓ LINK COPIED!' : 'LINK IN ADDRESS BAR';
-    this.statusLine.textContent = ok
-      ? `Invite copied: ${shareUrl}`
-      : `Share URL: ${shareUrl}`;
+    this.statusLine.textContent = ok ? 'Invite copied.' : `Share URL: ${shareUrl}`;
     this.copyResetTimer = window.setTimeout(() => {
       this.copyLinkBtn.classList.remove('copied');
       this.copyLinkBtn.textContent = 'COPY JOIN LINK';
@@ -3780,6 +3832,8 @@ class Dp3WebApp {
     this.gpuPill.textContent = `${backend} · 64Hz BIN`;
     this.bindUiEvents();
     this.bindInputEvents();
+    this.playBtn.disabled = false;
+    if (this.spectateBtn) this.spectateBtn.disabled = false;
     this.net.connect();
     await this.refreshLobbyMeta();
 
@@ -3795,17 +3849,9 @@ class Dp3WebApp {
     } else if (this.pendingPracticeDeepLink) {
       this.pendingPracticeDeepLink = false;
       await this.enterSoloPractice(this.inviteMapName ?? undefined);
-    } else if (this.pendingSpectateDeepLink) {
-      this.pendingSpectateDeepLink = false;
-      this.broadcastCasterClean = true;
-      this.broadcastAutoDirector = true;
-      this.joinMatch(
-        this.inviteRoomId ?? undefined,
-        this.inviteMapName ?? this.catalog[0]?.name ?? 'pbcup',
-        this.inviteMode ?? this.selectedMode,
-        { spectate: true },
-      );
-    } else {
+    } else if (this.lobbyInvite.autoSpectate) {
+      this.joinFromInvite('auto');
+    } else if (!this.joinedRoomId && !this.lastSession && !this.practiceActive) {
       if (this.pendingMatchPermalinkId) {
         const matchId = this.pendingMatchPermalinkId;
         this.pendingMatchPermalinkId = null;
@@ -3861,6 +3907,7 @@ class Dp3WebApp {
       if (m.name === cur) opt.selected = true;
       this.mapSelect.appendChild(opt);
     }
+    this.syncArenaPicker(true);
     this.mapBrowser.setMaps(this.catalog);
     if (cur) this.mapBrowser.setSelectedMap(cur);
     if (this.loadedMapName) this.mapBrowser.setActiveMap(this.loadedMapName);
@@ -3890,7 +3937,10 @@ class Dp3WebApp {
     }
     this.roomsList.textContent = '';
     for (const r of this.rooms) {
-      const row = document.createElement('div');
+      // The server includes our own private room in snapshots. Its ID is not a public join target.
+      if (/^scrim-/i.test(r.id)) continue;
+      const row = document.createElement('button');
+      row.type = 'button';
       const isCurrent = this.joinedRoomId === r.id;
       const isInvited = !this.joinedRoomId && this.inviteRoomId === r.id;
       row.className = `room-row${isCurrent ? ' active-room' : isInvited ? ' invited-room' : ''}`;
@@ -3919,7 +3969,7 @@ class Dp3WebApp {
       const left = document.createElement('div');
       const nameDiv = document.createElement('div');
       nameDiv.className = 'room-name';
-      nameDiv.textContent = `${r.name} · ${r.mapName}${tag}`;
+      nameDiv.textContent = `${formatMapLabel(r.mapName)} · ${r.name}${tag}`;
       const subDiv = document.createElement('div');
       subDiv.className = 'room-sub';
       const pill = document.createElement('span');
@@ -3934,11 +3984,13 @@ class Dp3WebApp {
 
       const popDiv = document.createElement('div');
       popDiv.className = 'room-pop';
-      popDiv.textContent = `${r.humanCount}H / ${r.botCount}B`;
+      popDiv.textContent = `${r.humanCount} playing · ${r.botCount} bots`;
 
+      row.appendChild(mapThumbnail(r.mapName));
       row.appendChild(left);
       row.appendChild(popDiv);
       row.addEventListener('click', () => {
+        if (!row.isConnected || !this.lobbyInvite.allowsPublicJoin(r.id)) return;
         this.pendingNewRoomSettings = null;
         this.joinMatch(r.id, r.mapName, r.mode);
       });
@@ -4148,9 +4200,22 @@ class Dp3WebApp {
     this.rulesetSelect.addEventListener('change', () => this.onRoomPresetSelectChange());
 
     this.clearInviteBtn.addEventListener('click', () => {
+      if (this.pendingAutoRejoin) {
+        this.pendingAutoRejoin = false;
+        this.lastSession = null;
+        this.reconnectBanner.hide();
+      }
       this.inviteRoomId = null;
       this.inviteMapName = null;
-      this.pendingScrimDeepLink = null;
+      this.lobbyInvite = new LobbyInvite();
+      try {
+        const url = new URL(window.location.href);
+        for (const key of ['room', 'map', 'scrim', 'spectate']) url.searchParams.delete(key);
+        window.history.replaceState(null, '', publicLobbyPath(url.pathname) + url.search + url.hash);
+      } catch {
+        // Embedded frames may restrict history updates.
+      }
+      if (this.net.isConnected()) this.statusLine.textContent = 'Connected · Click Play Now or pick a live room.';
       this.syncInviteBanner();
       this.lastRoomsDigest = '';
       this.renderRoomsListIfDirty();
@@ -4176,13 +4241,7 @@ class Dp3WebApp {
         this.pointerLockGuard.markResumeClick();
         this.requestRawPointerLock(true);
       } else if (!this.joinedRoomId) {
-        const scrimSlug = this.pendingScrimDeepLink?.slug;
-        this.joinMatch(
-          scrimSlug ? undefined : (this.inviteRoomId ?? undefined),
-          this.inviteMapName ?? this.mapSelect.value,
-          this.selectedMode,
-          scrimSlug ? { scrimSlug } : undefined,
-        );
+        this.joinFromInvite('play');
       } else {
         this.controlsPanel.cancelCapture(true);
         this.lobbyEl.classList.add('hidden');
@@ -4214,13 +4273,7 @@ class Dp3WebApp {
       this.sound.unlock();
       this.mapSoundscape.resumeFromUserGesture();
       if (!this.joinedRoomId) {
-        this.broadcastAutoDirector = true;
-        this.joinMatch(
-          this.inviteRoomId ?? undefined,
-          this.inviteMapName ?? this.mapSelect.value,
-          this.selectedMode,
-          { spectate: true },
-        );
+        this.joinFromInvite('spectate');
         return;
       }
       const me = this.getLocalPlayerSnap();
@@ -4246,6 +4299,7 @@ class Dp3WebApp {
     });
 
     this.newRoomBtn.addEventListener('click', () => {
+      if (!this.lobbyInvite.allowsPublicJoin()) return;
       this.sound.unlock();
       const mapName = this.mapSelect.value || 'pbcup';
       const mode = this.selectedMode;
@@ -4261,12 +4315,30 @@ class Dp3WebApp {
     });
   }
 
+  private joinFromInvite(action: 'auto' | 'spectate' | 'play', selectedMap?: string): void {
+    if (this.pendingAutoRejoin || (!this.joinedRoomId && this.lastSession?.scrimSlug)) return;
+    const target = this.lobbyInvite.takeJoin(action, this.inviteRoomId);
+    if (!target) {
+      if (this.lobbyInvite.invalid) this.showStudioToast('Invalid private scrim invite', 2000);
+      return;
+    }
+    if (action === 'auto') this.broadcastCasterClean = true;
+    if (target.spectate) this.broadcastAutoDirector = true;
+    this.joinMatch(
+      target.roomId,
+      selectedMap ?? this.inviteMapName ?? (action === 'auto' ? this.catalog[0]?.name ?? 'pbcup' : this.mapSelect.value),
+      action === 'auto' ? this.inviteMode ?? this.selectedMode : this.selectedMode,
+      target,
+    );
+  }
+
   private joinMatch(
     roomId?: string,
     mapName?: string,
     mode?: GameMode,
     opts?: { scrimSlug?: string; createNew?: boolean; spectate?: boolean },
   ): void {
+    if (!opts?.scrimSlug && !this.lobbyInvite.allowsPublicJoin(roomId)) return;
     if (this.practiceActive) {
       this.exitSoloPractice(false);
     }
@@ -4305,12 +4377,14 @@ class Dp3WebApp {
       binary: true, // Opt into zero-GC full 64Hz binary fast path!
     });
     this.inviteRoomId = null;
-    this.pendingScrimDeepLink = null;
+    this.lobbyInvite.autoSpectate = false;
+    if (!opts?.scrimSlug) this.lobbyInvite = new LobbyInvite();
     this.syncInviteBanner();
     this.lobbyEl.classList.add('hidden');
     this.hudEl.classList.remove('hidden');
-    // If default map is still mid-prewarm behind the lobby, seamlessly promote the curtain at its current %!
-    if (chosenMap && this.mapLoadTarget === chosenMap && this.mapLoadPromise) {
+    // For private rooms wait for welcome before promoting the curtain. A full room
+    // must leave the invitation and retry controls immediately available.
+    if (!opts?.scrimSlug && chosenMap && this.mapLoadTarget === chosenMap && this.mapLoadPromise) {
       this.loadingBarrier.promotePrewarmToFull({ modeLabel: chosenMode.toUpperCase() });
     }
     this.requestRawPointerLock();
@@ -5234,6 +5308,11 @@ class Dp3WebApp {
     document.addEventListener('pointerlockchange', () => {
       this.pointerLocked = document.pointerLockElement === this.canvas;
       this.pointerLockGuard.notifyLockChange(this.pointerLocked, performance.now());
+      // A fast server can reject the join before the browser grants the click's lock.
+      if (this.pointerLocked && !this.lobbyEl.classList.contains('hidden') && !this.isInPlayableSession()) {
+        document.exitPointerLock?.();
+        return;
+      }
       if (!this.pointerLocked && this.isInPlayableSession()) {
         this.sendNeutralSuspendInput();
         if (
@@ -5689,12 +5768,14 @@ class Dp3WebApp {
       this.lowFpsAdvisor.reset();
       this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
       const tStart = performance.now();
-      this.statusLine.textContent = `Loading ${mapName}...`;
+      this.statusLine.title = '';
 
       const entry = this.catalog.find((c) => c.name === mapName);
       const assets = entry?.assets;
       const curtainMode: LoadingCurtainMode =
         opts?.curtainMode ?? (this.lobbyEl.classList.contains('hidden') ? 'full' : 'prewarm');
+
+      this.statusLine.textContent = curtainMode === 'prewarm' ? 'Warming up…' : `Loading ${formatMapLabel(mapName)}…`;
 
       let mapData: BspMapData | null = null;
       let built: BuiltBspScene | null = null;
@@ -5939,7 +6020,10 @@ class Dp3WebApp {
       this.lastFramePerfMs = performance.now();
       this.lowFpsAdvisor.reset();
       this.lowFpsGraceUntilPerfMs = performance.now() + 3500;
-      this.statusLine.textContent = `${loadedMap.title} ready (${totalMs}ms, ${loadedBuilt.drawCalls} world calls, ${loadedMap.brushes.length} brushes)`;
+      this.statusLine.textContent = curtainMode === 'prewarm'
+        ? this.lobbyInvite.rejection ?? 'Game ready'
+        : `${formatMapLabel(loadedMap.name)} ready`;
+      this.statusLine.title = `${totalMs}ms · ${loadedBuilt.drawCalls} world calls · ${loadedMap.brushes.length} brushes`;
     } finally {
       this.mapLoadActiveCount = Math.max(0, this.mapLoadActiveCount - 1);
       this.mapLoadingInProgress = this.mapLoadActiveCount > 0;
@@ -5997,6 +6081,12 @@ class Dp3WebApp {
         mySnap = snap.players[i];
         break;
       }
+    }
+
+    if (mySnap && this.lastSession && this.joinedRoomId && this.lastSession.roomId === this.joinedRoomId &&
+        Boolean(this.lastSession.spectate) !== Boolean(mySnap.isSpectator)) {
+      this.lastSession.spectate = Boolean(mySnap.isSpectator);
+      this.syncBrowserUrl(this.joinedRoomId, snap.mapName, snap.mode);
     }
 
     // Authoritative grenade events: detonate pop, bounce clink, and DP2 smoke deploy burst!

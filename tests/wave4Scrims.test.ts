@@ -139,6 +139,23 @@ describe('Wave 4 #3 — Scrim Slugs, Creation, Public Isolation & Auto-Reap', ()
     expect(normalizeScrimSlug(12345)).toBeNull();
   });
 
+  it('keeps an actual scrim out of public telemetry and completed match history', () => {
+    const mgr = new RoomManager(new MapRepository('__standalone__'), 8, { enablePersistence: false });
+    const before = mgr.getTelemetry();
+    const { room } = mgr.createOrJoinScrim('private-team', 'builtin_speedball', 'ctf', true);
+    room.addHuman(makeNoopConn('private-human'), 'PrivatePlayer');
+    expect(mgr.getScrimRoom('private-team')).toBe(room);
+    expect(mgr.listSummariesForRoom(room.id).some(r => r.id === room.id)).toBe(true);
+    expect(mgr.getTelemetry()).toEqual(before);
+    room.world.matchOver = true;
+    room.removeHuman('private-human');
+    expect(mgr.listRecentMatches()).toEqual([]);
+    expect(mgr.getArenaLeaderboard({ includeBots: true }).totalMatchesAnalyzed).toBe(0);
+    expect(mgr.matchHistory.size).toBe(0);
+    expect(mgr.matchStore.updatedAtMs).toBe(0);
+    expect(mgr.matchStore.getLatest()).toBeUndefined();
+  });
+
   it('isolates private scrims from public quick-drop and room browser, and auto-reaps empty scrims strictly after 120s', () => {
     const maps = new MapRepository('__standalone__');
     const mgr = new RoomManager(maps, 8);
@@ -571,6 +588,15 @@ describe('Wave 4 #3 — Automatic Halftime Side Swap, Manual swapSides & Live HT
       const w2Welcome = await w2WelcomePromise;
       expect(w2Welcome.roomId).toBe('scrim-my-live-pug');
       expect(w2Welcome.scrim?.hostPlayerId).toBe(w1Welcome.playerId);
+
+      // Older clients can send only the ID from a stale private room card.
+      // Neither a real ID nor an unknown one can make this player drop into a public game.
+      for (const roomId of [w2Welcome.roomId, '  SCRIM-missing  ']) {
+        const denied = waitForMsg(ws2, 'error');
+        ws2.send(JSON.stringify({ type: 'join', name: 'ScrimPeer', roomId, spectate: true }));
+        expect((await denied).message).toContain('private scrim invite');
+        expect(srv.manager.getScrimRoom('my-live-pug')!.clients.has(w2Welcome.playerId)).toBe(true);
+      }
 
       // 7. Non-host scrim_config returns error cleanly
       const nonHostErrPromise = waitForMsg(ws2, 'error');

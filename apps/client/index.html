@@ -237,8 +237,10 @@
 
     <!-- Streamlined 2-Click Web Menu / In-Game Pause Overlay -->
     <div id="lobby-overlay" class="lobby-overlay">
+      <div id="arena-stage" aria-hidden="true"></div>
       <div class="lobby-card">
         <div class="lobby-header">
+          <div class="studio-mark"><img src="/er33t.svg" alt="" width="32" height="32" /> eR33t Gaming</div>
           <div class="lobby-brand">
             <h1>DP3: <span class="accent">Repainted</span></h1>
             <p class="subtitle">
@@ -346,7 +348,7 @@
                 </button>
               </div>
 
-              <button type="button" id="play-btn" class="btn-primary btn-play-hero">Play Now</button>
+              <button type="button" id="play-btn" class="btn-primary btn-play-hero" disabled>Play Now</button>
 
               <div class="play-secondary-row">
                 <div class="play-hero-actions">
@@ -359,14 +361,22 @@
                 </div>
                 <button type="button" id="new-room-btn" class="btn-secondary">+ New Room</button>
                 <button type="button" id="copy-link-btn" class="btn-secondary btn-invite">Copy Link</button>
-                <button type="button" id="spectate-btn" class="btn-secondary">Spectate</button>
+                <button type="button" id="spectate-btn" class="btn-secondary" disabled>Spectate</button>
               </div>
 
               <div id="status-line" class="status-line">Connecting to live arenas...</div>
             </div>
 
             <div class="play-rooms-col">
-              <div class="field-label">Live Rooms <span class="hint-inline">· Click to join</span></div>
+              <div class="arena-chooser">
+                <div class="arena-kicker">Selected arena</div>
+                <div class="arena-line">
+                  <h2 id="arena-name" aria-live="polite">PBCup</h2>
+                  <button type="button" data-jump-tab="maps" class="browse-maps">All maps <span aria-hidden="true">↗</span></button>
+                </div>
+                <div id="arena-rail" role="group" aria-label="Quick map selection"></div>
+              </div>
+              <div class="field-label room-label">Live Rooms <span class="hint-inline">· Click to join</span></div>
               <div id="rooms-list" class="rooms-list">
                 <div class="room-empty">Scanning live rooms...</div>
               </div>
