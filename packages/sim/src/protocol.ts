@@ -13,10 +13,11 @@ import {
 } from '@dp3/bsp';
 import type { PlatSnapshot, SplatSurface } from './mapDynamics.js';
 import type { BarrelId, MarkerId } from './markers.js';
-import type { RoomSettings } from './presets.js';
+import type { BotSkillPreset, RoomSettings } from './presets.js';
 
 export { DEFAULT_TEAM_COLORS, getTeamColor, isTeamId };
 export type {
+  BotSkillPreset,
   BreakableMaterial,
   TeamAliveMap,
   TeamColorsMap,
@@ -266,6 +267,9 @@ export interface SplatEvent {
   radius: number;
   hitPlayerId?: string;
   shooterId?: string;
+  marker?: MarkerId;
+  /** Pellet provenance for server analytics, distinct from the burst visual. */
+  fromGrenade?: boolean;
   grenadeBurst?: boolean;
   surface?: SplatSurface;
   hitZone?: HitZone;
@@ -384,6 +388,7 @@ export interface RoomSummary {
   joinQuery?: string;
   humans?: string[];
   settings: RoomSettings;
+  botSkill?: BotSkillPreset;
   scrim?: ScrimState;
 }
 
@@ -467,8 +472,15 @@ export type ClientMessage =
   | { type: 'drop_item'; kind: DropItemKind }
   | { type: 'empty_co2' }
   | { type: 'switch_map'; mapName: string; mode?: GameMode }
-  | { type: 'create_room'; mapName: string; mode: GameMode }
-  | { type: 'create_scrim'; slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }
+  | { type: 'create_room'; mapName: string; mode: GameMode; botSkill?: BotSkillPreset }
+  | {
+      type: 'create_scrim';
+      slug?: string;
+      mapName?: string;
+      mode?: GameMode;
+      botsEnabled?: boolean;
+      botSkill?: BotSkillPreset;
+    }
   | { type: 'scrim_ready'; ready: boolean }
   | {
       type: 'scrim_config';

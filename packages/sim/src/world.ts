@@ -4832,6 +4832,8 @@ export class MatchWorld {
         radius: 16,
         hitPlayerId: hitPlayer.id,
         shooterId: b.ownerId,
+        marker: b.marker,
+        fromGrenade: b.fromGrenade,
         hitZone,
         hitLocalOffset,
       };

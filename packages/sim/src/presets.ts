@@ -24,6 +24,55 @@ export const RULESET_IDS: readonly RulesetId[] = Object.freeze([
   'dp2_b48_museum',
 ]);
 
+export type BotSkillPreset = 'easy' | 'normal' | 'pro' | 'adaptive';
+
+export const BOT_SKILL_PRESETS: readonly BotSkillPreset[] = Object.freeze([
+  'easy',
+  'normal',
+  'pro',
+  'adaptive',
+]);
+
+export const DEFAULT_BOT_SKILL: BotSkillPreset = 'adaptive';
+
+export interface BotSkillTuning {
+  reactionMs: number;
+  aimSpreadRad: number;
+  leadFactor: number;
+  fireRateScale: number;
+  strafeSkill: number;
+  grenadeSkill: number;
+}
+
+export const BOT_SKILL_TUNING: Readonly<
+  Record<Exclude<BotSkillPreset, 'adaptive'>, Readonly<BotSkillTuning>>
+> = Object.freeze({
+  easy: Object.freeze({
+    reactionMs: 360,
+    aimSpreadRad: 0.14,
+    leadFactor: 0.35,
+    fireRateScale: 0.58,
+    strafeSkill: 0.35,
+    grenadeSkill: 0.25,
+  }),
+  normal: Object.freeze({
+    reactionMs: 210,
+    aimSpreadRad: 0.075,
+    leadFactor: 0.70,
+    fireRateScale: 0.82,
+    strafeSkill: 0.70,
+    grenadeSkill: 0.65,
+  }),
+  pro: Object.freeze({
+    reactionMs: 95,
+    aimSpreadRad: 0.028,
+    leadFactor: 0.96,
+    fireRateScale: 1.0,
+    strafeSkill: 0.96,
+    grenadeSkill: 0.95,
+  }),
+});
+
 export const MAX_LAG_COMP_MS = 80;
 
 export interface PmoveConfig {
@@ -176,6 +225,8 @@ export interface RoomSettings {
   scoreLimit?: number;
   /** Match time limit in seconds (omitted = 600s; 0 = unlimited). */
   timeLimitSec?: number;
+  /** Bot skill preset (omitted = 'adaptive' via getEffectiveBotSkill). */
+  botSkill?: BotSkillPreset;
 }
 
 export const DEFAULT_SMOKE_GRENADES_ENABLED = true;
@@ -252,6 +303,46 @@ export function getEffectiveTimeLimitSec(settings?: Readonly<RoomSettings> | nul
   return DEFAULT_TIME_LIMIT_SEC;
 }
 
+export function isBotSkillPreset(value: unknown): value is BotSkillPreset {
+  return value === 'easy' || value === 'normal' || value === 'pro' || value === 'adaptive';
+}
+
+export function getEffectiveBotSkill(settings?: Readonly<RoomSettings> | null): BotSkillPreset {
+  return settings && isBotSkillPreset(settings.botSkill) ? settings.botSkill : DEFAULT_BOT_SKILL;
+}
+
+function roundTuningFloat(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+export function resolveBotSkillTuning(
+  preset: BotSkillPreset,
+  adaptiveFactor = 0.5,
+): BotSkillTuning {
+  if (preset === 'easy' || preset === 'normal' || preset === 'pro') {
+    return { ...BOT_SKILL_TUNING[preset] };
+  }
+
+  const f =
+    typeof adaptiveFactor === 'number' && Number.isFinite(adaptiveFactor)
+      ? Math.max(0, Math.min(1, adaptiveFactor))
+      : 0.5;
+  const from = f <= 0.5 ? BOT_SKILL_TUNING.easy : BOT_SKILL_TUNING.normal;
+  const to = f <= 0.5 ? BOT_SKILL_TUNING.normal : BOT_SKILL_TUNING.pro;
+  const t = f <= 0.5 ? f * 2 : (f - 0.5) * 2;
+
+  return {
+    reactionMs: Math.round(from.reactionMs + (to.reactionMs - from.reactionMs) * t),
+    aimSpreadRad: roundTuningFloat(from.aimSpreadRad + (to.aimSpreadRad - from.aimSpreadRad) * t),
+    leadFactor: roundTuningFloat(from.leadFactor + (to.leadFactor - from.leadFactor) * t),
+    fireRateScale: roundTuningFloat(
+      from.fireRateScale + (to.fireRateScale - from.fireRateScale) * t,
+    ),
+    strafeSkill: roundTuningFloat(from.strafeSkill + (to.strafeSkill - from.strafeSkill) * t),
+    grenadeSkill: roundTuningFloat(from.grenadeSkill + (to.grenadeSkill - from.grenadeSkill) * t),
+  };
+}
+
 export function isLagCompMode(value: unknown): value is LagCompMode {
   return value === 'off' || value === 'forward' || value === 'rewind';
 }
@@ -305,6 +396,12 @@ export function normalizeRoomSettings(
     out.timeLimitSec = Math.round(Math.max(0, Math.min(3600, partial.timeLimitSec)));
   } else if (typeof base.timeLimitSec === 'number' && Number.isFinite(base.timeLimitSec)) {
     out.timeLimitSec = Math.round(Math.max(0, Math.min(3600, base.timeLimitSec)));
+  }
+
+  if (partial && isBotSkillPreset(partial.botSkill)) {
+    out.botSkill = partial.botSkill;
+  } else if (isBotSkillPreset(base.botSkill)) {
+    out.botSkill = base.botSkill;
   }
 
   return out;

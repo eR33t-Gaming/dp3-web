@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 import type { BspMapData } from '@dp3/bsp';
 import { BotDirector } from '@dp3/bots';
 import {
+  BOT_SKILL_PRESETS,
+  BotSkillPreset,
   BreakableShatterEvent,
   ChatMessageEvent,
+  DEFAULT_BOT_SKILL,
   DropItemKind,
   GameMode,
   GrenadeEvent,
@@ -21,13 +24,17 @@ import {
   ShotEvent,
   SpectateMode,
   SplatEvent,
+  TeamColorsMap,
   TeamId,
+  TeamScoresMap,
   WorldSnapshot,
   buildPublicRoomSettings,
   buildScrimRoomSettings,
   encodeBinarySnapshot,
+  getEffectiveBotSkill,
   getEffectiveScoreLimit,
   getPublicScoreLimit,
+  isBotSkillPreset,
   isGameMode,
   isLagCompMode,
   isPhysicsPresetId,
@@ -42,10 +49,12 @@ import {
   MatchAnalyticsCollector,
   MatchAnalyticsHistory,
   computeArenaLeaderboard,
+  computeServerStatsSummary,
   formatDiscordMatchRecap,
   type ArenaLeaderboardResponse,
   type MatchSummaryRecord,
   type RecentMatchRecord,
+  type ServerStatsSummaryResponse,
 } from './matchAnalytics.js';
 import {
   MAX_PERSISTED_MATCHES,
@@ -60,8 +69,86 @@ const CHAT_RATE_LIMIT_MAX = 5;
 const CHAT_RATE_LIMIT_WINDOW_MS = 4000;
 const SAFE_MAP_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const CALLVOTE_PRESET_ALIASES = new Set(['q2', 'pure', 'golden', 'classic', 'museum', 'b48']);
+const DEFAULT_PUBLIC_BASE_URL = 'https://play.eR33t.com';
 export const SCRIM_IDLE_REAP_MS = 120_000;
-export { PUBLIC_ROOM_TIME_LIMIT_SEC, PUBLIC_SCORE_LIMITS, SCRIM_TIME_LIMIT_SEC };
+export {
+  BOT_SKILL_PRESETS,
+  DEFAULT_BOT_SKILL,
+  PUBLIC_ROOM_TIME_LIMIT_SEC,
+  PUBLIC_SCORE_LIMITS,
+  SCRIM_TIME_LIMIT_SEC,
+  getEffectiveBotSkill,
+  isBotSkillPreset,
+  type BotSkillPreset,
+};
+
+export interface LiveStatusRoom {
+  id: string;
+  name: string;
+  mapName: string;
+  mapTitle: string;
+  mode: GameMode;
+  humans: number;
+  bots: number;
+  maxPlayers: number;
+  activeTeamCount: 2 | 4;
+  scores: TeamScoresMap;
+  teamColors: TeamColorsMap;
+  roundState: 'active' | 'intermission';
+  roundNumber: number;
+  botSkill: BotSkillPreset;
+  joinUrl: string;
+  fullJoinUrl: string;
+  humanNames: string[];
+}
+
+export interface LiveStatusResponse {
+  ok: true;
+  service: 'dp3-web';
+  brand: 'DP3: Repainted';
+  serverTimeMs: number;
+  uptimeSec: number;
+  tickRate: number;
+  totals: {
+    rooms: number;
+    activeRooms: number;
+    scrimRooms: number;
+    humans: number;
+    bots: number;
+    players: number;
+  };
+  quickJoinUrl: string;
+  rooms: LiveStatusRoom[];
+}
+
+export function resolveEnvBotSkill(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): BotSkillPreset | undefined {
+  const candidates = [env.SV_BOT_SKILL, env.DP3_BOT_SKILL];
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = candidates[i];
+    if (typeof raw !== 'string') continue;
+    const normalized = raw.trim().toLowerCase();
+    if (isBotSkillPreset(normalized)) return normalized;
+  }
+  return undefined;
+}
+
+function resolvePublicBaseUrl(
+  override?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const raw =
+    typeof override === 'string' && override.trim().length > 0
+      ? override.trim()
+      : typeof env.DP3_PUBLIC_URL === 'string'
+        ? env.DP3_PUBLIC_URL.trim()
+        : '';
+  if (raw.length > 0 && /^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, '');
+  }
+  return DEFAULT_PUBLIC_BASE_URL;
+}
 
 export interface GameRoomScrimOptions {
   slug: string;
@@ -306,7 +393,18 @@ export class GameRoom {
   }
 
   getSummary(): RoomSummary {
-    return this.world.getSummary(this.maxPlayers);
+    return {
+      ...this.world.getSummary(this.maxPlayers),
+      botSkill: this.getEffectiveBotSkill(),
+    };
+  }
+
+  getEffectiveBotSkill(): BotSkillPreset {
+    return getEffectiveBotSkill(this.world.settings);
+  }
+
+  setBotSkill(skill: BotSkillPreset): RoomSettings {
+    return this.updateSettings({ botSkill: skill });
   }
 
   private getActiveTeamStats(): {
@@ -1042,6 +1140,7 @@ export class RoomManager {
   readonly scrimRooms = new Map<string, GameRoom>();
   readonly matchStore: MatchHistoryStore;
   readonly matchHistory: MatchAnalyticsHistory;
+  readonly defaultBotSkill?: BotSkillPreset;
   private readonly recordedMatchIds = new Set<string>();
   private syncingHistory = false;
   private roomSeq = 1;
@@ -1052,6 +1151,7 @@ export class RoomManager {
     readonly maxPlayersPerRoom = 8,
     storeOpts?: MatchHistoryStore | MatchHistoryStoreOptions,
   ) {
+    this.defaultBotSkill = resolveEnvBotSkill();
     this.matchStore =
       storeOpts instanceof MatchHistoryStore
         ? storeOpts
@@ -1201,6 +1301,118 @@ export class RoomManager {
     });
   }
 
+  getServerStatsSummary(options?: {
+    mapLimit?: number;
+    includeBots?: boolean;
+  }): ServerStatsSummaryResponse {
+    return computeServerStatsSummary(this.matchStore.list(), {
+      ...options,
+      updatedAtMs: this.matchStore.updatedAtMs,
+    });
+  }
+
+  getLiveStatus(options: {
+    serverTimeMs?: number;
+    uptimeSec: number;
+    publicBaseUrl?: string;
+  }): LiveStatusResponse {
+    const serverTimeMs =
+      typeof options.serverTimeMs === 'number' && Number.isFinite(options.serverTimeMs)
+        ? Math.round(options.serverTimeMs)
+        : Date.now();
+    const uptimeSec =
+      typeof options.uptimeSec === 'number' && Number.isFinite(options.uptimeSec)
+        ? Math.max(0, Math.round(options.uptimeSec))
+        : 0;
+    const publicBaseUrl = resolvePublicBaseUrl(options.publicBaseUrl);
+
+    let activeRooms = 0;
+    let humans = 0;
+    let bots = 0;
+    const publicRooms: Array<{ room: GameRoom; entry: LiveStatusRoom; order: number }> = [];
+    let order = 0;
+
+    for (const r of this.rooms.values()) {
+      if (r.isScrim) continue;
+      const summary = r.getSummary();
+      if (summary.humanCount > 0) activeRooms++;
+      humans += summary.humanCount;
+      bots += summary.botCount;
+      const joinUrl = `/?room=${encodeURIComponent(r.id)}`;
+      publicRooms.push({
+        room: r,
+        order: order++,
+        entry: {
+          id: summary.id,
+          name: summary.name,
+          mapName: summary.mapName,
+          mapTitle: summary.mapTitle,
+          mode: summary.mode,
+          humans: summary.humanCount,
+          bots: summary.botCount,
+          maxPlayers: summary.maxPlayers,
+          activeTeamCount: summary.activeTeamCount ?? r.world.activeTeamCount,
+          scores: { ...summary.scores },
+          teamColors: { ...summary.teamColors },
+          roundState: summary.roundState ?? r.world.roundState,
+          roundNumber: summary.roundNumber ?? r.world.roundNumber,
+          botSkill: r.getEffectiveBotSkill(),
+          joinUrl,
+          fullJoinUrl: `${publicBaseUrl}${joinUrl}`,
+          humanNames: Array.isArray(summary.humans) ? [...summary.humans] : [],
+        },
+      });
+    }
+
+    publicRooms.sort((a, b) => {
+      if (b.entry.humans !== a.entry.humans) return b.entry.humans - a.entry.humans;
+      return a.order - b.order;
+    });
+
+    const joinable = publicRooms.find(
+      (item) => item.entry.humans < item.entry.maxPlayers && !item.room.isFullForHumans,
+    );
+    const quickJoinUrl = joinable
+      ? joinable.entry.joinUrl
+      : publicRooms.length > 0
+        ? publicRooms[0].entry.joinUrl
+        : '/';
+
+    return {
+      ok: true,
+      service: 'dp3-web',
+      brand: 'DP3: Repainted',
+      serverTimeMs,
+      uptimeSec,
+      tickRate: SIM_TICK_RATE,
+      totals: {
+        rooms: publicRooms.length,
+        activeRooms,
+        scrimRooms: 0, // Preserve the wire format without advertising private activity.
+        humans,
+        bots,
+        players: humans + bots,
+      },
+      quickJoinUrl,
+      rooms: publicRooms.map((item) => item.entry),
+    };
+  }
+
+  private mergeDefaultRoomSettings(
+    initialSettings?: Partial<RoomSettings>,
+  ): Partial<RoomSettings> | undefined {
+    if (initialSettings && isBotSkillPreset(initialSettings.botSkill)) {
+      return initialSettings;
+    }
+    if (this.defaultBotSkill) {
+      return {
+        ...(initialSettings ?? {}),
+        botSkill: this.defaultBotSkill,
+      };
+    }
+    return initialSettings;
+  }
+
   bumpRoomsVersion(): void {
     this.roomsVersion++;
   }
@@ -1223,7 +1435,7 @@ export class RoomManager {
       this.maxPlayersPerRoom,
       undefined,
       this.handleMatchComplete,
-      initialSettings,
+      this.mergeDefaultRoomSettings(initialSettings),
     );
     this.rooms.set(id, room);
     this.roomsVersion++;
@@ -1285,7 +1497,7 @@ export class RoomManager {
         botsEnabled: botsEnabled ?? false,
       },
       this.handleMatchComplete,
-      initialSettings,
+      this.mergeDefaultRoomSettings(initialSettings),
     );
     room.emptySinceMs = Date.now();
     this.rooms.set(id, room);

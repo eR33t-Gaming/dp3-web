@@ -10,6 +10,7 @@ import {
 import {
   MARKER_PROFILES,
   getTeamScore,
+  isGameMode,
   type GameMode,
   type HitZone,
   type MarkerId,
@@ -125,6 +126,17 @@ export interface MatchHighlight {
 export interface PlayerMarkerUsage {
   shots: number;
   kills: number;
+  directHits?: number;
+  accuracyPct?: number;
+}
+
+export interface MatchWeaponStat {
+  marker: MarkerId;
+  label: string;
+  shotsFired: number;
+  directHits: number;
+  kills: number;
+  accuracyPct: number;
 }
 
 export interface PlayerAnalyticsSummary {
@@ -187,6 +199,7 @@ export interface MatchSummaryRecord {
   finalized: boolean;
   mvp: MatchMvpSummary | null;
   totals: MatchAnalyticsTotals;
+  weaponBreakdown?: MatchWeaponStat[];
   players: PlayerAnalyticsSummary[];
   heatmap: MatchHeatmapData;
   highlights: MatchHighlight[];
@@ -312,7 +325,9 @@ interface InternalPlayerStats {
   currentStreak: number;
   bestStreak: number;
   shotsByMarker: Uint32Array;
+  hitsByMarker: Uint32Array;
   killsByMarker: Uint32Array;
+  lastShotMarker: MarkerId | null;
   chainCount: number;
   chainLastKillMs: number;
   chainHighlightId: number;
@@ -506,10 +521,16 @@ function buildPlayerMarkerStats(
   let stats: Partial<Record<MarkerId, PlayerMarkerUsage>> | undefined;
   for (let i = 0; i < ALL_MARKER_IDS.length; i++) {
     const shots = p.shotsByMarker[i];
+    const directHits = p.hitsByMarker[i];
     const kills = p.killsByMarker[i];
-    if (shots === 0 && kills === 0) continue;
+    if (shots === 0 && directHits === 0 && kills === 0) continue;
     if (!stats) stats = {};
-    stats[ALL_MARKER_IDS[i]] = { shots, kills };
+    stats[ALL_MARKER_IDS[i]] = {
+      shots,
+      directHits,
+      kills,
+      accuracyPct: computeAccuracyPct(directHits, shots),
+    };
   }
   return stats;
 }
@@ -623,6 +644,11 @@ export class MatchAnalyticsCollector {
   private totalReturns = 0;
   private totalFlagGrabs = 0;
   private totalPositionSamples = 0;
+
+  // Match-level per-marker totals (independent of MAX_PLAYERS cap)
+  private readonly shotsByMarker = new Uint32Array(ALL_MARKER_IDS.length);
+  private readonly hitsByMarker = new Uint32Array(ALL_MARKER_IDS.length);
+  private readonly killsByMarker = new Uint32Array(ALL_MARKER_IDS.length);
 
   // Snapshot delta deduplication cursors for `ingestSnapshotDelta(snap)`
   private lastIngestedShotId = 0;
@@ -813,7 +839,9 @@ export class MatchAnalyticsCollector {
       currentStreak: 0,
       bestStreak: 0,
       shotsByMarker: new Uint32Array(ALL_MARKER_IDS.length),
+      hitsByMarker: new Uint32Array(ALL_MARKER_IDS.length),
       killsByMarker: new Uint32Array(ALL_MARKER_IDS.length),
+      lastShotMarker: null,
       chainCount: 0,
       chainLastKillMs: -1,
       chainHighlightId: 0,
@@ -911,15 +939,20 @@ export class MatchAnalyticsCollector {
     this.totalShotsFired += 1;
     this.stampGrid(this.shotGrid, ev.origin);
 
+    const mIdx = MARKER_INDEX[ev.marker];
+    if (mIdx !== undefined) {
+      this.shotsByMarker[mIdx] += 1;
+    }
+
     const player =
       this.players.get(ev.shooterId) ??
       this.getOrCreatePlayer(ev.shooterId, ev.shooterId, 1, false);
     if (!player) return;
 
     player.shotsFired += 1;
-    const mIdx = MARKER_INDEX[ev.marker];
     if (mIdx !== undefined) {
       player.shotsByMarker[mIdx] += 1;
+      player.lastShotMarker = ev.marker;
     }
   }
 
@@ -933,9 +966,23 @@ export class MatchAnalyticsCollector {
     const shooter =
       this.players.get(ev.shooterId) ??
       this.getOrCreatePlayer(ev.shooterId, ev.shooterId, 1, false);
+
+    const resolvedMarker: MarkerId | null = ev.grenadeBurst || ev.fromGrenade
+      ? null
+      : isKnownMarkerId(ev.marker)
+        ? ev.marker
+        : (shooter?.lastShotMarker ?? null);
+    const mIdx = resolvedMarker !== null ? MARKER_INDEX[resolvedMarker] : undefined;
+    if (mIdx !== undefined) {
+      this.hitsByMarker[mIdx] += 1;
+    }
+
     if (!shooter) return;
 
     shooter.directHits += 1;
+    if (mIdx !== undefined) {
+      shooter.hitsByMarker[mIdx] += 1;
+    }
     const bucket = mapHitZoneToBucket(ev.hitZone);
     if (bucket === 'head') shooter.headHits += 1;
     else if (bucket === 'torso') shooter.torsoHits += 1;
@@ -959,87 +1006,94 @@ export class MatchAnalyticsCollector {
     }
 
     const isSelfOrTeamKill =
+      (Boolean(ev.killerId) && Boolean(ev.victimId) && ev.killerId === ev.victimId) ||
       (killer !== null && victim !== null && killer.id === victim.id) ||
       ev.killerTeam === ev.victimTeam;
 
-    if (killer && !isSelfOrTeamKill) {
-      killer.kills += 1;
-      const mIdx = MARKER_INDEX[ev.marker];
+    if (!isSelfOrTeamKill) {
+      const mIdx = ev.cause !== 'grenade' ? MARKER_INDEX[ev.marker] : undefined;
       if (mIdx !== undefined) {
-        killer.killsByMarker[mIdx] += 1;
-      }
-      killer.currentStreak += 1;
-      if (killer.currentStreak > killer.bestStreak) {
-        killer.bestStreak = killer.currentStreak;
+        this.killsByMarker[mIdx] += 1;
       }
 
-      if (ev.assistPlayerId && ev.assistPlayerId !== killer.id) {
-        const assister = this.players.get(ev.assistPlayerId);
-        if (assister) {
-          assister.assists += 1;
+      if (killer) {
+        killer.kills += 1;
+        if (mIdx !== undefined) {
+          killer.killsByMarker[mIdx] += 1;
         }
-      }
+        killer.currentStreak += 1;
+        if (killer.currentStreak > killer.bestStreak) {
+          killer.bestStreak = killer.currentStreak;
+        }
 
-      // Multi-kill chain tracking within `multiKillWindowMs` (default 4000 ms)
-      if (
-        killer.chainCount > 0 &&
-        killer.chainLastKillMs >= 0 &&
-        ts >= killer.chainLastKillMs &&
-        ts - killer.chainLastKillMs <= this.multiKillWindowMs
-      ) {
-        killer.chainCount += 1;
-        killer.chainLastKillMs = ts;
-      } else {
-        killer.chainCount = 1;
-        killer.chainLastKillMs = ts;
-        killer.chainHighlightId = 0;
-      }
-
-      if (killer.chainCount >= 2) {
-        const label = multiKillLabel(killer.chainCount);
-        const priority = multiKillPriority(killer.chainCount);
-        const markerTitle = MARKER_PROFILES[ev.marker]?.name ?? ev.marker;
-        const desc = `${killer.name} scored a ${label} with ${
-          ev.cause === 'grenade' ? 'Paint Grenade' : markerTitle
-        }`;
-
-        let upgraded = false;
-        if (killer.chainHighlightId > 0) {
-          for (let i = 0; i < this.highlights.length; i++) {
-            const h = this.highlights[i];
-            if (h.id === killer.chainHighlightId) {
-              h.timestampMs = ts;
-              h.label = label;
-              h.description = sanitizeLabel(desc, 120, label);
-              h.count = killer.chainCount;
-              h.priority = priority;
-              if (ev.origin) {
-                h.origin = [
-                  Math.round(ev.origin[0]),
-                  Math.round(ev.origin[1]),
-                  Math.round(ev.origin[2]),
-                ];
-              }
-              upgraded = true;
-              break;
-            }
+        if (ev.assistPlayerId && ev.assistPlayerId !== killer.id) {
+          const assister = this.players.get(ev.assistPlayerId);
+          if (assister) {
+            assister.assists += 1;
           }
         }
 
-        if (!upgraded) {
-          const added = this.pushHighlight({
-            kind: 'multi_kill',
-            timestampMs: ts,
-            playerId: killer.id,
-            playerName: killer.name,
-            team: killer.team,
-            label,
-            description: desc,
-            origin: ev.origin,
-            count: killer.chainCount,
-            priority,
-          });
-          killer.chainHighlightId = added ? added.id : 0;
+        // Multi-kill chain tracking within `multiKillWindowMs` (default 4000 ms)
+        if (
+          killer.chainCount > 0 &&
+          killer.chainLastKillMs >= 0 &&
+          ts >= killer.chainLastKillMs &&
+          ts - killer.chainLastKillMs <= this.multiKillWindowMs
+        ) {
+          killer.chainCount += 1;
+          killer.chainLastKillMs = ts;
+        } else {
+          killer.chainCount = 1;
+          killer.chainLastKillMs = ts;
+          killer.chainHighlightId = 0;
+        }
+
+        if (killer.chainCount >= 2) {
+          const label = multiKillLabel(killer.chainCount);
+          const priority = multiKillPriority(killer.chainCount);
+          const markerTitle = MARKER_PROFILES[ev.marker]?.name ?? ev.marker;
+          const desc = `${killer.name} scored a ${label} with ${
+            ev.cause === 'grenade' ? 'Paint Grenade' : markerTitle
+          }`;
+
+          let upgraded = false;
+          if (killer.chainHighlightId > 0) {
+            for (let i = 0; i < this.highlights.length; i++) {
+              const h = this.highlights[i];
+              if (h.id === killer.chainHighlightId) {
+                h.timestampMs = ts;
+                h.label = label;
+                h.description = sanitizeLabel(desc, 120, label);
+                h.count = killer.chainCount;
+                h.priority = priority;
+                if (ev.origin) {
+                  h.origin = [
+                    Math.round(ev.origin[0]),
+                    Math.round(ev.origin[1]),
+                    Math.round(ev.origin[2]),
+                  ];
+                }
+                upgraded = true;
+                break;
+              }
+            }
+          }
+
+          if (!upgraded) {
+            const added = this.pushHighlight({
+              kind: 'multi_kill',
+              timestampMs: ts,
+              playerId: killer.id,
+              playerName: killer.name,
+              team: killer.team,
+              label,
+              description: desc,
+              origin: ev.origin,
+              count: killer.chainCount,
+              priority,
+            });
+            killer.chainHighlightId = added ? added.id : 0;
+          }
         }
       }
     }
@@ -1168,11 +1222,14 @@ export class MatchAnalyticsCollector {
       this.roundsPlayed = snap.roundNumber;
     }
 
-    // Register / sync roster metadata
+    // Register / sync roster metadata and current equipped marker
     for (let i = 0; i < snap.players.length; i++) {
       const p = snap.players[i];
       if (!p.isSpectator) {
-        this.registerPlayer({ id: p.id, name: p.name, team: p.team, isBot: p.isBot });
+        const tracked = this.getOrCreatePlayer(p.id, p.name, p.team, Boolean(p.isBot));
+        if (tracked && isKnownMarkerId(p.marker)) {
+          tracked.lastShotMarker = p.marker;
+        }
       }
     }
 
@@ -1403,6 +1460,29 @@ export class MatchAnalyticsCollector {
       .sort((a, b) => (a.timestampMs !== b.timestampMs ? a.timestampMs - b.timestampMs : a.id - b.id))
       .map(({ priority: _priority, ...rest }) => rest);
 
+    const weaponBreakdown: MatchWeaponStat[] = [];
+    for (let i = 0; i < ALL_MARKER_IDS.length; i++) {
+      const shotsFired = this.shotsByMarker[i];
+      const directHits = this.hitsByMarker[i];
+      const kills = this.killsByMarker[i];
+      if (shotsFired === 0 && directHits === 0 && kills === 0) continue;
+      const marker = ALL_MARKER_IDS[i];
+      weaponBreakdown.push({
+        marker,
+        label: MARKER_PROFILES[marker]?.name ?? marker,
+        shotsFired,
+        directHits,
+        kills,
+        accuracyPct: computeAccuracyPct(directHits, shotsFired),
+      });
+    }
+    weaponBreakdown.sort((a, b) => {
+      if (b.kills !== a.kills) return b.kills - a.kills;
+      if (b.shotsFired !== a.shotsFired) return b.shotsFired - a.shotsFired;
+      if (b.directHits !== a.directHits) return b.directHits - a.directHits;
+      return a.marker.localeCompare(b.marker);
+    });
+
     const summary: MatchSummaryRecord = {
       matchId: this.matchId,
       roomId: this.roomId,
@@ -1430,6 +1510,7 @@ export class MatchAnalyticsCollector {
         flagGrabs: this.totalFlagGrabs,
         positionSamples: this.totalPositionSamples,
       },
+      ...(weaponBreakdown.length > 0 ? { weaponBreakdown } : {}),
       players: playerSummaries,
       heatmap: {
         width: HEATMAP_GRID_SIZE,
@@ -1962,5 +2043,354 @@ export function computeArenaLeaderboard(
       byKills,
       byAccuracy,
     },
+  };
+}
+
+/** Default number of top maps returned in `ServerStatsSummaryResponse`. */
+export const DEFAULT_STATS_MAP_LIMIT = 15;
+
+/** Hard upper bound on top maps returned in `ServerStatsSummaryResponse`. */
+export const MAX_STATS_MAP_LIMIT = 50;
+
+export interface MapStatsEntry {
+  mapName: string;
+  mapTitle: string;
+  matches: number;
+  totalKills: number;
+  totalCaptures: number;
+  totalReturns: number;
+  totalShotsFired: number;
+  totalDirectHits: number;
+  accuracyPct: number;
+  avgDurationMs: number;
+  winsByTeam: Partial<Record<TeamId, number>>;
+  draws: number;
+  modes: Partial<Record<GameMode, number>>;
+  lastPlayedAtMs: number;
+}
+
+export interface GlobalWeaponStat {
+  marker: MarkerId;
+  label: string;
+  shotsFired: number;
+  /** Shots from rows that actually recorded per-marker hit counts. */
+  measuredShots: number;
+  directHits: number;
+  kills: number;
+  accuracyPct: number | null;
+  matchesUsed: number;
+}
+
+export interface ServerStatsSummaryResponse {
+  ok: true;
+  updatedAtMs: number;
+  totalMatches: number;
+  totalKills: number;
+  totalCaptures: number;
+  totalReturns: number;
+  totalShotsFired: number;
+  totalDirectHits: number;
+  overallAccuracyPct: number;
+  uniquePlayers: number;
+  topMaps: MapStatsEntry[];
+  weapons: GlobalWeaponStat[];
+}
+
+export interface ServerStatsSummaryOptions {
+  mapLimit?: number;
+  includeBots?: boolean;
+  updatedAtMs?: number;
+}
+
+interface InternalMapStatsAggregate {
+  mapName: string;
+  mapTitle: string;
+  matches: number;
+  totalKills: number;
+  totalCaptures: number;
+  totalReturns: number;
+  totalShotsFired: number;
+  totalDirectHits: number;
+  totalDurationMs: number;
+  winsByTeam: Partial<Record<TeamId, number>>;
+  draws: number;
+  modes: Partial<Record<GameMode, number>>;
+  lastPlayedAtMs: number;
+}
+
+/**
+ * Aggregates server-wide match, per-map, and per-weapon statistics from both
+ * current and legacy `MatchSummaryRecord`s (gracefully falling back to
+ * `players[].markerStats` when `weaponBreakdown` is absent).
+ */
+export function computeServerStatsSummary(
+  records: readonly MatchSummaryRecord[],
+  options?: ServerStatsSummaryOptions,
+): ServerStatsSummaryResponse {
+  const rawMapLimit = options?.mapLimit;
+  const mapLimit =
+    typeof rawMapLimit === 'number' && Number.isFinite(rawMapLimit)
+      ? Math.max(1, Math.min(MAX_STATS_MAP_LIMIT, Math.floor(rawMapLimit)))
+      : DEFAULT_STATS_MAP_LIMIT;
+  const includeBots = options?.includeBots === true;
+  const updatedAtMs =
+    typeof options?.updatedAtMs === 'number' && Number.isFinite(options.updatedAtMs)
+      ? Math.round(options.updatedAtMs)
+      : Date.now();
+
+  let totalMatches = 0;
+  let totalKills = 0;
+  let totalCaptures = 0;
+  let totalReturns = 0;
+  let totalShotsFired = 0;
+  let totalDirectHits = 0;
+
+  const uniquePlayerKeys = new Set<string>();
+  const mapAggs = new Map<string, InternalMapStatsAggregate>();
+
+  const weaponShots = new Array<number>(ALL_MARKER_IDS.length).fill(0);
+  const measuredShots = new Array<number>(ALL_MARKER_IDS.length).fill(0);
+  const weaponHits = new Array<number>(ALL_MARKER_IDS.length).fill(0);
+  const weaponKills = new Array<number>(ALL_MARKER_IDS.length).fill(0);
+  const weaponMatchesUsed = new Array<number>(ALL_MARKER_IDS.length).fill(0);
+  const usedInMatch = new Uint8Array(ALL_MARKER_IDS.length);
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec || typeof rec !== 'object' || typeof rec.mapName !== 'string') continue;
+
+    const cleanMapName = rec.mapName.trim();
+    if (!cleanMapName) continue;
+
+    totalMatches += 1;
+    const mapKey = cleanMapName.toLowerCase();
+    const recEndedAtMs =
+      typeof rec.endedAtMs === 'number' && Number.isFinite(rec.endedAtMs)
+        ? Math.round(rec.endedAtMs)
+        : 0;
+    const cleanMapTitle =
+      typeof rec.mapTitle === 'string' && rec.mapTitle.trim().length > 0
+        ? rec.mapTitle.trim()
+        : cleanMapName;
+
+    let matchKills = 0;
+    let matchCaptures = 0;
+    let matchReturns = 0;
+    let matchShots = 0;
+    let matchHits = 0;
+
+    if (rec.totals && typeof rec.totals === 'object') {
+      matchKills = safeNonNegInt(rec.totals.kills);
+      matchCaptures = safeNonNegInt(rec.totals.captures);
+      matchReturns = safeNonNegInt(rec.totals.returns);
+      matchShots = safeNonNegInt(rec.totals.shotsFired);
+      matchHits = safeNonNegInt(rec.totals.directHits);
+    } else if (Array.isArray(rec.players)) {
+      for (let j = 0; j < rec.players.length; j++) {
+        const p = rec.players[j];
+        if (!p || typeof p !== 'object') continue;
+        matchKills += safeNonNegInt(p.kills);
+        matchCaptures += safeNonNegInt(p.captures);
+        matchReturns += safeNonNegInt(p.returns);
+        matchShots += safeNonNegInt(p.shotsFired);
+        matchHits += safeNonNegInt(p.directHits);
+      }
+    }
+
+    let matchDurationMs = 0;
+    if (typeof rec.durationMs === 'number' && Number.isFinite(rec.durationMs) && rec.durationMs >= 0) {
+      matchDurationMs = Math.round(rec.durationMs);
+    } else if (
+      typeof rec.startedAtMs === 'number' &&
+      Number.isFinite(rec.startedAtMs) &&
+      typeof rec.endedAtMs === 'number' &&
+      Number.isFinite(rec.endedAtMs)
+    ) {
+      matchDurationMs = Math.max(0, Math.round(rec.endedAtMs - rec.startedAtMs));
+    }
+
+    totalKills += matchKills;
+    totalCaptures += matchCaptures;
+    totalReturns += matchReturns;
+    totalShotsFired += matchShots;
+    totalDirectHits += matchHits;
+
+    let mapAgg = mapAggs.get(mapKey);
+    if (!mapAgg) {
+      mapAgg = {
+        mapName: cleanMapName,
+        mapTitle: cleanMapTitle,
+        matches: 0,
+        totalKills: 0,
+        totalCaptures: 0,
+        totalReturns: 0,
+        totalShotsFired: 0,
+        totalDirectHits: 0,
+        totalDurationMs: 0,
+        winsByTeam: {},
+        draws: 0,
+        modes: {},
+        lastPlayedAtMs: recEndedAtMs,
+      };
+      mapAggs.set(mapKey, mapAgg);
+    } else if (recEndedAtMs > mapAgg.lastPlayedAtMs) {
+      mapAgg.mapName = cleanMapName;
+      mapAgg.mapTitle = cleanMapTitle;
+      mapAgg.lastPlayedAtMs = recEndedAtMs;
+    }
+
+    mapAgg.matches += 1;
+    mapAgg.totalKills += matchKills;
+    mapAgg.totalCaptures += matchCaptures;
+    mapAgg.totalReturns += matchReturns;
+    mapAgg.totalShotsFired += matchShots;
+    mapAgg.totalDirectHits += matchHits;
+    mapAgg.totalDurationMs += matchDurationMs;
+
+    const winTeam = rec.winningTeam;
+    if (winTeam === 1 || winTeam === 2 || winTeam === 3 || winTeam === 4) {
+      mapAgg.winsByTeam[winTeam] = (mapAgg.winsByTeam[winTeam] ?? 0) + 1;
+    } else {
+      mapAgg.draws += 1;
+    }
+
+    if (isGameMode(rec.mode)) {
+      mapAgg.modes[rec.mode] = (mapAgg.modes[rec.mode] ?? 0) + 1;
+    }
+
+    if (Array.isArray(rec.players)) {
+      for (let j = 0; j < rec.players.length; j++) {
+        const p = rec.players[j];
+        if (!p || typeof p.name !== 'string') continue;
+        if (p.isBot === true && !includeBots) continue;
+        const trimmedName = p.name.trim();
+        if (!trimmedName) continue;
+        uniquePlayerKeys.add(trimmedName.toLowerCase());
+      }
+    }
+
+    usedInMatch.fill(0);
+    const rawBreakdown = (rec as { weaponBreakdown?: unknown }).weaponBreakdown;
+    if (Array.isArray(rawBreakdown) && rawBreakdown.length > 0) {
+      for (let w = 0; w < rawBreakdown.length; w++) {
+        const item = rawBreakdown[w] as
+          | { marker?: unknown; shotsFired?: unknown; shots?: unknown; directHits?: unknown; kills?: unknown }
+          | undefined;
+        if (!item || typeof item !== 'object' || !isKnownMarkerId(item.marker)) continue;
+        const mIdx = MARKER_INDEX[item.marker];
+        const s = safeNonNegInt(item.shotsFired ?? item.shots);
+        const h = safeNonNegInt(item.directHits);
+        const k = safeNonNegInt(item.kills);
+        if (s === 0 && h === 0 && k === 0) continue;
+        weaponShots[mIdx] += s;
+        if (Number.isFinite(item.directHits)) measuredShots[mIdx] += s;
+        weaponHits[mIdx] += h;
+        weaponKills[mIdx] += k;
+        usedInMatch[mIdx] = 1;
+      }
+    } else if (Array.isArray(rec.players)) {
+      // Legacy fallback: aggregate players[].markerStats cleanly when weaponBreakdown is absent
+      for (let j = 0; j < rec.players.length; j++) {
+        const p = rec.players[j];
+        if (!p || typeof p !== 'object') continue;
+        const rawMarkerStats = (p as { markerStats?: unknown }).markerStats;
+        if (!rawMarkerStats || typeof rawMarkerStats !== 'object' || Array.isArray(rawMarkerStats)) {
+          continue;
+        }
+        const statsObj = rawMarkerStats as Record<
+          string,
+          { shots?: unknown; shotsFired?: unknown; directHits?: unknown; kills?: unknown } | undefined
+        >;
+        for (let m = 0; m < ALL_MARKER_IDS.length; m++) {
+          const mid = ALL_MARKER_IDS[m];
+          if (!Object.prototype.hasOwnProperty.call(statsObj, mid)) continue;
+          const entry = statsObj[mid];
+          if (!entry || typeof entry !== 'object') continue;
+          const s = safeNonNegInt(entry.shots ?? entry.shotsFired);
+          const h = safeNonNegInt(entry.directHits);
+          const k = safeNonNegInt(entry.kills);
+          if (s === 0 && h === 0 && k === 0) continue;
+          weaponShots[m] += s;
+          if (Number.isFinite(entry.directHits)) measuredShots[m] += s;
+          weaponHits[m] += h;
+          weaponKills[m] += k;
+          usedInMatch[m] = 1;
+        }
+      }
+    }
+
+    for (let m = 0; m < ALL_MARKER_IDS.length; m++) {
+      if (usedInMatch[m] === 1) {
+        weaponMatchesUsed[m] += 1;
+      }
+    }
+  }
+
+  const topMaps: MapStatsEntry[] = [];
+  for (const agg of mapAggs.values()) {
+    topMaps.push({
+      mapName: agg.mapName,
+      mapTitle: agg.mapTitle,
+      matches: agg.matches,
+      totalKills: agg.totalKills,
+      totalCaptures: agg.totalCaptures,
+      totalReturns: agg.totalReturns,
+      totalShotsFired: agg.totalShotsFired,
+      totalDirectHits: agg.totalDirectHits,
+      accuracyPct: computeAccuracyPct(agg.totalDirectHits, agg.totalShotsFired),
+      avgDurationMs: agg.matches > 0 ? Math.round(agg.totalDurationMs / agg.matches) : 0,
+      winsByTeam: agg.winsByTeam,
+      draws: agg.draws,
+      modes: agg.modes,
+      lastPlayedAtMs: agg.lastPlayedAtMs,
+    });
+  }
+
+  topMaps.sort((a, b) => {
+    if (b.matches !== a.matches) return b.matches - a.matches;
+    if (b.totalCaptures !== a.totalCaptures) return b.totalCaptures - a.totalCaptures;
+    if (b.totalKills !== a.totalKills) return b.totalKills - a.totalKills;
+    return compareNamesAsc(a.mapName, b.mapName);
+  });
+
+  const weapons: GlobalWeaponStat[] = [];
+  for (let i = 0; i < ALL_MARKER_IDS.length; i++) {
+    const shotsFired = weaponShots[i];
+    const directHits = weaponHits[i];
+    const kills = weaponKills[i];
+    if (shotsFired === 0 && directHits === 0 && kills === 0) continue;
+    const marker = ALL_MARKER_IDS[i];
+    weapons.push({
+      marker,
+      label: MARKER_PROFILES[marker]?.name ?? marker,
+      shotsFired,
+      directHits,
+      kills,
+      measuredShots: measuredShots[i],
+      accuracyPct: measuredShots[i] > 0 ? computeAccuracyPct(directHits, measuredShots[i]) : null,
+      matchesUsed: weaponMatchesUsed[i],
+    });
+  }
+
+  weapons.sort((a, b) => {
+    if (b.kills !== a.kills) return b.kills - a.kills;
+    if (b.shotsFired !== a.shotsFired) return b.shotsFired - a.shotsFired;
+    if (b.directHits !== a.directHits) return b.directHits - a.directHits;
+    return a.marker.localeCompare(b.marker);
+  });
+
+  return {
+    ok: true,
+    updatedAtMs,
+    totalMatches,
+    totalKills,
+    totalCaptures,
+    totalReturns,
+    totalShotsFired,
+    totalDirectHits,
+    overallAccuracyPct: computeAccuracyPct(totalDirectHits, totalShotsFired),
+    uniquePlayers: uniquePlayerKeys.size,
+    topMaps: topMaps.slice(0, mapLimit),
+    weapons,
   };
 }

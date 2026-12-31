@@ -30,7 +30,9 @@ import {
 export { GAMMA_MAX, GAMMA_MIN, UI_SENS_MAX, UI_SENS_MIN, type StorageLike, type ViewmodelHandMode };
 
 export const SETTINGS_KEY = 'dp3_web_settings_v1';
+export const PROFILE_KEY = 'dp3_web_profile_v1';
 export const MAX_CALLSIGN_LENGTH = 18;
+export const MAX_CLAN_TAG_LENGTH = 6;
 
 export const DEFAULT_CALLSIGN_PREFIXES: readonly string[] = Object.freeze([
   'Baller',
@@ -65,6 +67,8 @@ const VALID_WEATHERS = new Set<string>(['off', 'snow', 'rain']);
 
 export interface UserSettings {
   callsign: string;
+  /** Optional low-friction DP2 clan tag (e.g. `eR33t` -> `[eR33t]Callsign`); empty string when unset. */
+  clanTag: string;
   sensitivity: number;
   invertMouse: boolean;
   hand: ViewmodelHandMode;
@@ -87,6 +91,20 @@ export interface UserSettings {
   ambientVolume: number;
   killcam: boolean;
 }
+
+export interface GuestProfile {
+  readonly callsign: string;
+  readonly clanTag: string;
+  /** Combined display handle ready for instant guest join (`[TAG]Callsign` or `Callsign`, <= 18 chars). */
+  readonly displayName: string;
+}
+
+export interface ParsedTaggedCallsign {
+  readonly clanTag: string;
+  readonly callsign: string;
+}
+
+export type SettingsChangeListener = (settings: Readonly<UserSettings>) => void;
 
 export interface LoadSettingsOptions {
   /** Optional custom PRNG in `[0, 1)` for deterministic callsign generation in tests. */
@@ -156,6 +174,72 @@ export function sanitizeCallsign(raw: unknown): string | null {
 }
 
 /**
+ * Sanitizes an optional DP2 clan tag (strips `[` / `]`, whitespace, and control chars;
+ * keeps up to 6 printable tag characters `[A-Za-z0-9._-]`). Returns `''` when unset/empty.
+ */
+export function sanitizeClanTag(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const stripped = raw
+    .replace(/[\u0000-\u001f\u007f\[\]]/g, '')
+    .replace(/[^A-Za-z0-9._-]/g, '')
+    .trim();
+  return stripped.slice(0, MAX_CLAN_TAG_LENGTH);
+}
+
+/**
+ * Splits a classic DP2 tagged handle (e.g. `[eR33t]DirtyTaco` or `[dOp] Blitz`) into its
+ * sanitized `clanTag` and base `callsign`. Untagged names return `clanTag: ''`.
+ */
+export function parseTaggedCallsign(raw: unknown): ParsedTaggedCallsign {
+  const safe = sanitizeCallsign(raw);
+  if (!safe) {
+    return { clanTag: '', callsign: '' };
+  }
+  const match = /^\[([^\]]{1,12})\]\s*(.*)$/.exec(safe);
+  if (!match) {
+    return { clanTag: '', callsign: safe };
+  }
+  const clanTag = sanitizeClanTag(match[1]);
+  const remainder = sanitizeCallsign(match[2]) ?? '';
+  if (!clanTag || !remainder) {
+    return { clanTag: '', callsign: safe };
+  }
+  return { clanTag, callsign: remainder };
+}
+
+/**
+ * Formats a guest player's display handle for zero-login `Play Now` joins.
+ * When `clanTag` is non-empty, prefixes `[TAG]` cleanly (avoiding duplicate prefixes and
+ * strictly capping total output at `MAX_CALLSIGN_LENGTH = 18` chars).
+ */
+export function formatDisplayCallsign(callsign: string, clanTag?: string | null): string {
+  const cleanName = sanitizeCallsign(callsign) ?? 'Baller';
+  const cleanTag = sanitizeClanTag(clanTag);
+  if (!cleanTag) {
+    return cleanName;
+  }
+  const prefix = `[${cleanTag}]`;
+  if (cleanName.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return cleanName.slice(0, MAX_CALLSIGN_LENGTH).trimEnd();
+  }
+  const parsed = parseTaggedCallsign(cleanName);
+  const baseName = parsed.clanTag && parsed.callsign ? parsed.callsign : cleanName;
+  const maxBaseLen = Math.max(1, MAX_CALLSIGN_LENGTH - prefix.length);
+  return `${prefix}${baseName.slice(0, maxBaseLen).trimEnd()}`;
+}
+
+/** Builds a clean `GuestProfile` snapshot from `UserSettings`. */
+export function extractGuestProfile(settings: Pick<UserSettings, 'callsign' | 'clanTag'>): GuestProfile {
+  const callsign = sanitizeCallsign(settings.callsign) ?? 'Baller';
+  const clanTag = sanitizeClanTag(settings.clanTag);
+  return {
+    callsign,
+    clanTag,
+    displayName: formatDisplayCallsign(callsign, clanTag),
+  };
+}
+
+/**
  * Generates a fun, unique DP2-themed default callsign (e.g., `Baller-418`, `Bunker-209`)
  * for brand-new visitors with no saved profile. Strictly `<= 18` chars and plain alphanumeric+hyphen.
  */
@@ -178,6 +262,7 @@ export function generateDefaultCallsign(random: () => number = Math.random): str
 export function createDefaultSettings(random: () => number = Math.random): UserSettings {
   return {
     callsign: generateDefaultCallsign(random),
+    clanTag: '',
     sensitivity: 1.0,
     invertMouse: false,
     hand: 0,
@@ -273,9 +358,32 @@ export function loadSettings(
         : defaults.weather;
 
     const savedCallsign = sanitizeCallsign(parsed.callsign);
+    const savedClanTag = sanitizeClanTag(parsed.clanTag);
+
+    // Optional migration / fallback from standalone lightweight profile key if clanTag wasn't saved yet
+    let resolvedCallsign = savedCallsign ?? defaults.callsign;
+    let resolvedClanTag = savedClanTag;
+    if (!savedClanTag) {
+      try {
+        const rawProfile = store.getItem(PROFILE_KEY);
+        if (rawProfile) {
+          const parsedProfile = JSON.parse(rawProfile) as Partial<GuestProfile> | null;
+          if (parsedProfile && typeof parsedProfile === 'object') {
+            resolvedClanTag = sanitizeClanTag(parsedProfile.clanTag);
+            if (!savedCallsign) {
+              const pName = sanitizeCallsign(parsedProfile.callsign);
+              if (pName) resolvedCallsign = pName;
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupt profile key
+      }
+    }
 
     return {
-      callsign: savedCallsign ?? defaults.callsign,
+      callsign: resolvedCallsign,
+      clanTag: resolvedClanTag,
       sensitivity:
         typeof parsed.sensitivity === 'number' && Number.isFinite(parsed.sensitivity)
           ? clampNum(parsed.sensitivity, UI_SENS_MIN, UI_SENS_MAX)
@@ -336,13 +444,265 @@ export function loadSettings(
 }
 
 /** Persists `UserSettings` safely to `localStorage` or an injected `StorageLike`. */
-export function saveSettings(settings: UserSettings, storage?: StorageLike | null): boolean {
+export function saveSettings(
+  settings: Omit<UserSettings, 'clanTag'> & { clanTag?: string },
+  storage?: StorageLike | null,
+): boolean {
   const store = storage === undefined ? getDefaultStorage() : storage;
   if (!store) return false;
+  const normalizedTag = sanitizeClanTag(settings.clanTag);
+  const normalizedCallsign = sanitizeCallsign(settings.callsign) ?? settings.callsign;
+  const payload: UserSettings = {
+    ...settings,
+    callsign: normalizedCallsign,
+    clanTag: normalizedTag,
+  };
   try {
-    store.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    store.setItem(SETTINGS_KEY, JSON.stringify(payload));
+    store.setItem(
+      PROFILE_KEY,
+      JSON.stringify({
+        callsign: payload.callsign,
+        clanTag: payload.clanTag,
+      }),
+    );
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Stateful, zero-friction persistent guest settings & `[TAG]` profile store for Phase 2 `main.ts`.
+ * Preserves instant 1-click guest `Play Now` while centralizing validation, persistence, and
+ * reactive subscriber notifications (100% pure and Node-testable via injected `StorageLike`).
+ */
+export class SettingsStore {
+  private readonly storage: StorageLike | null | undefined;
+  private readonly random: () => number;
+  private readonly listeners = new Set<SettingsChangeListener>();
+  private current: UserSettings;
+
+  constructor(storage?: StorageLike | null, options?: LoadSettingsOptions) {
+    this.storage = storage;
+    this.random = options?.random ?? Math.random;
+    this.current = loadSettings(storage, options);
+  }
+
+  /** Returns the current validated `UserSettings` snapshot. */
+  get(): Readonly<UserSettings> {
+    return this.current;
+  }
+
+  /** Returns the current guest identity profile (`callsign`, `clanTag`, and formatted `displayName`). */
+  getProfile(): GuestProfile {
+    return extractGuestProfile(this.current);
+  }
+
+  /** Returns the formatted guest display name (`[TAG]Callsign` or `Callsign`, <= 18 chars). */
+  getDisplayName(): string {
+    return formatDisplayCallsign(this.current.callsign, this.current.clanTag);
+  }
+
+  /**
+   * Updates callsign (or splits an inline `[TAG]Name` entry when `extractInlineTag` is true)
+   * and persists immediately. Returns the resolved display name.
+   */
+  setCallsign(raw: string, extractInlineTag = false): string {
+    if (extractInlineTag) {
+      const parsed = parseTaggedCallsign(raw);
+      const nextName = parsed.callsign || this.current.callsign;
+      const nextTag = parsed.clanTag || this.current.clanTag;
+      this.patch({ callsign: nextName, clanTag: nextTag });
+    } else {
+      const nextName = sanitizeCallsign(raw);
+      if (nextName) {
+        this.patch({ callsign: nextName });
+      }
+    }
+    return this.getDisplayName();
+  }
+
+  /** Updates the optional `[TAG]` clan tag (empty string clears it) and persists immediately. */
+  setClanTag(raw: string): string {
+    const clean = sanitizeClanTag(raw);
+    this.patch({ clanTag: clean });
+    return clean;
+  }
+
+  /** Applies a validated partial settings update, persists it, and notifies subscribers on change. */
+  patch(partial: Partial<UserSettings>): Readonly<UserSettings> {
+    const next: UserSettings = { ...this.current };
+    let changed = false;
+
+    if (partial.callsign !== undefined) {
+      const clean = sanitizeCallsign(partial.callsign);
+      if (clean && clean !== next.callsign) {
+        next.callsign = clean;
+        changed = true;
+      }
+    }
+    if (partial.clanTag !== undefined) {
+      const cleanTag = sanitizeClanTag(partial.clanTag);
+      if (cleanTag !== next.clanTag) {
+        next.clanTag = cleanTag;
+        changed = true;
+      }
+    }
+    if (typeof partial.sensitivity === 'number' && Number.isFinite(partial.sensitivity)) {
+      const v = clampNum(partial.sensitivity, UI_SENS_MIN, UI_SENS_MAX);
+      if (v !== next.sensitivity) {
+        next.sensitivity = v;
+        changed = true;
+      }
+    }
+    if (typeof partial.invertMouse === 'boolean' && partial.invertMouse !== next.invertMouse) {
+      next.invertMouse = partial.invertMouse;
+      changed = true;
+    }
+    if (partial.hand !== undefined) {
+      const v = normalizeViewmodelHand(partial.hand);
+      if (v !== next.hand) {
+        next.hand = v;
+        changed = true;
+      }
+    }
+    if (typeof partial.gamma === 'number' && Number.isFinite(partial.gamma)) {
+      const v = clampNum(partial.gamma, GAMMA_MIN, GAMMA_MAX);
+      if (v !== next.gamma) {
+        next.gamma = v;
+        changed = true;
+      }
+    }
+    if (typeof partial.toggleCrouch === 'boolean' && partial.toggleCrouch !== next.toggleCrouch) {
+      next.toggleCrouch = partial.toggleCrouch;
+      changed = true;
+    }
+    if (typeof partial.fov === 'number' && Number.isFinite(partial.fov)) {
+      const v = clampNum(Math.round(partial.fov), 75, 125);
+      if (v !== next.fov) {
+        next.fov = v;
+        changed = true;
+      }
+    }
+    if (typeof partial.volume === 'number' && Number.isFinite(partial.volume)) {
+      const v = clampNum(partial.volume, 0, 1);
+      if (v !== next.volume) {
+        next.volume = v;
+        changed = true;
+      }
+    }
+    if (partial.preset === 'raw' || partial.preset === 'esports' || partial.preset === 'ultra') {
+      if (partial.preset !== next.preset) {
+        next.preset = partial.preset;
+        changed = true;
+      }
+    }
+    if (typeof partial.showGraph === 'boolean' && partial.showGraph !== next.showGraph) {
+      next.showGraph = partial.showGraph;
+      changed = true;
+    }
+    if (typeof partial.dynamicCrosshair === 'boolean' && partial.dynamicCrosshair !== next.dynamicCrosshair) {
+      next.dynamicCrosshair = partial.dynamicCrosshair;
+      changed = true;
+    }
+    if (
+      partial.cameraFeel === 'pure_q2' ||
+      partial.cameraFeel === 'subtle' ||
+      partial.cameraFeel === 'esports_full'
+    ) {
+      if (partial.cameraFeel !== next.cameraFeel) {
+        next.cameraFeel = partial.cameraFeel;
+        changed = true;
+      }
+    }
+    if (typeof partial.speedFov === 'boolean' && partial.speedFov !== next.speedFov) {
+      next.speedFov = partial.speedFov;
+      changed = true;
+    }
+    if (partial.hudWaypoints !== undefined) {
+      const v = normalizeHudWaypoints(partial.hudWaypoints);
+      if (v !== next.hudWaypoints) {
+        next.hudWaypoints = v;
+        changed = true;
+      }
+    }
+    if (partial.teamPaletteMode !== undefined && isTeamPaletteMode(partial.teamPaletteMode)) {
+      if (partial.teamPaletteMode !== next.teamPaletteMode) {
+        next.teamPaletteMode = partial.teamPaletteMode;
+        changed = true;
+      }
+    }
+    if (typeof partial.highContrastRim === 'boolean' && partial.highContrastRim !== next.highContrastRim) {
+      next.highContrastRim = partial.highContrastRim;
+      changed = true;
+    }
+    if (typeof partial.armoryFinish === 'string' && VALID_ANODIZED_FINISHES.has(partial.armoryFinish)) {
+      if (partial.armoryFinish !== next.armoryFinish) {
+        next.armoryFinish = partial.armoryFinish;
+        changed = true;
+      }
+    }
+    if (partial.weaponStyle === 'classic_md3' || partial.weaponStyle === 'hero_sota') {
+      if (partial.weaponStyle !== next.weaponStyle) {
+        next.weaponStyle = partial.weaponStyle;
+        changed = true;
+      }
+    }
+    if (typeof partial.atmosphere === 'string' && VALID_ATMOSPHERES.has(partial.atmosphere)) {
+      if (partial.atmosphere !== next.atmosphere) {
+        next.atmosphere = partial.atmosphere;
+        changed = true;
+      }
+    }
+    if (typeof partial.weather === 'string' && VALID_WEATHERS.has(partial.weather)) {
+      if (partial.weather !== next.weather) {
+        next.weather = partial.weather;
+        changed = true;
+      }
+    }
+    if (typeof partial.ambientVolume === 'number' && Number.isFinite(partial.ambientVolume)) {
+      const v = clampNum(partial.ambientVolume, 0, 1);
+      if (v !== next.ambientVolume) {
+        next.ambientVolume = v;
+        changed = true;
+      }
+    }
+    if (typeof partial.killcam === 'boolean' && partial.killcam !== next.killcam) {
+      next.killcam = partial.killcam;
+      changed = true;
+    }
+
+    if (changed) {
+      this.current = next;
+      saveSettings(this.current, this.storage);
+      for (const listener of this.listeners) {
+        listener(this.current);
+      }
+    }
+    return this.current;
+  }
+
+  /** Resets settings back to clean defaults while optionally preserving the guest's callsign & clan tag. */
+  resetToDefaults(preserveIdentity = true): Readonly<UserSettings> {
+    const fresh = createDefaultSettings(this.random);
+    if (preserveIdentity) {
+      fresh.callsign = this.current.callsign;
+      fresh.clanTag = this.current.clanTag;
+    }
+    this.current = fresh;
+    saveSettings(this.current, this.storage);
+    for (const listener of this.listeners) {
+      listener(this.current);
+    }
+    return this.current;
+  }
+
+  /** Subscribes to settings changes; returns an unsubscribe callback. */
+  subscribe(listener: SettingsChangeListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
   }
 }

@@ -18,8 +18,10 @@ import {
   mod,
   normalLocal,
   normalMap as tslNormalMap,
+  normalView,
   normalize,
   positionLocal,
+  positionViewDirection,
   pow,
   sin,
   smoothstep,
@@ -65,6 +67,185 @@ export const TEAM_CSS: Record<TeamColor, string> = {
   purple: '#b86bff',
   yellow: '#ffd24c',
 };
+
+/** Authentic DP2 projectile & tracer physical scale invariants (NEVER oversize). */
+export const PAINT_BALL_RADIUS_M = 0.030;
+export const PAINT_DROPLET_RADIUS_M = 0.016;
+export const PAINT_SERVER_TRACER_WIDTH = 0.032;
+export const PAINT_PREDICTED_TRACER_WIDTH = 0.030;
+
+export const BRIGHT_SKY_BACKDROP_HEX = 0xdceeff;
+export const BRIGHT_SNOW_BACKDROP_HEX = 0xe6eef5;
+export const DARK_ARENA_BACKDROP_HEX = 0x141923;
+
+export type ArenaBackdropMode = 'bright' | 'neutral' | 'dark';
+
+export interface ProjectileContrastProfile {
+  coreHex: number;
+  edgeHex: number;
+  coreLuminance: number;
+  edgeLuminance: number;
+  backdropLuma: number;
+  contrastVsBrightSky: number;
+  contrastVsSnow: number;
+  contrastVsDarkArena: number;
+}
+
+/**
+ * Resolves an arena backdrop brightness hint into a clamped `[0, 1]` scalar uniform:
+ * `'bright' -> 0.85`, `'neutral' -> 0.50`, `'dark' -> 0.15`, finite numbers clamped `[0, 1]`,
+ * non-finite or omitted -> `0.50`.
+ */
+export function resolveBackdropLuma(hint?: ArenaBackdropMode | number): number {
+  if (hint === 'bright') return 0.85;
+  if (hint === 'neutral') return 0.50;
+  if (hint === 'dark') return 0.15;
+  if (typeof hint === 'number' && Number.isFinite(hint)) {
+    return hint < 0 ? 0 : hint > 1 ? 1 : hint;
+  }
+  return 0.50;
+}
+
+function srgbChannelToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function linearChannelToSrgb(c: number): number {
+  const cl = c <= 0 ? 0 : c >= 1 ? 1 : c;
+  return cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+}
+
+function hexToLinearRgb(hex: number): [number, number, number] {
+  const safe = Number.isFinite(hex) ? (hex >>> 0) & 0xffffff : 0x2ea8ff;
+  return [
+    srgbChannelToLinear(((safe >> 16) & 0xff) / 255),
+    srgbChannelToLinear(((safe >> 8) & 0xff) / 255),
+    srgbChannelToLinear((safe & 0xff) / 255),
+  ];
+}
+
+function linearRgbToHex(r: number, g: number, b: number): number {
+  const sr = Math.round(linearChannelToSrgb(r) * 255);
+  const sg = Math.round(linearChannelToSrgb(g) * 255);
+  const sb = Math.round(linearChannelToSrgb(b) * 255);
+  return ((sr & 0xff) << 16) | ((sg & 0xff) << 8) | (sb & 0xff);
+}
+
+function linearLuminance(r: number, g: number, b: number): number {
+  const cr = r <= 0 ? 0 : r >= 1 ? 1 : r;
+  const cg = g <= 0 ? 0 : g >= 1 ? 1 : g;
+  const cb = b <= 0 ? 0 : b >= 1 ? 1 : b;
+  return 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+}
+
+function wcagContrastRatio(l1: number, l2: number): number {
+  const hi = l1 >= l2 ? l1 : l2;
+  const lo = l1 >= l2 ? l2 : l1;
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+const _SKY_LIN = hexToLinearRgb(BRIGHT_SKY_BACKDROP_HEX);
+const _SNOW_LIN = hexToLinearRgb(BRIGHT_SNOW_BACKDROP_HEX);
+const _DARK_LIN = hexToLinearRgb(DARK_ARENA_BACKDROP_HEX);
+const BRIGHT_SKY_LUMA = linearLuminance(_SKY_LIN[0], _SKY_LIN[1], _SKY_LIN[2]);
+const BRIGHT_SNOW_LUMA = linearLuminance(_SNOW_LIN[0], _SNOW_LIN[1], _SNOW_LIN[2]);
+const DARK_ARENA_LUMA = linearLuminance(_DARK_LIN[0], _DARK_LIN[1], _DARK_LIN[2]);
+
+/**
+ * Pure 1:1 CPU parity contrast evaluator for flying paintballs (`ballMat`), matching our
+ * dual-backdrop TSL shading (glossy adaptive core + dark-ink silhouette collar).
+ */
+export function evaluateBallContrastProfile(
+  teamHex: number,
+  backdropHint?: ArenaBackdropMode | number,
+): ProjectileContrastProfile {
+  const backdropLuma = resolveBackdropLuma(backdropHint);
+  const [lr, lg, lb] = hexToLinearRgb(teamHex);
+
+  const coreAlbedoGain = 1.08 + (0.96 - 1.08) * backdropLuma;
+  const coreEmissiveGain = 0.48 + (0.26 - 0.48) * backdropLuma;
+  // Representative direct+hemi diffuse lighting (~0.74) plus adaptive core emissive
+  const coreScale = coreAlbedoGain * 0.74 + coreEmissiveGain;
+  const edgeScale = 0.24 + (0.12 - 0.24) * backdropLuma;
+
+  const cr = Math.min(1, lr * coreScale);
+  const cg = Math.min(1, lg * coreScale);
+  const cb = Math.min(1, lb * coreScale);
+
+  const er = Math.min(1, lr * edgeScale);
+  const eg = Math.min(1, lg * edgeScale);
+  const eb = Math.min(1, lb * edgeScale);
+
+  const coreLuminance = linearLuminance(cr, cg, cb);
+  const edgeLuminance = linearLuminance(er, eg, eb);
+
+  return {
+    coreHex: linearRgbToHex(cr, cg, cb),
+    edgeHex: linearRgbToHex(er, eg, eb),
+    coreLuminance,
+    edgeLuminance,
+    backdropLuma,
+    contrastVsBrightSky: Math.max(
+      wcagContrastRatio(coreLuminance, BRIGHT_SKY_LUMA),
+      wcagContrastRatio(edgeLuminance, BRIGHT_SKY_LUMA),
+    ),
+    contrastVsSnow: Math.max(
+      wcagContrastRatio(coreLuminance, BRIGHT_SNOW_LUMA),
+      wcagContrastRatio(edgeLuminance, BRIGHT_SNOW_LUMA),
+    ),
+    contrastVsDarkArena: Math.max(
+      wcagContrastRatio(coreLuminance, DARK_ARENA_LUMA),
+      wcagContrastRatio(edgeLuminance, DARK_ARENA_LUMA),
+    ),
+  };
+}
+
+/**
+ * Pure 1:1 CPU parity contrast evaluator for velocity-aligned tracer ribbons (`trailMat`),
+ * matching our dark-edge silhouette border + vibrant team spine core TSL shader.
+ */
+export function evaluateTracerContrastProfile(
+  teamHex: number,
+  backdropHint?: ArenaBackdropMode | number,
+): ProjectileContrastProfile {
+  const backdropLuma = resolveBackdropLuma(backdropHint);
+  const [lr, lg, lb] = hexToLinearRgb(teamHex);
+
+  const coreGain = 1.22 + (0.96 - 1.22) * backdropLuma;
+  const hotLift = 0.22 + (0.10 - 0.22) * backdropLuma;
+  const edgeScale = 0.26 + (0.14 - 0.26) * backdropLuma;
+
+  const cr = Math.min(1, lr * coreGain * (1 - hotLift) + hotLift);
+  const cg = Math.min(1, lg * coreGain * (1 - hotLift) + hotLift);
+  const cb = Math.min(1, lb * coreGain * (1 - hotLift) + hotLift);
+
+  const er = Math.min(1, lr * edgeScale);
+  const eg = Math.min(1, lg * edgeScale);
+  const eb = Math.min(1, lb * edgeScale);
+
+  const coreLuminance = linearLuminance(cr, cg, cb);
+  const edgeLuminance = linearLuminance(er, eg, eb);
+
+  return {
+    coreHex: linearRgbToHex(cr, cg, cb),
+    edgeHex: linearRgbToHex(er, eg, eb),
+    coreLuminance,
+    edgeLuminance,
+    backdropLuma,
+    contrastVsBrightSky: Math.max(
+      wcagContrastRatio(coreLuminance, BRIGHT_SKY_LUMA),
+      wcagContrastRatio(edgeLuminance, BRIGHT_SKY_LUMA),
+    ),
+    contrastVsSnow: Math.max(
+      wcagContrastRatio(coreLuminance, BRIGHT_SNOW_LUMA),
+      wcagContrastRatio(edgeLuminance, BRIGHT_SNOW_LUMA),
+    ),
+    contrastVsDarkArena: Math.max(
+      wcagContrastRatio(coreLuminance, DARK_ARENA_LUMA),
+      wcagContrastRatio(edgeLuminance, DARK_ARENA_LUMA),
+    ),
+  };
+}
 
 const MAX_SPLATS = 2048; // 2K persistent wet clearcoat splats via InstancedBufferGeometry (0 UBO limit!)
 const MAX_PARTICLES = 4096; // 4K GPU-driven ballistic paint droplets (0ms CPU loop!)
@@ -460,6 +641,7 @@ export class PaintVfxSystem {
   readonly muzzleCo2: MuzzleCo2VfxSystem;
 
   private readonly uTime = uniform(0.0);
+  private readonly uBackdropLuma = uniform(0.5);
   private simTime = 0;
 
   // 1. Persistent BSP-clipped decals + fallback flat clearcoat splats (both <= 7 vertex buffers <= 8 WebGPU limit!)
@@ -679,7 +861,7 @@ export class PaintVfxSystem {
     this.group.add(splatMesh);
 
     // --- 2. GPU-Driven Ballistic Paint Burst Droplets ---
-    const baseDrop = new THREE.IcosahedronGeometry(0.016, 1);
+    const baseDrop = new THREE.IcosahedronGeometry(PAINT_DROPLET_RADIUS_M, 1);
     this.burstGeom = toInstancedGeometry(baseDrop);
     this.dropBirthAttr = new THREE.InstancedBufferAttribute(this.dropBirth, 4);
     this.dropBirthAttr.setUsage(THREE.DynamicDrawUsage);
@@ -790,8 +972,8 @@ export class PaintVfxSystem {
     this.mistMesh = mistMesh;
     this.group.add(mistMesh);
 
-    // --- 4. Flying Glossy Paintballs ---
-    const baseBall = new THREE.SphereGeometry(0.030, 10, 8);
+    // --- 4. Flying Glossy Paintballs (Dual-Backdrop Silhouette Contrast) ---
+    const baseBall = new THREE.SphereGeometry(PAINT_BALL_RADIUS_M, 10, 8);
     this.ballGeom = toInstancedGeometry(baseBall);
     this.ballPosScaleAttr = new THREE.InstancedBufferAttribute(this.ballPosScale, 4);
     this.ballPosScaleAttr.setUsage(THREE.DynamicDrawUsage);
@@ -800,6 +982,7 @@ export class PaintVfxSystem {
     this.ballGeom.setAttribute('aBallPosScale', this.ballPosScaleAttr);
     this.ballGeom.setAttribute('aBallColor', this.ballColorAttr);
 
+    const uBackdropLuma = this.uBackdropLuma;
     const ballMat = new THREE.MeshPhysicalNodeMaterial({
       roughness: 0.08,
       metalness: 0.02,
@@ -810,8 +993,32 @@ export class PaintVfxSystem {
       const ps = attribute('aBallPosScale', 'vec4');
       return positionLocal.mul(ps.w).add(ps.xyz);
     })();
-    ballMat.colorNode = attribute('aBallColor', 'vec3');
-    ballMat.emissiveNode = attribute('aBallColor', 'vec3').mul(0.38);
+    ballMat.colorNode = Fn(() => {
+      const teamCol = attribute('aBallColor', 'vec3');
+      // Hoisted unconditional view-space Fresnel dot (strictly ascending smoothstep edges!)
+      const ndotv = clamp(
+        dot(normalize(normalView), normalize(positionViewDirection)),
+        float(0.0),
+        float(1.0),
+      );
+      const outerRim = float(1.0).sub(smoothstep(float(0.16), float(0.48), ndotv));
+      const coreAlbedo = teamCol.mul(mix(float(1.08), float(0.96), uBackdropLuma));
+      const rimCollar = teamCol.mul(mix(float(0.24), float(0.12), uBackdropLuma));
+      return mix(coreAlbedo, rimCollar, outerRim);
+    })();
+    ballMat.emissiveNode = Fn(() => {
+      const teamCol = attribute('aBallColor', 'vec3');
+      const ndotv = clamp(
+        dot(normalize(normalView), normalize(positionViewDirection)),
+        float(0.0),
+        float(1.0),
+      );
+      // Dark-ink outer rim stays strictly 0 emissive so bright sky/snow never washes out the silhouette;
+      // center core gets adaptive dark-arena gloss boost without turning into a glowing dodgeball!
+      const coreMask = smoothstep(float(0.26), float(0.76), ndotv);
+      const emissiveGain = mix(float(0.48), float(0.26), uBackdropLuma);
+      return teamCol.mul(emissiveGain).mul(coreMask);
+    })();
 
     const ballMesh = new THREE.Mesh(this.ballGeom, ballMat);
     ballMesh.frustumCulled = false;
@@ -819,7 +1026,7 @@ export class PaintVfxSystem {
     this.ballMesh = ballMesh;
     this.group.add(ballMesh);
 
-    // --- 5. GPU-Billboarded Velocity-Aligned Shell-Trail Tracers ---
+    // --- 5. GPU-Billboarded Velocity-Aligned Shell-Trail Tracers (Dark-Edge Outline + Bright Core) ---
     const baseTrail = new THREE.PlaneGeometry(1, 1);
     this.trailGeom = toInstancedGeometry(baseTrail);
     this.trailHeadAttr = new THREE.InstancedBufferAttribute(this.trailHead, 4);
@@ -853,16 +1060,28 @@ export class PaintVfxSystem {
     })();
     trailMat.colorNode = Fn(() => {
       const col = attribute('aTrailColor', 'vec3');
-      const edge = max(float(0.0), float(1.0).sub(abs(uv().y.mul(2.0).sub(1.0))));
-      const hotCore = pow(edge, float(1.6)).mul(uv().x).mul(0.42);
-      return mix(col.mul(1.25), vec3(1.0, 1.0, 1.0), hotCore);
+      // absAcross = 0 at ribbon center spine, 1 at outer edge (strictly ascending smoothstep edges!)
+      const absAcross = abs(uv().y.mul(2.0).sub(1.0));
+      const coreCenter = float(1.0).sub(smoothstep(float(0.0), float(0.36), absAcross));
+      const hotLift = coreCenter.mul(uv().x).mul(mix(float(0.24), float(0.10), uBackdropLuma));
+      const coreCol = mix(
+        col.mul(mix(float(1.22), float(0.96), uBackdropLuma)),
+        vec3(1.0, 1.0, 1.0),
+        hotLift,
+      );
+      const edgeCol = col.mul(mix(float(0.26), float(0.14), uBackdropLuma));
+      const edgeMix = smoothstep(float(0.42), float(0.68), absAcross);
+      return mix(coreCol, edgeCol, edgeMix);
     })();
     trailMat.opacityNode = Fn(() => {
       const tailVec = attribute('aTrailVec', 'vec4');
-      const edge = max(float(0.0), float(1.0).sub(abs(uv().y.mul(2.0).sub(1.0))));
-      const crossFade = pow(edge, float(1.35));
-      const lenFade = pow(uv().x, float(1.55));
-      return crossFade.mul(lenFade).mul(tailVec.w);
+      const absAcross = abs(uv().y.mul(2.0).sub(1.0));
+      const edgeMix = smoothstep(float(0.42), float(0.68), absAcross);
+      // Silky outer AA fade while keeping both spine core & dark silhouette edge crisp
+      const outerAa = float(1.0).sub(smoothstep(float(0.76), float(1.0), absAcross));
+      const lenFade = pow(max(uv().x, float(0.0)), float(1.55));
+      const edgeBoost = mix(float(1.0), float(1.32), edgeMix.mul(uBackdropLuma));
+      return clamp(outerAa.mul(lenFade).mul(tailVec.w).mul(edgeBoost), float(0.0), float(0.92));
     })();
 
     const trailMesh = new THREE.Mesh(this.trailGeom, trailMat);
@@ -978,6 +1197,37 @@ export class PaintVfxSystem {
     this.clippedDecals.setQualityPreset(preset);
     this.smokeVfx.setPreset(preset);
     this.muzzleCo2.setPreset(preset);
+  }
+
+  /**
+   * Updates the adaptive backdrop brightness uniform (`uBackdropLuma`, default `0.50`)
+   * with 0 shader recompiles and 0 per-frame allocations:
+   * - `'bright'` (`0.85`): deepens dark-ink ball/tracer silhouette borders for snow & bright sky.
+   * - `'neutral'` (`0.50`): balanced universal dual-backdrop contrast out of the box.
+   * - `'dark'` (`0.15`): lifts team core saturation & subtle gloss for night/indoor arenas.
+   */
+  setArenaBackdropHint(hint: ArenaBackdropMode | number): void {
+    this.uBackdropLuma.value = resolveBackdropLuma(hint);
+  }
+
+  /** Returns the current clamped `[0, 1]` adaptive backdrop luminance uniform value. */
+  getArenaBackdropLuma(): number {
+    return this.uBackdropLuma.value;
+  }
+
+  /** Returns the shared backdrop contrast uniform (`uBackdropLuma`) for diagnostics & testing. */
+  getBackdropLumaUniform(): ReturnType<typeof uniform<number>> {
+    return this.uBackdropLuma;
+  }
+
+  /** Read-only handle to the instanced flying paintball mesh (for diagnostics & shader tests). */
+  getBallMesh(): THREE.Mesh {
+    return this.ballMesh;
+  }
+
+  /** Read-only handle to the instanced shell-trail tracer mesh (for diagnostics & shader tests). */
+  getTrailMesh(): THREE.Mesh {
+    return this.trailMesh;
   }
 
   /** Optional passthrough to update the smoke cloud quality preset independently. */
@@ -1782,7 +2032,7 @@ export class PaintVfxSystem {
         this.trailHead[t4] = hx;
         this.trailHead[t4 + 1] = hy;
         this.trailHead[t4 + 2] = hz;
-        this.trailHead[t4 + 3] = 0.032;
+        this.trailHead[t4 + 3] = PAINT_SERVER_TRACER_WIDTH;
         this.trailVec[t4] = -vx * trailSec;
         this.trailVec[t4 + 1] = -vy * trailSec;
         this.trailVec[t4 + 2] = -vz * trailSec;
@@ -1830,7 +2080,7 @@ export class PaintVfxSystem {
         this.trailHead[t4] = hx;
         this.trailHead[t4 + 1] = hy;
         this.trailHead[t4 + 2] = hz;
-        this.trailHead[t4 + 3] = 0.030;
+        this.trailHead[t4 + 3] = PAINT_PREDICTED_TRACER_WIDTH;
         this.trailVec[t4] = -vx * trailSec;
         this.trailVec[t4 + 1] = -vy * trailSec;
         this.trailVec[t4 + 2] = -vz * trailSec;

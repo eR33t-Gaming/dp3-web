@@ -19,6 +19,7 @@ import {
   encodeBinaryPong,
   encodeBinarySnapshot,
   encodeServerPing,
+  isBotSkillPreset,
   isGameMode,
   isSpectateMode,
   isTeamId,
@@ -27,7 +28,9 @@ import {
 import { MapRepository } from './mapRepo.js';
 import {
   DEFAULT_LEADERBOARD_LIMIT,
+  DEFAULT_STATS_MAP_LIMIT,
   MAX_LEADERBOARD_LIMIT,
+  MAX_STATS_MAP_LIMIT,
 } from './matchAnalytics.js';
 import {
   MAX_PERSISTED_MATCHES,
@@ -167,6 +170,41 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             rooms: manager.listSummaries(),
           }),
         );
+        return;
+      }
+
+      if (url.pathname === '/api/live-status') {
+        const nowMs = Date.now();
+        const status = manager.getLiveStatus({
+          serverTimeMs: nowMs,
+          uptimeSec: Math.max(0, Math.round((nowMs - startedAtMs) / 1000)),
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(status));
+        return;
+      }
+
+      if (url.pathname === '/api/stats/summary') {
+        const rawMapLimit = url.searchParams.get('mapLimit');
+        let mapLimit = DEFAULT_STATS_MAP_LIMIT;
+        if (rawMapLimit !== null && rawMapLimit.trim() !== '') {
+          const num = Number(rawMapLimit);
+          if (Number.isFinite(num)) {
+            mapLimit = Math.max(1, Math.min(MAX_STATS_MAP_LIMIT, Math.floor(num)));
+          }
+        }
+        const summary = manager.getServerStatsSummary({
+          mapLimit,
+          includeBots: false,
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        });
+        res.end(JSON.stringify(summary));
         return;
       }
 
@@ -709,11 +747,13 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
           const requestedMode = isGameMode(msg.mode) ? msg.mode : undefined;
           const requestedMap =
             typeof msg.mapName === 'string' && msg.mapName.trim() ? msg.mapName.trim() : undefined;
+          const requestedBotSkill = isBotSkillPreset(msg.botSkill) ? msg.botSkill : undefined;
           const { room } = manager.createOrJoinScrim(
             validatedSlug,
             requestedMap,
             requestedMode,
             typeof msg.botsEnabled === 'boolean' ? msg.botsEnabled : undefined,
+            requestedBotSkill ? { botSkill: requestedBotSkill } : undefined,
           );
           currentRoom = room;
           room.addHuman(conn, displayName);
@@ -967,7 +1007,12 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             typeof msg.mapName === 'string' && msg.mapName.trim()
               ? msg.mapName.trim()
               : maps.getDefaultMapName();
-          const created = manager.createRoom(requestedMap, createdMode);
+          const requestedBotSkill = isBotSkillPreset(msg.botSkill) ? msg.botSkill : undefined;
+          const created = manager.createRoom(
+            requestedMap,
+            createdMode,
+            requestedBotSkill ? { botSkill: requestedBotSkill } : undefined,
+          );
           currentRoom = created;
           created.addHuman(conn, displayName);
           manager.ensureWarmOverflowRoom(created.id);

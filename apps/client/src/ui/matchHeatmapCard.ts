@@ -99,6 +99,27 @@ export interface ClientMatchHighlight {
   roundNumber?: number;
 }
 
+export interface ClientWeaponBreakdownEntry {
+  marker: MarkerId;
+  label: string;
+  shotsFired: number;
+  measuredShots?: number;
+  directHits: number;
+  kills: number;
+  accuracyPct: number | null;
+  headshots?: number;
+  matchesUsed?: number;
+}
+
+export interface ClientPlayerMarkerStatsEntry {
+  shots: number;
+  kills: number;
+  directHits?: number;
+  accuracyPct?: number;
+}
+
+export type ClientPlayerMarkerStatsMap = Partial<Record<MarkerId, ClientPlayerMarkerStatsEntry>>;
+
 export interface ClientPlayerAnalyticsSummary {
   id: string;
   name: string;
@@ -116,6 +137,8 @@ export interface ClientPlayerAnalyticsSummary {
   bestStreak: number;
   favoriteMarker: MarkerId | null;
   mvpScore: number;
+  markerStats?: ClientPlayerMarkerStatsMap;
+  weaponBreakdown?: ClientWeaponBreakdownEntry[];
 }
 
 export interface ClientMatchMvpSummary {
@@ -178,6 +201,7 @@ export interface ClientRecentMatchRecord {
   players: ClientPlayerAnalyticsSummary[];
   heatmap: ClientMatchHeatmapData;
   highlights: ClientMatchHighlight[];
+  weaponBreakdown?: ClientWeaponBreakdownEntry[];
   discordRecap?: ClientDiscordMatchRecap;
 }
 
@@ -607,6 +631,227 @@ function normalizeHeatmapData(raw: unknown): ClientMatchHeatmapData {
   };
 }
 
+function resolveMarkerId(raw: unknown): MarkerId | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  return cleaned in MARKER_PROFILES ? (cleaned as MarkerId) : null;
+}
+
+/**
+ * Defensively normalizes per-player `markerStats` (`Partial<Record<MarkerId, { shots, kills, directHits?, accuracyPct? }>>`).
+ * Returns `undefined` when absent or empty so older legacy match records remain spotless.
+ */
+export function normalizePlayerMarkerStats(raw: unknown): ClientPlayerMarkerStatsMap | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: ClientPlayerMarkerStatsMap = {};
+  let count = 0;
+
+  for (const key of Object.keys(obj)) {
+    const marker = resolveMarkerId(key);
+    if (!marker) continue;
+    const val = obj[key];
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const item = val as Record<string, unknown>;
+    const shots = safeInt(item.shots ?? item.shotsFired, 0);
+    const kills = safeInt(item.kills ?? item.eliminations, 0);
+    const hasDirectHits = Number.isFinite(item.directHits ?? item.hits);
+    const directHits = hasDirectHits ? safeInt(item.directHits ?? item.hits, 0) : undefined;
+    if (shots === 0 && kills === 0 && (directHits === undefined || directHits === 0)) continue;
+
+    const hasAcc = typeof item.accuracyPct === 'number' && Number.isFinite(item.accuracyPct);
+    const accuracyPct = hasAcc
+      ? Math.round(clamp(item.accuracyPct as number, 0, 100) * 10) / 10
+      : directHits !== undefined && shots > 0
+        ? Math.min(100, Math.round((directHits / shots) * 1000) / 10)
+        : undefined;
+
+    out[marker] = {
+      shots,
+      kills,
+      ...(directHits !== undefined ? { directHits } : {}),
+      ...(accuracyPct !== undefined ? { accuracyPct } : {}),
+    };
+    count += 1;
+  }
+
+  return count > 0 ? out : undefined;
+}
+
+/**
+ * Defensively normalizes per-weapon accuracy/kills breakdown data from either:
+ * - Array of `{ marker | markerId | weapon, label?, shotsFired | shots, directHits | hits, kills | eliminations, accuracyPct?, headshots?, matchesUsed? }`
+ * - Record keyed by `MarkerId` (`{ autococker: { shotsFired, directHits, kills, ... } }`)
+ *
+ * Compatible 1:1 with both `RecentMatchRecord.weaponBreakdown` and `GET /api/stats/summary`.
+ * Drops unknown/empty rows, merges duplicate markers, auto-computes `accuracyPct` when omitted,
+ * and sorts deterministically by `kills desc -> shotsFired desc -> directHits desc -> marker asc`.
+ */
+export function normalizeWeaponBreakdown(raw: unknown): ClientWeaponBreakdownEntry[] {
+  if (!raw || typeof raw !== 'object') return [];
+
+  interface WeaponAccum {
+    marker: MarkerId;
+    label: string;
+    shotsFired: number;
+    measuredShots: number;
+    directHits: number;
+    kills: number;
+    headshots: number;
+    hasHeadshots: boolean;
+    matchesUsed: number;
+    hasMatchesUsed: boolean;
+    explicitAccPct: number | null;
+    mergedCount: number;
+  }
+
+  const byMarker = new Map<MarkerId, WeaponAccum>();
+
+  const ingestOne = (markerRaw: unknown, itemRaw: unknown) => {
+    const marker = resolveMarkerId(markerRaw);
+    if (!marker) return;
+    if (!itemRaw || typeof itemRaw !== 'object' || Array.isArray(itemRaw)) return;
+    const item = itemRaw as Record<string, unknown>;
+    const shotsFired = safeInt(item.shotsFired ?? item.shots, 0);
+    const directHits = safeInt(item.directHits ?? item.hits, 0);
+    const measuredShots = Number.isFinite(item.directHits ?? item.hits)
+      ? Math.min(shotsFired, safeInt(item.measuredShots, shotsFired))
+      : 0;
+    const kills = safeInt(item.kills ?? item.eliminations, 0);
+    if (shotsFired === 0 && directHits === 0 && kills === 0) return;
+
+    const rawLabel =
+      typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim()
+        : MARKER_PROFILES[marker].name;
+    const hasHeadshots = typeof item.headshots === 'number' && Number.isFinite(item.headshots);
+    const headshots = hasHeadshots ? safeInt(item.headshots, 0) : 0;
+    const hasMatchesUsed =
+      typeof item.matchesUsed === 'number' && Number.isFinite(item.matchesUsed);
+    const matchesUsed = hasMatchesUsed ? safeInt(item.matchesUsed, 0) : 0;
+    const explicitAccPct =
+      typeof item.accuracyPct === 'number' && Number.isFinite(item.accuracyPct)
+        ? Math.round(clamp(item.accuracyPct, 0, 100) * 10) / 10
+        : null;
+
+    const prev = byMarker.get(marker);
+    if (prev) {
+      prev.shotsFired += shotsFired;
+      prev.measuredShots += measuredShots;
+      prev.directHits += directHits;
+      prev.kills += kills;
+      if (hasHeadshots) {
+        prev.headshots += headshots;
+        prev.hasHeadshots = true;
+      }
+      if (hasMatchesUsed) {
+        prev.matchesUsed += matchesUsed;
+        prev.hasMatchesUsed = true;
+      }
+      prev.mergedCount += 1;
+      prev.explicitAccPct = null;
+    } else {
+      byMarker.set(marker, {
+        marker,
+        label: rawLabel,
+        shotsFired,
+        measuredShots,
+        directHits,
+        kills,
+        headshots,
+        hasHeadshots,
+        matchesUsed,
+        hasMatchesUsed,
+        explicitAccPct,
+        mergedCount: 1,
+      });
+    }
+  };
+
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      const entry = raw[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      ingestOne(obj.marker ?? obj.markerId ?? obj.weapon, obj);
+    }
+  } else {
+    const rec = raw as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      ingestOne(key, rec[key]);
+    }
+  }
+
+  const out: ClientWeaponBreakdownEntry[] = [];
+  for (const acc of byMarker.values()) {
+    const computedAcc =
+      acc.measuredShots > 0
+        ? Math.min(100, Math.round((acc.directHits / acc.measuredShots) * 1000) / 10)
+        : null;
+    const accuracyPct =
+      acc.measuredShots === acc.shotsFired && acc.mergedCount === 1 && acc.explicitAccPct !== null
+        ? acc.explicitAccPct : computedAcc;
+
+    out.push({
+      marker: acc.marker,
+      label: acc.label,
+      shotsFired: acc.shotsFired,
+      measuredShots: acc.measuredShots,
+      directHits: acc.directHits,
+      kills: acc.kills,
+      accuracyPct,
+      ...(acc.hasHeadshots ? { headshots: acc.headshots } : {}),
+      ...(acc.hasMatchesUsed ? { matchesUsed: acc.matchesUsed } : {}),
+    });
+  }
+
+  // Matches Team 1's locked sort order: kills desc -> shotsFired desc -> directHits desc -> marker asc
+  out.sort((a, b) => {
+    if (b.kills !== a.kills) return b.kills - a.kills;
+    if (b.shotsFired !== a.shotsFired) return b.shotsFired - a.shotsFired;
+    if (b.directHits !== a.directHits) return b.directHits - a.directHits;
+    return a.marker.localeCompare(b.marker);
+  });
+
+  return out;
+}
+
+function formatWeaponStats(w: ClientWeaponBreakdownEntry): string {
+  const kills = `${w.kills} ${w.kills === 1 ? 'Kill' : 'Kills'}`;
+  const shots = `${w.shotsFired} ${w.shotsFired === 1 ? 'Shot' : 'Shots'}`;
+  if (w.accuracyPct === null) return `${kills} · ${shots} · Accuracy unavailable`;
+  const measured = w.measuredShots ?? w.shotsFired;
+  const coverage = measured < w.shotsFired ? `${shots} · ` : '';
+  return `${kills} · ${coverage}${w.directHits}/${measured} Hits · ${w.accuracyPct.toFixed(1)}%`;
+}
+
+function aggregatePlayerWeaponBreakdowns(
+  players: readonly ClientPlayerAnalyticsSummary[],
+): ClientWeaponBreakdownEntry[] {
+  const flat: Record<string, unknown>[] = [];
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (p.weaponBreakdown && p.weaponBreakdown.length > 0) {
+      for (let j = 0; j < p.weaponBreakdown.length; j++) {
+        flat.push(p.weaponBreakdown[j] as unknown as Record<string, unknown>);
+      }
+    } else if (p.markerStats) {
+      for (const key of Object.keys(p.markerStats) as MarkerId[]) {
+        const ms = p.markerStats[key];
+        if (!ms) continue;
+        flat.push({
+          marker: key,
+          shotsFired: ms.shots,
+          directHits: ms.directHits,
+          kills: ms.kills,
+          ...(ms.accuracyPct !== undefined ? { accuracyPct: ms.accuracyPct } : {}),
+        });
+      }
+    }
+  }
+  return flat.length > 0 ? normalizeWeaponBreakdown(flat) : [];
+}
+
 /**
  * Defensively normalizes an untrusted/partial `/api/matches/recent` record into a valid
  * `ClientRecentMatchRecord`. Returns `null` for non-object or completely empty payloads.
@@ -693,6 +938,10 @@ export function normalizeRecentMatchRecord(raw: unknown): ClientRecentMatchRecor
       const favRaw = typeof p.favoriteMarker === 'string' ? p.favoriteMarker : null;
       const favoriteMarker: MarkerId | null =
         favRaw && favRaw in MARKER_PROFILES ? (favRaw as MarkerId) : null;
+      const markerStats = normalizePlayerMarkerStats(p.markerStats);
+      const playerWeapons = normalizeWeaponBreakdown(
+        p.weaponBreakdown ?? p.weapons ?? p.markerBreakdown,
+      );
       players.push({
         id: typeof p.id === 'string' && p.id ? p.id : `p_${i}`,
         name: typeof p.name === 'string' && p.name ? p.name : 'Player',
@@ -715,6 +964,8 @@ export function normalizeRecentMatchRecord(raw: unknown): ClientRecentMatchRecor
         bestStreak: safeInt(p.bestStreak, 0),
         favoriteMarker,
         mvpScore: safeInt(p.mvpScore, 0),
+        ...(markerStats ? { markerStats } : {}),
+        ...(playerWeapons.length > 0 ? { weaponBreakdown: playerWeapons } : {}),
       });
     }
   }
@@ -790,6 +1041,12 @@ export function normalizeRecentMatchRecord(raw: unknown): ClientRecentMatchRecor
   const scrimSlug =
     typeof rec.scrimSlug === 'string' && rec.scrimSlug.trim() ? rec.scrimSlug.trim() : undefined;
 
+  const topWeaponRaw =
+    rec.weaponBreakdown ?? rec.weapons ?? rec.markerBreakdown ?? rec.markerStats;
+  const directWeapons = normalizeWeaponBreakdown(topWeaponRaw);
+  const weaponBreakdown =
+    directWeapons.length > 0 ? directWeapons : aggregatePlayerWeaponBreakdowns(players);
+
   return {
     matchId,
     roomId,
@@ -811,6 +1068,7 @@ export function normalizeRecentMatchRecord(raw: unknown): ClientRecentMatchRecor
     players,
     heatmap: normalizeHeatmapData(rec.heatmap),
     highlights,
+    ...(weaponBreakdown.length > 0 ? { weaponBreakdown } : {}),
     ...(discordRecap ? { discordRecap } : {}),
   };
 }
@@ -1024,7 +1282,7 @@ export function buildClipboardRecapText(match: ClientRecentMatchRecord): string 
   const serverMd = safeMatch.discordRecap?.markdown?.trim();
   if (serverMd) return serverMd;
 
-  const title = `DP3 Match Recap — ${safeMatch.mapTitle || safeMatch.mapName}`;
+  const title = `DP3: Repainted — ${safeMatch.mapTitle || safeMatch.mapName}`;
   const scoreline = formatScoreline(safeMatch);
   const winnerLabel =
     safeMatch.winningTeam !== null
@@ -1033,19 +1291,31 @@ export function buildClipboardRecapText(match: ClientRecentMatchRecord): string 
   const duration = formatMatchDuration(safeMatch.durationMs);
   const lines: string[] = [
     `**${title}**`,
-    `${safeMatch.mode.toUpperCase()} · ${duration} · ${safeMatch.activeTeamCount}-Team | ${winnerLabel} (${scoreline})`,
+    `${safeMatch.mode.toUpperCase()} · ${duration} · ${safeMatch.activeTeamCount}-Team · ${winnerLabel} (${scoreline})`,
   ];
 
   if (safeMatch.mvp) {
     const mvpTeam = resolveTeamColorSafe(safeMatch, safeMatch.mvp.team).toUpperCase();
     lines.push(
-      `\n**Match MVP**\n${safeMatch.mvp.name} (${mvpTeam}) — ${safeMatch.mvp.kills}K · ${safeMatch.mvp.captures}C · ${safeMatch.mvp.accuracyPct.toFixed(1)}% acc · ${safeMatch.mvp.bestStreak} streak`,
+      `\n**Match MVP**\n${safeMatch.mvp.name} (${mvpTeam}) · ${safeMatch.mvp.kills}K · ${safeMatch.mvp.captures}C · ${safeMatch.mvp.accuracyPct.toFixed(1)}% Acc · ${safeMatch.mvp.bestStreak} Streak`,
     );
   }
 
   lines.push(
-    `\n**Match Totals**\n${safeMatch.totals.kills} elims · ${safeMatch.totals.captures} caps · ${safeMatch.totals.returns} returns · ${safeMatch.totals.shotsFired} shots (${safeMatch.totals.accuracyPct.toFixed(1)}% acc)`,
+    `\n**Match Totals**\n${safeMatch.totals.kills} Kills · ${safeMatch.totals.captures} Caps · ${safeMatch.totals.returns} Returns · ${safeMatch.totals.shotsFired} Shots (${safeMatch.totals.accuracyPct.toFixed(1)}% Acc)`,
   );
+
+  if (safeMatch.weaponBreakdown && safeMatch.weaponBreakdown.length > 0) {
+    const wLines: string[] = [];
+    const cap = Math.min(5, safeMatch.weaponBreakdown.length);
+    for (let i = 0; i < cap; i++) {
+      const w = safeMatch.weaponBreakdown[i];
+      wLines.push(
+        `• **${w.label}** · ${formatWeaponStats(w)}`,
+      );
+    }
+    lines.push(`\n**Weapon Breakdown**\n${wLines.join('\n')}`);
+  }
 
   if (safeMatch.players.length > 0) {
     const topLines: string[] = [];
@@ -1057,7 +1327,7 @@ export function buildClipboardRecapText(match: ClientRecentMatchRecord): string 
         ? MARKER_PROFILES[p.favoriteMarker]?.name ?? p.favoriteMarker
         : '—';
       topLines.push(
-        `${i + 1}. **${p.name}** [${teamLabel}] — ${p.kills}/${p.deaths} K/D · ${p.captures}C · ${p.accuracyPct.toFixed(1)}% · ${fav}`,
+        `${i + 1}. **${p.name}** [${teamLabel}] · ${p.kills}/${p.deaths} K/D · ${p.captures}C · ${p.accuracyPct.toFixed(1)}% · ${fav}`,
       );
     }
     lines.push(`\n**Top Performers**\n${topLines.join('\n')}`);
@@ -1075,8 +1345,9 @@ export function buildClipboardRecapText(match: ClientRecentMatchRecord): string 
   }
 
   const scrimPart = safeMatch.scrimSlug ? ` · Scrim /${safeMatch.scrimSlug}` : '';
+  const roundsLabel = safeMatch.roundsPlayed === 1 ? 'Round' : 'Rounds';
   lines.push(
-    `\n_Match ${safeMatch.matchId}${scrimPart} · ${safeMatch.mapName} · ${safeMatch.roundsPlayed} rounds · 32x32 heatmap_`,
+    `\n_eR33t Gaming · play.eR33t.com · Match ${safeMatch.matchId}${scrimPart} · ${safeMatch.mapName} · ${safeMatch.roundsPlayed} ${roundsLabel}_`,
   );
   return lines.join('\n');
 }
@@ -1394,6 +1665,59 @@ const MHC_DEFAULT_CSS = `
 .mhc-hl-text {
   color: #cbd5e1;
   min-width: 0;
+}
+.mhc-map-summary {
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+.mhc-weapons {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mhc-weapon-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mhc-weapon-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+}
+.mhc-weapon-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+}
+.mhc-weapon-name {
+  font-weight: 800;
+  color: #f8fafc;
+}
+.mhc-weapon-meta {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+.mhc-weapon-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.09);
+}
+.mhc-weapon-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #39d353);
 }
 @media (max-width: 1280px) {
   .mhc-root {
@@ -1940,7 +2264,7 @@ export class MatchHeatmapCardController {
     this.options.onCopyRecap?.(match, text);
 
     if (this.copyBtnEl && !this.destroyed) {
-      this.copyBtnEl.textContent = ok ? 'Copied!' : 'Recap Ready';
+      this.copyBtnEl.textContent = ok ? 'Recap Copied!' : 'Recap Ready';
       this.copyBtnEl.classList.add('copied');
       if (this.copyResetTimer !== null) {
         clearTimeout(this.copyResetTimer);
@@ -2148,7 +2472,7 @@ export class MatchHeatmapCardController {
 
       const kicker = document.createElement('span');
       kicker.className = 'mhc-permalink-kicker';
-      kicker.textContent = 'PERMANENT MATCH REPORT';
+      kicker.textContent = 'DP3: Repainted · Match Report';
 
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
@@ -2247,16 +2571,21 @@ export class MatchHeatmapCardController {
     if (match.scrimSlug) {
       const scrimBadge = document.createElement('span');
       scrimBadge.className = 'mhc-scrim-badge';
-      scrimBadge.textContent = `SCRIM /${match.scrimSlug}`;
+      scrimBadge.textContent = `Scrim /${match.scrimSlug}`;
       badges.appendChild(scrimBadge);
     }
 
     const durEl = document.createElement('span');
     durEl.className = 'mhc-duration';
-    durEl.textContent = `${formatMatchDuration(match.durationMs)} · ${match.activeTeamCount}-Team · ${match.roundsPlayed}R`;
+    durEl.textContent = `${formatMatchDuration(match.durationMs)} · ${match.activeTeamCount}-Team · ${match.roundsPlayed} ${match.roundsPlayed === 1 ? 'Round' : 'Rounds'}`;
     badges.appendChild(durEl);
 
     titleBlock.appendChild(badges);
+
+    const mapSummary = document.createElement('div');
+    mapSummary.className = 'mhc-map-summary';
+    mapSummary.textContent = `${match.mapName} · ${match.totals.kills} ${match.totals.kills === 1 ? 'Kill' : 'Kills'} · ${match.totals.captures} ${match.totals.captures === 1 ? 'Cap' : 'Caps'} · ${match.totals.accuracyPct.toFixed(1)}% Accuracy`;
+    titleBlock.appendChild(mapSummary);
 
     const headerRight = document.createElement('div');
     headerRight.className = 'mhc-header-right';
@@ -2279,6 +2608,7 @@ export class MatchHeatmapCardController {
     copyBtn.type = 'button';
     copyBtn.className = 'mhc-copy-btn';
     copyBtn.textContent = 'Copy Discord Recap';
+    copyBtn.title = 'Copy match recap for Discord';
     this.listen(copyBtn, 'click', () => {
       void this.copyCurrentRecap();
     });
@@ -2289,6 +2619,7 @@ export class MatchHeatmapCardController {
     copyLinkBtn.type = 'button';
     copyLinkBtn.className = 'mhc-copy-link-btn';
     copyLinkBtn.textContent = 'Copy Match Link';
+    copyLinkBtn.title = 'Copy permanent match link';
     copyLinkBtn.disabled = !isSafeMatchId(match.matchId);
     this.listen(copyLinkBtn, 'click', () => {
       void this.copyCurrentMatchLink();
@@ -2470,6 +2801,57 @@ export class MatchHeatmapCardController {
 
     playersSection.appendChild(table);
     statsCol.appendChild(playersSection);
+
+    // Per-Weapon Accuracy & Kills Breakdown (gracefully hidden on legacy matches without weapon data!)
+    if (match.weaponBreakdown && match.weaponBreakdown.length > 0) {
+      const weaponsSection = document.createElement('div');
+      weaponsSection.className = 'mhc-weapons';
+
+      const wLabel = document.createElement('div');
+      wLabel.className = 'mhc-section-label';
+      wLabel.textContent = 'Weapon Breakdown';
+      weaponsSection.appendChild(wLabel);
+
+      const wList = document.createElement('div');
+      wList.className = 'mhc-weapon-list';
+
+      for (let i = 0; i < match.weaponBreakdown.length; i++) {
+        const w = match.weaponBreakdown[i];
+        const wRow = document.createElement('div');
+        wRow.className = 'mhc-weapon-row';
+        wRow.dataset.marker = w.marker;
+
+        const wHead = document.createElement('div');
+        wHead.className = 'mhc-weapon-head';
+
+        const wName = document.createElement('span');
+        wName.className = 'mhc-weapon-name';
+        wName.textContent = w.label || MARKER_PROFILES[w.marker]?.name || w.marker;
+
+        const hsSuffix = w.headshots && w.headshots > 0 ? ` · ${w.headshots} HS` : '';
+        const wMeta = document.createElement('span');
+        wMeta.className = 'mhc-weapon-meta';
+        wMeta.textContent = formatWeaponStats(w) + hsSuffix;
+
+        wHead.appendChild(wName);
+        wHead.appendChild(wMeta);
+
+        wRow.appendChild(wHead);
+        if (w.accuracyPct !== null) {
+          const wTrack = document.createElement('div');
+          wTrack.className = 'mhc-weapon-track';
+          const wFill = document.createElement('div');
+          wFill.className = 'mhc-weapon-fill';
+          wFill.style.width = `${Math.round(clamp(w.accuracyPct, 0, 100))}%`;
+          wTrack.appendChild(wFill);
+          wRow.appendChild(wTrack);
+        }
+        wList.appendChild(wRow);
+      }
+
+      weaponsSection.appendChild(wList);
+      statsCol.appendChild(weaponsSection);
+    }
 
     // Chronological Highlights Feed
     if (match.highlights.length > 0) {

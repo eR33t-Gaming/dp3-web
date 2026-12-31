@@ -71,6 +71,23 @@ function isValidMatchSummaryRecord(value: unknown): value is MatchSummaryRecord 
 }
 
 /**
+ * Preserves legacy v1 records cleanly (including records missing `weaponBreakdown`
+ * or missing `directHits`/`accuracyPct` on `players[].markerStats`), while dropping
+ * malformed non-array `weaponBreakdown` fields safely instead of rejecting the record.
+ */
+function sanitizeLoadedMatchRecord(rec: MatchSummaryRecord): MatchSummaryRecord {
+  const rawBreakdown = (rec as { weaponBreakdown?: unknown }).weaponBreakdown;
+  if (rawBreakdown === undefined) {
+    return rec;
+  }
+  if (!Array.isArray(rawBreakdown)) {
+    const { weaponBreakdown: _dropped, ...rest } = rec;
+    return rest;
+  }
+  return rec;
+}
+
+/**
  * Crash-safe, FIFO-bounded persistent match history store backed by atomic
  * temp-file + rename JSON writes (or strictly in-memory when `filePath` is `null`).
  */
@@ -220,9 +237,10 @@ export class MatchHistoryStore {
       for (let i = 0; i < rawMatches.length; i++) {
         const item = rawMatches[i];
         if (!isValidMatchSummaryRecord(item)) continue;
-        const existing = deduped.get(item.matchId);
-        if (!existing || item.endedAtMs > existing.rec.endedAtMs) {
-          deduped.set(item.matchId, { rec: item, idx: i });
+        const sanitized = sanitizeLoadedMatchRecord(item);
+        const existing = deduped.get(sanitized.matchId);
+        if (!existing || sanitized.endedAtMs > existing.rec.endedAtMs) {
+          deduped.set(sanitized.matchId, { rec: sanitized, idx: i });
         }
       }
 

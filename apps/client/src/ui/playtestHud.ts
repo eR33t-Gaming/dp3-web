@@ -24,6 +24,10 @@ export interface PlaytestTelemetrySample {
   readonly hand: number;
   readonly gamma: number;
   readonly rttMs: number;
+  /** Optional snapshot arrival jitter in ms (omitted cleanly when undefined/non-finite). */
+  readonly jitterMs?: number;
+  /** Optional cumulative client prediction reconcile corrections count (omitted cleanly when undefined). */
+  readonly reconcileCorrections?: number;
 }
 
 const PLAYTEST_HUD_CSS = `
@@ -70,10 +74,18 @@ export function formatPlaytestTelemetryLine(s: PlaytestTelemetrySample): string 
   const spd = Math.round(Number.isFinite(s.speed2d) ? Math.max(0, s.speed2d) : 0);
   const rtt = Math.round(Number.isFinite(s.rttMs) ? Math.max(0, s.rttMs) : 0);
   const gamma = (Number.isFinite(s.gamma) ? s.gamma : 1).toFixed(2);
-  return (
+  let line =
     `Playtest · ${s.mapName} (${s.mode}) · pos(${x}, ${y}, ${z}) · ${spd} u/s · ` +
-    `${s.moveState} · ${s.marker} · hand ${s.hand} · gamma ${gamma} · ${rtt}ms`
-  );
+    `${s.moveState} · ${s.marker} · hand ${s.hand} · gamma ${gamma} · ${rtt}ms`;
+  if (typeof s.jitterMs === 'number' && Number.isFinite(s.jitterMs)) {
+    const jitter = Math.max(0, s.jitterMs);
+    line += ` · Jitter ${jitter.toFixed(1)}ms`;
+  }
+  if (typeof s.reconcileCorrections === 'number' && Number.isFinite(s.reconcileCorrections)) {
+    const corr = Math.max(0, Math.round(s.reconcileCorrections));
+    line += ` · Reconcile ${corr}`;
+  }
+  return line;
 }
 
 export class PlaytestHudController {

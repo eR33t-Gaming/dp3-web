@@ -33,6 +33,7 @@ import {
 } from './navGraph.js';
 import {
   BotRole,
+  BotSkillProfile,
   BotTacticalSnapshot,
   BunkerSnapInput,
   BunkerSnapOutput,
@@ -52,11 +53,14 @@ import {
   computeHumanAimSpreadInto,
   computeHumanReactionMs,
   computeStrafeJumpRolloutInto,
+  createBotSkillProfile,
+  evaluateBotSkillProfileInto,
   evaluateEndgameUrgencyInto,
   evaluateHumanFlagYieldInto,
   evaluateSuppressionEconomy,
   findRolloutPowerPickupInto,
   isScrimOrMatchStandDown,
+  resolveWorldBotSkillPreset,
   updateBunkerPeekAndSnapInto,
   updateOpenBurstCadenceInto,
 } from './tacticalBehaviors.js';
@@ -402,6 +406,9 @@ export class BotDirector {
   private readonly ourFlagStolenBy: (SimPlayer | null)[] = [null, null, null, null, null];
   private readonly ourFlagDropped: boolean[] = [false, false, false, false, false];
   private readonly anyCarriers: SimPlayer[] = [];
+  private readonly activeSkillProfile: BotSkillProfile = createBotSkillProfile();
+  private adaptiveSkillLevel = 0.5;
+  private lastSkillUpdateMs = -1;
   private readonly arenaCenterX: number;
   private readonly arenaCenterY: number;
   private readonly nearestNodeBound: (pos: Vec3) => number;
@@ -479,7 +486,17 @@ export class BotDirector {
       escortingCarrierId: mem.escortCarrierId,
       endgameUrgent: mem.endgameUrgent,
       yieldingFlagToHumanId: mem.yieldingFlagToHumanId,
+      skillPreset: this.activeSkillProfile.preset,
+      effectiveSkillLevel: this.activeSkillProfile.skillLevel,
     };
+  }
+
+  /**
+   * Read-only view of the currently active `sv_bot_skill` (`easy | normal | pro | adaptive`)
+   * scaling profile computed for this match tick.
+   */
+  getActiveSkillProfile(): Readonly<BotSkillProfile> {
+    return this.activeSkillProfile;
   }
 
   /**
@@ -1368,8 +1385,12 @@ export class BotDirector {
     }
     this.anyCarriers.length = 0;
 
+    let hasHumans = false;
     for (const p of this.world.players.values()) {
       players.push(p);
+      if (!p.isBot && !p.isSpectator) {
+        hasHumans = true;
+      }
       if (p.alive && !p.isSpectator) {
         this.aliveCounts[p.team]++;
         if (p.carryingFlagId) {
@@ -1512,6 +1533,30 @@ export class BotDirector {
     const maxAcquireDistSq = isInstagib ? 3000 * 3000 : 2600 * 2600;
     const maxFireDist = isInstagib ? 2800 : 2250;
     const suppressWindowMs = isInstagib ? 420 : isDuel ? 680 : 880;
+
+    // Evaluate `sv_bot_skill` (`easy | normal | pro | adaptive`) with zero-GC fast-path!
+    const skillProfile = this.activeSkillProfile;
+    const requestedSkillPreset = resolveWorldBotSkillPreset(this.world);
+    const needSkillEval =
+      this.lastSkillUpdateMs < 0 ||
+      requestedSkillPreset !== skillProfile.preset ||
+      (requestedSkillPreset === 'adaptive' &&
+        (hasHumans || skillProfile.adaptiveHumanSamples > 0) &&
+        (tick & 7) === 0);
+    if (needSkillEval) {
+      const skillDtSec =
+        this.lastSkillUpdateMs >= 0 && now >= this.lastSkillUpdateMs
+          ? (now - this.lastSkillUpdateMs) * 0.001
+          : 0;
+      this.lastSkillUpdateMs = now;
+      this.adaptiveSkillLevel = evaluateBotSkillProfileInto(
+        this.world,
+        players,
+        skillProfile,
+        this.adaptiveSkillLevel,
+        skillDtSec,
+      );
+    }
 
     for (let pi = 0; pi < players.length; pi++) {
       const bot = players[pi];
@@ -1790,6 +1835,7 @@ export class BotDirector {
       // Fast 16Hz Human Flag-Yield check: if bot is currently heading directly onto an enemy/neutral
       // flag and a human teammate catches up within yield range, pivot to cover immediately before touching it!
       if (
+        hasHumans &&
         mode === 'ctf' &&
         !bot.carryingFlagId &&
         !mem.yieldingFlagToHumanId &&
@@ -1916,7 +1962,7 @@ export class BotDirector {
           !isSpecialNext &&
           (curFlags & (EDGE_CROUCH | EDGE_JUMP)) === 0 &&
           (mem.pathFlags[mem.pathIdx + 1] & (EDGE_CROUCH | EDGE_JUMP)) === 0 &&
-          ((tick + mem.stagger) & 1) === 0
+          ((tick + mem.stagger) & 3) === 0
         ) {
           const nextId = mem.pathIds[mem.pathIdx + 1];
           const nx = this.nav.nodeX[nextId];
@@ -2168,9 +2214,10 @@ export class BotDirector {
       if (now >= mem.nextStrafeFlipMs) {
         mem.strafeSign = Math.sin(now * 0.011 + bot.slot * 3.7) >= 0 ? 1 : -1;
         const fastDuelFlip = target && (isDuel || isInstagib);
-        mem.nextStrafeFlipMs =
-          now +
-          (fastDuelFlip ? 280 + ((bot.slot * 97 + tick * 13) % 240) : 520 + ((bot.slot * 131 + tick * 13) % 520));
+        const rawFlipMs = fastDuelFlip
+          ? 280 + ((bot.slot * 97 + tick * 13) % 240)
+          : 520 + ((bot.slot * 131 + tick * 13) % 520);
+        mem.nextStrafeFlipMs = now + Math.round(rawFlipMs * skillProfile.strafeFlipMult);
       }
 
       // Alternate air-strafe direction on each landing for smooth straight bunny-hops
@@ -2337,7 +2384,10 @@ export class BotDirector {
           dropComp;
 
         const targetSpeed2d = Math.hypot(target.pmove.velocity[0], target.pmove.velocity[1]);
-        const reactionMs = computeHumanReactionMs(bot.slot, mode, isClutch, dist);
+        const reactionMs = Math.max(
+          125,
+          computeHumanReactionMs(bot.slot, mode, isClutch, dist) + skillProfile.reactionOffsetMs,
+        );
         const msSinceSeen = Math.max(0, now - mem.firstSeenMs);
 
         computeHumanAimSpreadInto(
@@ -2350,6 +2400,8 @@ export class BotDirector {
           isClutch,
           SCRATCH_AIM_SPREAD,
         );
+        SCRATCH_AIM_SPREAD.yawAmplitude *= skillProfile.spreadMult;
+        SCRATCH_AIM_SPREAD.pitchAmplitude *= skillProfile.spreadMult;
 
         if (now >= mem.nextJitterMs) {
           const s1 = Math.sin(now * 0.017 + bot.slot * 7.3);
@@ -2358,9 +2410,10 @@ export class BotDirector {
           mem.aimTargetPitchErr = s2 * SCRATCH_AIM_SPREAD.pitchAmplitude;
           mem.nextJitterMs = now + (isInstagib ? 160 : 210);
         }
-        // Smooth human tracking blend instead of choppy discrete aim jumps
-        mem.aimErrorYaw += (mem.aimTargetYawErr - mem.aimErrorYaw) * 0.24;
-        mem.aimErrorPitch += (mem.aimTargetPitchErr - mem.aimErrorPitch) * 0.24;
+        // Smooth human tracking blend instead of choppy discrete aim jumps (scaled gently by sv_bot_skill)
+        const aimBlend = Math.min(0.42, 0.24 * skillProfile.aimBlendMult);
+        mem.aimErrorYaw += (mem.aimTargetYawErr - mem.aimErrorYaw) * aimBlend;
+        mem.aimErrorPitch += (mem.aimTargetPitchErr - mem.aimErrorPitch) * aimBlend;
 
         const dx = predX - bx;
         const dy = predY - by;
@@ -2425,7 +2478,7 @@ export class BotDirector {
       }
 
       // Smooth competitive turn speed (crisp snaps without robotic 1-tick 180 teleport)
-      const maxTurn = target
+      const baseMaxTurn = target
         ? isInstagib
           ? 0.42
           : isDuel
@@ -2436,7 +2489,9 @@ export class BotDirector {
         : isInstagib || isDuel
           ? 0.26
           : 0.2;
-      const maxPitchTurn = isInstagib ? 0.26 : isDuel ? 0.22 : 0.18;
+      const baseMaxPitchTurn = isInstagib ? 0.26 : isDuel ? 0.22 : 0.18;
+      const maxTurn = target ? baseMaxTurn * skillProfile.turnSpeedMult : baseMaxTurn;
+      const maxPitchTurn = target ? baseMaxPitchTurn * skillProfile.turnSpeedMult : baseMaxPitchTurn;
       const yawDiff = wrapAngleDelta(desiredYaw - bot.yaw);
       const lookYaw = bot.yaw + Math.max(-maxTurn, Math.min(maxTurn, yawDiff));
       const pitchDiff = desiredPitch - bot.pitch;
@@ -2503,7 +2558,7 @@ export class BotDirector {
         if (!SCRATCH_SNAP_OUT.allowFire) {
           fire = false;
         } else if (mem.snapState.phase === 'open' && fire) {
-          // Human-paced 3-6 ball open-lane burst cadence with brief 140-235ms breath/re-aim windows!
+          // Human-paced burst cadence with skill-scaled breath/re-aim windows!
           const tSpd2d = Math.hypot(target.pmove.velocity[0], target.pmove.velocity[1]);
           const burstAllowed = updateOpenBurstCadenceInto(
             now,
@@ -2514,6 +2569,7 @@ export class BotDirector {
             tSpd2d,
             shotsFiredSinceLastTick,
             mem.openBurstState,
+            skillProfile,
           );
           if (!burstAllowed) {
             fire = false;

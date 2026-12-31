@@ -491,6 +491,7 @@ interface PushTriggerState {
   launchVel: Vec3;
   pushOnce: boolean;
   consumed: boolean;
+  overlappingDoorIndices: number[];
 }
 
 interface HurtTriggerState {
@@ -671,6 +672,17 @@ function clampAxis(v: number, limit: number): number {
   return v < -limit ? -limit : v > limit ? limit : v;
 }
 
+function aabbsOverlapStrict(aMins: Vec3, aMaxs: Vec3, bMins: Vec3, bMaxs: Vec3): boolean {
+  return (
+    aMaxs[0] > bMins[0] &&
+    aMins[0] < bMaxs[0] &&
+    aMaxs[1] > bMins[1] &&
+    aMins[1] < bMaxs[1] &&
+    aMaxs[2] > bMins[2] &&
+    aMins[2] < bMaxs[2]
+  );
+}
+
 function playerOverlapsAabb(player: DynamicPlayerRef, mins: Vec3, maxs: Vec3): boolean {
   const ox = player.origin[0];
   const oy = player.origin[1];
@@ -708,6 +720,9 @@ export class MapDynamicsController {
   private readonly doors: SimFuncDoor[] = [];
   private readonly doorBoxes: PlatColliderBox[] = [];
   private readonly doorSnapshots: DoorSnapshot[] = [];
+  private readonly doorOverlappingPushes: number[][] = [];
+  private readonly doorOpenOverlapsPush: boolean[] = [];
+  private readonly doorPushPassThrough: boolean[] = [];
   private readonly breakables: SimBreakable[] = [];
   private readonly breakableById = new Map<string, number>();
   private readonly breakableBoxes: PlatColliderBox[] = [];
@@ -794,6 +809,7 @@ export class MapDynamicsController {
           launchVel,
           pushOnce: (spawnflags & PUSH_FLAG_ONCE) !== 0,
           consumed: false,
+          overlappingDoorIndices: [],
         });
       } else if (cn === 'trigger_hurt') {
         const aabb = resolveEntityAabb(map, ent, true);
@@ -1029,21 +1045,76 @@ export class MapDynamicsController {
     waitMs: number,
     startOpen: boolean,
   ): void {
+    const doorIdx = this.doors.length;
+    const trigMins: Vec3 = [
+      closedMins[0] - DOOR_TRIGGER_PAD_XY,
+      closedMins[1] - DOOR_TRIGGER_PAD_XY,
+      closedMins[2] - DOOR_TRIGGER_PAD_Z,
+    ];
+    const trigMaxs: Vec3 = [
+      closedMaxs[0] + DOOR_TRIGGER_PAD_XY,
+      closedMaxs[1] + DOOR_TRIGGER_PAD_XY,
+      closedMaxs[2] + DOOR_TRIGGER_PAD_Z,
+    ];
+
+    // Detect Q2/DP2 chute doors whose closed brush overlaps a trigger_push volume (e.g. propaint1/propaint2).
+    // Expanding the proximity trigger around the overlapping push volume lets the door slide open visibly
+    // before launch entry, while linking push <-> door enables zero-snag clearance on high-speed transit.
+    const overlappingPushes: number[] = [];
+    let openOverlapsPush = false;
+    if (this.pushTriggers.length > 0) {
+      const openOx = moveDir[0] * travelDist;
+      const openOy = moveDir[1] * travelDist;
+      const openOz = moveDir[2] * travelDist;
+      const openMins: Vec3 = [
+        closedMins[0] + openOx,
+        closedMins[1] + openOy,
+        closedMins[2] + openOz,
+      ];
+      const openMaxs: Vec3 = [
+        closedMaxs[0] + openOx,
+        closedMaxs[1] + openOy,
+        closedMaxs[2] + openOz,
+      ];
+
+      for (let pi = 0; pi < this.pushTriggers.length; pi++) {
+        const push = this.pushTriggers[pi];
+        if (!aabbsOverlapStrict(closedMins, closedMaxs, push.mins, push.maxs)) continue;
+        overlappingPushes.push(pi);
+        push.overlappingDoorIndices.push(doorIdx);
+
+        if (push.mins[0] - DOOR_TRIGGER_PAD_XY < trigMins[0]) {
+          trigMins[0] = push.mins[0] - DOOR_TRIGGER_PAD_XY;
+        }
+        if (push.mins[1] - DOOR_TRIGGER_PAD_XY < trigMins[1]) {
+          trigMins[1] = push.mins[1] - DOOR_TRIGGER_PAD_XY;
+        }
+        if (push.mins[2] - DOOR_TRIGGER_PAD_Z < trigMins[2]) {
+          trigMins[2] = push.mins[2] - DOOR_TRIGGER_PAD_Z;
+        }
+        if (push.maxs[0] + DOOR_TRIGGER_PAD_XY > trigMaxs[0]) {
+          trigMaxs[0] = push.maxs[0] + DOOR_TRIGGER_PAD_XY;
+        }
+        if (push.maxs[1] + DOOR_TRIGGER_PAD_XY > trigMaxs[1]) {
+          trigMaxs[1] = push.maxs[1] + DOOR_TRIGGER_PAD_XY;
+        }
+        if (push.maxs[2] + DOOR_TRIGGER_PAD_Z > trigMaxs[2]) {
+          trigMaxs[2] = push.maxs[2] + DOOR_TRIGGER_PAD_Z;
+        }
+
+        if (!openOverlapsPush && aabbsOverlapStrict(openMins, openMaxs, push.mins, push.maxs)) {
+          openOverlapsPush = true;
+        }
+      }
+    }
+
     const door: SimFuncDoor = {
       id,
       modelIndex,
       closedMins,
       closedMaxs,
-      trigMins: [
-        closedMins[0] - DOOR_TRIGGER_PAD_XY,
-        closedMins[1] - DOOR_TRIGGER_PAD_XY,
-        closedMins[2] - DOOR_TRIGGER_PAD_Z,
-      ],
-      trigMaxs: [
-        closedMaxs[0] + DOOR_TRIGGER_PAD_XY,
-        closedMaxs[1] + DOOR_TRIGGER_PAD_XY,
-        closedMaxs[2] + DOOR_TRIGGER_PAD_Z,
-      ],
+      trigMins,
+      trigMaxs,
       moveDir,
       travelDist,
       speed,
@@ -1057,6 +1128,9 @@ export class MapDynamicsController {
       waitUntilMs: startOpen ? (waitMs < 0 ? Infinity : -1) : 0,
     };
     this.doors.push(door);
+    this.doorOverlappingPushes.push(overlappingPushes);
+    this.doorOpenOverlapsPush.push(openOverlapsPush);
+    this.doorPushPassThrough.push(false);
 
     const box: PlatColliderBox = {
       id,
@@ -1077,6 +1151,38 @@ export class MapDynamicsController {
     this.doorBoxes.push(box);
     this.doorSnapshots.push(snap);
     this.syncDoorOutputs(door, box, snap);
+  }
+
+  private openDoorImmediatelyForPush(doorIdx: number, nowMs: number): void {
+    const door = this.doors[doorIdx];
+    const needsSync =
+      door.state !== 'open' ||
+      door.travelPos !== door.travelDist ||
+      door.velX !== 0 ||
+      door.velY !== 0 ||
+      door.velZ !== 0;
+
+    door.travelPos = door.travelDist;
+    door.velX = 0;
+    door.velY = 0;
+    door.velZ = 0;
+    door.state = 'open';
+    if (door.waitMs < 0) {
+      door.waitUntilMs = Infinity;
+    } else {
+      const holdMs = nowMs + (door.waitMs > 0 ? door.waitMs : 250);
+      if (holdMs > door.waitUntilMs) {
+        door.waitUntilMs = holdMs;
+      }
+    }
+
+    if (needsSync) {
+      this.syncDoorOutputs(door, this.doorBoxes[doorIdx], this.doorSnapshots[doorIdx]);
+    }
+    if (this.doorOpenOverlapsPush[doorIdx] && !this.doorPushPassThrough[doorIdx]) {
+      this.doorPushPassThrough[doorIdx] = true;
+      this.solidBoxesDirty = true;
+    }
   }
 
   private registerBreakable(
@@ -1161,7 +1267,9 @@ export class MapDynamicsController {
       out[w++] = this.platBoxes[i];
     }
     for (let i = 0; i < this.doorBoxes.length; i++) {
-      out[w++] = this.doorBoxes[i];
+      if (!this.doorPushPassThrough[i]) {
+        out[w++] = this.doorBoxes[i];
+      }
     }
     for (let i = 0; i < this.breakables.length; i++) {
       if (!this.breakables[i].broken) {
@@ -1224,6 +1332,7 @@ export class MapDynamicsController {
       door.velZ = 0;
       door.state = door.startOpen ? 'open' : 'closed';
       door.waitUntilMs = door.startOpen ? (door.waitMs < 0 ? Infinity : -1) : 0;
+      this.doorPushPassThrough[i] = false;
       this.syncDoorOutputs(door, this.doorBoxes[i], this.doorSnapshots[i]);
     }
     for (let i = 0; i < this.breakables.length; i++) {
@@ -1472,6 +1581,9 @@ export class MapDynamicsController {
       player.velocity[2] = trig.launchVel[2];
       player.onGround = false;
       pushed = true;
+      for (let di = 0; di < trig.overlappingDoorIndices.length; di++) {
+        this.openDoorImmediatelyForPush(trig.overlappingDoorIndices[di], nowMs);
+      }
       if (trig.pushOnce) {
         trig.consumed = true;
       }
@@ -1508,6 +1620,30 @@ export class MapDynamicsController {
 
     for (let i = 0; i < doorCount; i++) {
       const door = this.doors[i];
+      const pushIndices = this.doorOverlappingPushes[i];
+      if (pushIndices.length > 0) {
+        let inOverlappingPush = false;
+        const keepPassThrough = this.doorPushPassThrough[i];
+        for (let k = 0; k < pushIndices.length && !inOverlappingPush; k++) {
+          const trig = this.pushTriggers[pushIndices[k]];
+          if (trig.consumed && !keepPassThrough) continue;
+          for (let pi = 0; pi < playerCount; pi++) {
+            if (playerOverlapsAabb(alivePlayers[pi], trig.mins, trig.maxs)) {
+              inOverlappingPush = true;
+              break;
+            }
+          }
+        }
+        if (inOverlappingPush) {
+          this.openDoorImmediatelyForPush(i, nowMs);
+          continue;
+        }
+        if (keepPassThrough) {
+          this.doorPushPassThrough[i] = false;
+          this.solidBoxesDirty = true;
+        }
+      }
+
       const oldPos = door.travelPos;
       const mdx = door.moveDir[0];
       const mdy = door.moveDir[1];
@@ -1575,9 +1711,7 @@ export class MapDynamicsController {
         }
 
         const delta = newPos - oldPos;
-        if (delta > 0) {
-          const oldOx = mdx * oldPos;
-          const oldOy = mdy * oldPos;
+        if (delta > 0 && mdz > 0) {
           const oldOz = mdz * oldPos;
           const newOx = mdx * newPos;
           const newOy = mdy * newPos;
@@ -1585,40 +1719,30 @@ export class MapDynamicsController {
           const oldMaxZ = door.closedMaxs[2] + oldOz;
           const newMinX = door.closedMins[0] + newOx;
           const newMinY = door.closedMins[1] + newOy;
-          const newMinZ = door.closedMins[2] + newOz;
           const newMaxX = door.closedMaxs[0] + newOx;
           const newMaxY = door.closedMaxs[1] + newOy;
           const newMaxZ = door.closedMaxs[2] + newOz;
-          const dx = newOx - oldOx;
-          const dy = newOy - oldOy;
           const dz = newOz - oldOz;
 
           for (let pi = 0; pi < playerCount; pi++) {
             const p = alivePlayers[pi];
-            // Lift riders standing atop an upward-moving door cleanly
-            if (dz > 0) {
-              const ox = p.origin[0];
-              const oy = p.origin[1];
-              if (
-                ox + PLAYER_STAND_MAXS[0] > newMinX &&
-                ox + PLAYER_MINS[0] < newMaxX &&
-                oy + PLAYER_STAND_MAXS[1] > newMinY &&
-                oy + PLAYER_MINS[1] < newMaxY
-              ) {
-                const feetZ = p.origin[2] + PLAYER_MINS[2];
-                const minRiderZ = newMaxZ - PLAYER_MINS[2] + PLAT_STAND_EPS;
-                if (feetZ >= oldMaxZ - 4 && feetZ <= oldMaxZ + 4) {
-                  p.origin[2] += dz;
-                  if (p.origin[2] < minRiderZ) p.origin[2] = minRiderZ;
-                  continue;
-                }
+            // Lift riders standing atop an upward-moving door cleanly; never shove players
+            // along horizontal retraction axes (where BSP wall pockets cause allsolid embeds;
+            // pmove's BSP-checked resolveDynamicBoxOverlap handles grazing overlaps safely).
+            const ox = p.origin[0];
+            const oy = p.origin[1];
+            if (
+              ox + PLAYER_STAND_MAXS[0] > newMinX &&
+              ox + PLAYER_MINS[0] < newMaxX &&
+              oy + PLAYER_STAND_MAXS[1] > newMinY &&
+              oy + PLAYER_MINS[1] < newMaxY
+            ) {
+              const feetZ = p.origin[2] + PLAYER_MINS[2];
+              const minRiderZ = newMaxZ - PLAYER_MINS[2] + PLAT_STAND_EPS;
+              if (feetZ >= oldMaxZ - 4 && feetZ <= oldMaxZ + 4) {
+                p.origin[2] += dz;
+                if (p.origin[2] < minRiderZ) p.origin[2] = minRiderZ;
               }
-            }
-            // Gently push out any player overlapped by the sliding panel so it never traps them
-            if (playerOverlapsCoords(p, newMinX, newMinY, newMinZ, newMaxX, newMaxY, newMaxZ)) {
-              p.origin[0] += dx;
-              p.origin[1] += dy;
-              p.origin[2] += dz;
             }
           }
         }

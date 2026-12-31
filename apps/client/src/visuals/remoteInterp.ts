@@ -16,15 +16,18 @@
 const TWO_PI = Math.PI * 2;
 const HALF_PI = Math.PI * 0.5;
 
-export const DEFAULT_REMOTE_INTERP_RING_CAP = 6;
+export const DEFAULT_REMOTE_INTERP_RING_CAP = 10;
 export const DEFAULT_INTERP_MIN_DELAY_MS = 28;
 export const DEFAULT_INTERP_BASE_BINARY_MS = 32;
 export const DEFAULT_INTERP_BASE_JSON_MS = 46;
-export const DEFAULT_INTERP_MAX_DELAY_MS = 64;
+export const DEFAULT_INTERP_MAX_DELAY_MS = 96;
 export const DEFAULT_TELEPORT_SNAP_DIST = 180;
 export const DEFAULT_MAX_EXTRAPOLATION_MS = 45;
 export const DEFAULT_MAX_EXTRAPOLATION_SPEED = 900;
 export const DEFAULT_MAX_CUBIC_INTERVAL_SEC = 0.25;
+export const DEFAULT_MIN_CUBIC_INTERVAL_MS = 6;
+export const DEFAULT_EXTRAP_RECOVERY_TAU_SEC = 0.055;
+export const DEFAULT_MAX_RECOVERY_CORRECTION_U = 72;
 
 export interface RemoteInterpSample {
   timeMs: number;
@@ -45,6 +48,15 @@ export interface RemoteInterpBuffer {
   readonly capacity: number;
   head: number;
   count: number;
+  /** Zero-GC post-extrapolation recovery filter state (smooths dropped-packet seams at 180Hz). */
+  wasExtrapolating: boolean;
+  lastRenderTimeMs: number;
+  lastOutX: number;
+  lastOutY: number;
+  lastOutZ: number;
+  errX: number;
+  errY: number;
+  errZ: number;
 }
 
 export interface RemoteInterpPose {
@@ -70,6 +82,8 @@ export interface RemoteInterpOptions {
   maxExtrapolationSpeed?: number;
   /** Maximum snapshot gap (seconds) eligible for cubic Hermite evaluation (default `0.25`). */
   maxCubicIntervalSec?: number;
+  /** Exponential time constant (seconds) for smoothing post-extrapolation seams (default `0.055`, `0` disables). */
+  extrapRecoveryTauSec?: number;
 }
 
 export interface AdaptiveInterpClockOptions {
@@ -82,6 +96,15 @@ export interface AdaptiveInterpClockOptions {
   upSlewMsPerSec?: number;
   /** Gentle downward delay recovery (ms/sec) to avoid time-compression jitter. */
   downSlewMsPerSec?: number;
+  /** Maximum temporary packet-loss cushion added when inter-arrival gaps indicate drops (default `18`). */
+  maxLossPaddingMs?: number;
+}
+
+export interface AdaptiveInterpClockStats {
+  delayMs: number;
+  targetDelayMs: number;
+  jitterMs: number;
+  lossPaddingMs: number;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -162,13 +185,34 @@ export function createRemoteInterpBuffer(
       teleport: false,
     };
   }
-  return { samples, capacity: cap, head: 0, count: 0 };
+  return {
+    samples,
+    capacity: cap,
+    head: 0,
+    count: 0,
+    wasExtrapolating: false,
+    lastRenderTimeMs: Number.NEGATIVE_INFINITY,
+    lastOutX: 0,
+    lastOutY: 0,
+    lastOutZ: 0,
+    errX: 0,
+    errY: 0,
+    errZ: 0,
+  };
 }
 
 /** Clears a pooled buffer in-place with zero allocations. */
 export function resetRemoteInterpBuffer(buf: RemoteInterpBuffer): void {
   buf.head = 0;
   buf.count = 0;
+  buf.wasExtrapolating = false;
+  buf.lastRenderTimeMs = Number.NEGATIVE_INFINITY;
+  buf.lastOutX = 0;
+  buf.lastOutY = 0;
+  buf.lastOutZ = 0;
+  buf.errX = 0;
+  buf.errY = 0;
+  buf.errZ = 0;
 }
 
 /**
@@ -219,11 +263,17 @@ export function pushRemoteInterpSample(
 
   let isTeleport = Boolean(forceTeleport);
   if (!isTeleport && prev) {
-    const thresh = finiteOr(teleportThreshold, DEFAULT_TELEPORT_SNAP_DIST);
+    const baseThresh = finiteOr(teleportThreshold, DEFAULT_TELEPORT_SNAP_DIST);
+    const gapSec = Math.max(0, (timeMs - prev.timeMs) * 0.001);
+    // Allow fast strafe-jumps / jump-pads across multi-tick packet-loss gaps without false teleport snaps
+    const effectiveThresh =
+      gapSec > 0.06
+        ? Math.min(baseThresh * 2.2, baseThresh + (gapSec - 0.06) * 950)
+        : baseThresh;
     const dx = sx - prev.x;
     const dy = sy - prev.y;
     const dz = sz - prev.z;
-    if (dx * dx + dy * dy + dz * dz > thresh * thresh) {
+    if (dx * dx + dy * dy + dz * dz > effectiveThresh * effectiveThresh) {
       isTeleport = true;
     }
   }
@@ -307,6 +357,14 @@ export function sampleRemoteInterpInto(
     out.extrapolatedMs = 0;
     out.snapped = false;
     out.valid = true;
+    buf.wasExtrapolating = false;
+    buf.errX = 0;
+    buf.errY = 0;
+    buf.errZ = 0;
+    buf.lastRenderTimeMs = renderTimeMs;
+    buf.lastOutX = out.x;
+    buf.lastOutY = out.y;
+    buf.lastOutZ = out.z;
     return true;
   }
 
@@ -320,6 +378,10 @@ export function sampleRemoteInterpInto(
   const maxCubicIntervalSec = Math.max(
     0.01,
     finiteOr(opts?.maxCubicIntervalSec, DEFAULT_MAX_CUBIC_INTERVAL_SEC),
+  );
+  const recoveryTauSec = Math.max(
+    0,
+    finiteOr(opts?.extrapRecoveryTauSec, DEFAULT_EXTRAP_RECOVERY_TAU_SEC),
   );
 
   // Render time ahead of newest sample -> bounded short extrapolation (<= 45 ms default)
@@ -372,6 +434,15 @@ export function sampleRemoteInterpInto(
     out.extrapolatedMs = clampedExtraMs;
     out.snapped = false;
     out.valid = true;
+
+    buf.wasExtrapolating = clampedExtraMs > 0.5;
+    buf.errX = 0;
+    buf.errY = 0;
+    buf.errZ = 0;
+    buf.lastRenderTimeMs = renderTimeMs;
+    buf.lastOutX = out.x;
+    buf.lastOutY = out.y;
+    buf.lastOutZ = out.z;
     return true;
   }
 
@@ -396,9 +467,14 @@ export function sampleRemoteInterpInto(
   const dy = b.y - a.y;
   const dz = b.z - a.z;
   const distSq = dx * dx + dy * dy + dz * dz;
+  const dtSec = spanMs * 0.001;
+  const effectiveTeleportThresh =
+    dtSec > 0.06
+      ? Math.min(teleportThresh * 2.2, teleportThresh + (dtSec - 0.06) * 950)
+      : teleportThresh;
 
   // Respawn / teleport discontinuity -> snap cleanly instead of streaking across the map!
-  if (b.teleport || distSq > teleportThreshSq) {
+  if (b.teleport || distSq > effectiveTeleportThresh * effectiveTeleportThresh) {
     out.x = b.x;
     out.y = b.y;
     out.z = b.z;
@@ -410,11 +486,25 @@ export function sampleRemoteInterpInto(
     out.extrapolatedMs = 0;
     out.snapped = true;
     out.valid = true;
+    buf.wasExtrapolating = false;
+    buf.errX = 0;
+    buf.errY = 0;
+    buf.errZ = 0;
+    buf.lastRenderTimeMs = renderTimeMs;
+    buf.lastOutX = out.x;
+    buf.lastOutY = out.y;
+    buf.lastOutZ = out.z;
     return true;
   }
 
-  const dtSec = spanMs * 0.001;
-  if (dtSec > 0.0005 && dtSec <= maxCubicIntervalSec) {
+  const chordSpeed = dtSec > 1e-4 ? Math.sqrt(distSq) / dtSec : 0;
+  // Guard Cubic Hermite against arrival-clumped micro-intervals (<6ms) or jitter-compressed spikes (>1400 u/s)
+  const useCubic =
+    spanMs >= DEFAULT_MIN_CUBIC_INTERVAL_MS &&
+    dtSec <= maxCubicIntervalSec &&
+    chordSpeed <= 1400;
+
+  if (useCubic) {
     const invDt = 1 / dtSec;
     const chordVx = dx * invDt;
     const chordVy = dy * invDt;
@@ -474,8 +564,7 @@ export function sampleRemoteInterpInto(
     }
 
     // Soft tangent cap guards against corrupted velocity spikes while preserving real DP2 jump arcs
-    const chordSpeed = Math.sqrt(distSq) * invDt;
-    const maxTangentSpeed = Math.max(chordSpeed * 2.0, 320);
+    const maxTangentSpeed = Math.min(1250, Math.max(chordSpeed * 2.0, 320));
     const maxTangentSpeedSq = maxTangentSpeed * maxTangentSpeed;
 
     const v0Sq = v0x * v0x + v0y * v0y + v0z * v0z;
@@ -528,11 +617,59 @@ export function sampleRemoteInterpInto(
     }
   }
 
+  // Smooth post-extrapolation correction recovery (absorbs brief dropped-packet overshoots over ~55ms
+  // without adding any steady-state latency or triggering rubber-band snaps on 180Hz displays!)
+  if (recoveryTauSec > 0 && Number.isFinite(buf.lastRenderTimeMs)) {
+    const frameDtSec = clamp((renderTimeMs - buf.lastRenderTimeMs) * 0.001, 0, 0.1);
+    if (buf.wasExtrapolating) {
+      const rx = buf.lastOutX - out.x;
+      const ry = buf.lastOutY - out.y;
+      const rz = buf.lastOutZ - out.z;
+      const rDistSq = rx * rx + ry * ry + rz * rz;
+      if (rDistSq > 0.01 && rDistSq <= DEFAULT_MAX_RECOVERY_CORRECTION_U * DEFAULT_MAX_RECOVERY_CORRECTION_U) {
+        buf.errX = rx;
+        buf.errY = ry;
+        buf.errZ = rz;
+      } else {
+        buf.errX = 0;
+        buf.errY = 0;
+        buf.errZ = 0;
+      }
+      buf.wasExtrapolating = false;
+    }
+    const errMagSq = buf.errX * buf.errX + buf.errY * buf.errY + buf.errZ * buf.errZ;
+    if (errMagSq > 1e-4) {
+      const decay = frameDtSec > 0 ? Math.exp(-frameDtSec / recoveryTauSec) : 1;
+      buf.errX *= decay;
+      buf.errY *= decay;
+      buf.errZ *= decay;
+      if (buf.errX * buf.errX + buf.errY * buf.errY + buf.errZ * buf.errZ < 0.0025) {
+        buf.errX = 0;
+        buf.errY = 0;
+        buf.errZ = 0;
+      } else {
+        out.x += buf.errX;
+        out.y += buf.errY;
+        out.z += buf.errZ;
+      }
+    }
+  } else {
+    buf.wasExtrapolating = false;
+    buf.errX = 0;
+    buf.errY = 0;
+    buf.errZ = 0;
+  }
+
   out.yaw = lerpAngleRad(a.yaw, b.yaw, u);
   out.pitch = clampPitchRad(a.pitch + (b.pitch - a.pitch) * u);
   out.extrapolatedMs = 0;
   out.snapped = false;
   out.valid = true;
+
+  buf.lastRenderTimeMs = renderTimeMs;
+  buf.lastOutX = out.x;
+  buf.lastOutY = out.y;
+  buf.lastOutZ = out.z;
   return true;
 }
 
@@ -551,8 +688,10 @@ export class AdaptiveInterpClock {
   private readonly jitterMultiplier: number;
   private readonly upSlewMsPerSec: number;
   private readonly downSlewMsPerSec: number;
+  private readonly maxLossPaddingMs: number;
 
   private jitterMs = 0;
+  private lossPaddingMs = 0;
   private currentDelayMs: number;
   private targetDelayMs: number;
   private lastSnapArrivalMs = -1;
@@ -576,6 +715,7 @@ export class AdaptiveInterpClock {
     // Clamp upward slew <= 450 ms/s so renderTime = now - delay ALWAYS advances monotonically!
     this.upSlewMsPerSec = clamp(finiteOr(options.upSlewMsPerSec, 220), 20, 450);
     this.downSlewMsPerSec = clamp(finiteOr(options.downSlewMsPerSec, 24), 5, 180);
+    this.maxLossPaddingMs = clamp(finiteOr(options.maxLossPaddingMs, 18), 0, 32);
     this.currentDelayMs = this.baseBinaryDelayMs;
     this.targetDelayMs = this.baseBinaryDelayMs;
   }
@@ -583,6 +723,7 @@ export class AdaptiveInterpClock {
   /** Resets timing & jitter state cleanly on map switch, room join, or reconnect. */
   reset(isBinary = true): void {
     this.jitterMs = 0;
+    this.lossPaddingMs = 0;
     const base = isBinary ? this.baseBinaryDelayMs : this.baseJsonDelayMs;
     this.currentDelayMs = base;
     this.targetDelayMs = base;
@@ -590,7 +731,7 @@ export class AdaptiveInterpClock {
     this.lastRenderTimeMs = Number.NEGATIVE_INFINITY;
   }
 
-  /** Feeds each incoming network snapshot timestamp to adapt jitter & target delay. */
+  /** Feeds each incoming network snapshot timestamp to adapt jitter, packet-loss padding & target delay. */
   observeSnapshot(arrivalPerfMs: number, isBinary: boolean, externalJitterMs?: number): number {
     if (!Number.isFinite(arrivalPerfMs)) return this.targetDelayMs;
     const expectedIntervalMs = isBinary ? 1000 / 64 : 1000 / 32;
@@ -598,10 +739,18 @@ export class AdaptiveInterpClock {
     if (this.lastSnapArrivalMs >= 0) {
       const intervalMs = arrivalPerfMs - this.lastSnapArrivalMs;
       if (intervalMs > 0 && intervalMs < 250) {
-        const deviation = Math.abs(intervalMs - expectedIntervalMs);
+        const deviation = Math.min(Math.abs(intervalMs - expectedIntervalMs), 65);
         // Asymmetric EWMA: catch spikes promptly, decay calmly
         const alpha = deviation > this.jitterMs ? 0.22 : 0.08;
         this.jitterMs += (deviation - this.jitterMs) * alpha;
+
+        // Temporary packet-loss gap cushion: absorbs 1-2 dropped packets on 40-110ms internet links
+        // without adding latency on clean LAN/zero-loss connections!
+        if (intervalMs > expectedIntervalMs * 1.75) {
+          this.lossPaddingMs = Math.min(this.maxLossPaddingMs, this.lossPaddingMs + 7);
+        } else if (this.lossPaddingMs > 0) {
+          this.lossPaddingMs = Math.max(0, this.lossPaddingMs - 0.35);
+        }
       }
     }
     this.lastSnapArrivalMs = arrivalPerfMs;
@@ -613,7 +762,7 @@ export class AdaptiveInterpClock {
     const effectiveJitter = Math.max(this.jitterMs, extJit);
     const base = isBinary ? this.baseBinaryDelayMs : this.baseJsonDelayMs;
     this.targetDelayMs = clamp(
-      base + effectiveJitter * this.jitterMultiplier,
+      base + effectiveJitter * this.jitterMultiplier + this.lossPaddingMs,
       this.minDelayMs,
       this.maxDelayMs,
     );
@@ -654,5 +803,17 @@ export class AdaptiveInterpClock {
 
   getJitterMs(): number {
     return this.jitterMs;
+  }
+
+  getLossPaddingMs(): number {
+    return this.lossPaddingMs;
+  }
+
+  writeStatsInto(out: AdaptiveInterpClockStats): AdaptiveInterpClockStats {
+    out.delayMs = this.currentDelayMs;
+    out.targetDelayMs = this.targetDelayMs;
+    out.jitterMs = this.jitterMs;
+    out.lossPaddingMs = this.lossPaddingMs;
+    return out;
   }
 }

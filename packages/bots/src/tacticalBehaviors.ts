@@ -1,6 +1,9 @@
 import { TeamId, Vec3 } from '@dp3/bsp';
 import {
   BARREL_RANK,
+  BOT_SKILL_PRESETS,
+  type BotSkillPreset,
+  DEFAULT_BOT_SKILL,
   GameMode,
   MARKER_PROFILES,
   MARKER_RANK,
@@ -8,11 +11,15 @@ import {
   PHYSICS_PRESETS,
   SimPickup,
   SimPlayer,
+  getEffectiveBotSkill,
   getTeamScore,
+  isBotSkillPreset,
   normalizeBarrelId,
   normalizeHopperCapacity,
   normalizeMarkerId,
 } from '@dp3/sim';
+
+export { BOT_SKILL_PRESETS, DEFAULT_BOT_SKILL, type BotSkillPreset };
 
 /**
  * Competitive 4-role tactical model for both 2-team and 4-team DP2 CTF:
@@ -22,6 +29,32 @@ import {
  * - `flanker`: Works opposite lanes, contests power markers, & pressures enemy carriers.
  */
 export type BotRole = 'runner' | 'escort' | 'anchor' | 'flanker';
+
+export const DEFAULT_BOT_SKILL_PRESET: BotSkillPreset = DEFAULT_BOT_SKILL;
+
+export interface BotSkillProfile {
+  preset: BotSkillPreset;
+  /** Continuous effective skill level in `[0.0 (easy) .. 0.5 (normal) .. 1.0 (pro)]`. */
+  skillLevel: number;
+  /** Additive target-acquisition reaction offset in ms (`+115` easy, `0` normal, `-25` pro). */
+  reactionOffsetMs: number;
+  /** Multiplier on aim yaw/pitch spread (`1.62` easy, `1.0` normal, `0.72` pro). */
+  spreadMult: number;
+  /** Multiplier on aim tracking smoothing blend (`0.62` easy, `1.0` normal, `1.28` pro). */
+  aimBlendMult: number;
+  /** Multiplier on max turn rate (`0.78` easy, `1.0` normal, `1.18` pro). */
+  turnSpeedMult: number;
+  /** Multiplier on burst re-aim breath duration (`1.55` easy, `1.0` normal, `0.76` pro). */
+  burstPauseMult: number;
+  /** Burst rope length offset (`-1` easy, `0` normal, `+1` pro). */
+  burstBallDelta: number;
+  /** Multiplier on strafe-flip interval (`1.35` easy, `1.0` normal, `0.84` pro). */
+  strafeFlipMult: number;
+  /** Count of live non-spectator humans sampled in adaptive mode. */
+  adaptiveHumanSamples: number;
+  /** Smoothed human performance ratio in adaptive mode (`1.0` baseline). */
+  adaptiveHumanKd: number;
+}
 
 export type RolloutTargetKind = 'none' | 'power_marker' | 'bunker' | 'flag_lane';
 
@@ -41,6 +74,8 @@ export interface BotTacticalSnapshot {
   readonly escortingCarrierId: string | null;
   readonly endgameUrgent?: boolean;
   readonly yieldingFlagToHumanId?: string | null;
+  readonly skillPreset?: BotSkillPreset;
+  readonly effectiveSkillLevel?: number;
 }
 
 export interface StrafeRolloutOutput {
@@ -917,6 +952,35 @@ export function computeHumanAimSpreadInto(
   out.leadJitterScale = Math.min(1.35, distFactor * moveFactor * acquireFactor);
 }
 
+function computeOpenBurstQuota(
+  slot: number,
+  mode: GameMode,
+  markerId: SimPlayer['marker'],
+  targetDistSq: number,
+  targetSpeed2d: number,
+  burstsCompleted: number,
+  ballDelta: number,
+): number {
+  let base: number;
+  if (mode === 'instagib') {
+    base = 3;
+  } else {
+    const prof = MARKER_PROFILES[markerId];
+    const rof = prof?.fireIntervalMs ?? 110;
+    if (rof >= 220) {
+      base = 3; // Pump / slow markers fire disciplined 3-ball bursts
+    } else if (targetDistSq < 280 * 280 || targetSpeed2d < 45) {
+      base = 5 + ((slot + burstsCompleted) & 1); // 5..6 balls
+    } else if (mode === 'elim') {
+      base = 3 + ((slot + burstsCompleted) & 1); // 3..4 balls
+    } else {
+      base = 3 + ((slot + burstsCompleted) % 4); // 3..6 balls
+    }
+  }
+  const adjusted = base + ballDelta;
+  return adjusted < 2 ? 2 : adjusted > 7 ? 7 : adjusted;
+}
+
 /**
  * Computes human-style 3–6 ball open-lane burst cadence with brief `140–240 ms` re-aim breaths
  * so bots fire natural speedball ropes instead of continuous robotic laser beams.
@@ -931,49 +995,225 @@ export function updateOpenBurstCadenceInto(
   targetSpeed2d: number,
   shotsFiredSinceLastTick: number,
   state: OpenBurstState,
+  skillProfile?: Readonly<BotSkillProfile>,
 ): boolean {
-  const computeQuota = (): number => {
-    if (mode === 'instagib') return 3;
-    const prof = MARKER_PROFILES[markerId];
-    const rof = prof?.fireIntervalMs ?? 110;
-    if (rof >= 220) return 3; // Pump / slow markers fire disciplined 3-ball bursts
-    // Standing still or close brawl -> punchier 5-6 ball rope; mid/long moving duel -> 3-5 balls
-    if (targetDistSq < 280 * 280 || targetSpeed2d < 45) {
-      return 5 + ((slot + state.burstsCompleted) & 1); // 5..6 balls
-    }
-    if (mode === 'elim') {
-      return 3 + ((slot + state.burstsCompleted) & 1); // 3..4 balls
-    }
-    return 3 + ((slot + state.burstsCompleted) % 4); // 3..6 balls
-  };
+  const ballDelta = skillProfile ? skillProfile.burstBallDelta : 0;
+  const pauseMult = skillProfile ? skillProfile.burstPauseMult : 1.0;
 
   if (state.pauseUntilMs > 0) {
     if (now < state.pauseUntilMs) {
       return false;
     }
     state.pauseUntilMs = 0;
-    state.shotsRemaining = computeQuota();
+    state.shotsRemaining = computeOpenBurstQuota(
+      slot,
+      mode,
+      markerId,
+      targetDistSq,
+      targetSpeed2d,
+      state.burstsCompleted,
+      ballDelta,
+    );
   }
 
   if (state.shotsRemaining <= 0) {
-    state.shotsRemaining = computeQuota();
+    state.shotsRemaining = computeOpenBurstQuota(
+      slot,
+      mode,
+      markerId,
+      targetDistSq,
+      targetSpeed2d,
+      state.burstsCompleted,
+      ballDelta,
+    );
   }
 
   if (shotsFiredSinceLastTick > 0) {
     state.shotsRemaining = Math.max(0, state.shotsRemaining - shotsFiredSinceLastTick);
     if (state.shotsRemaining <= 0) {
       state.burstsCompleted++;
-      // Natural human breath / re-center window: 140..235 ms
-      const breathMs =
+      // Natural human breath / re-center window: 140..235 ms (scaled smoothly by sv_bot_skill!)
+      const rawBreathMs =
         mode === 'instagib' || mode === 'duel'
           ? 140 + ((slot + state.burstsCompleted) % 3) * 24
           : 160 + ((slot + state.burstsCompleted) % 4) * 24;
+      const breathMs = Math.max(95, Math.round(rawBreathMs * pauseMult));
       state.pauseUntilMs = now + breathMs;
       return false;
     }
   }
 
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 11 Adaptive `sv_bot_skill` (`easy | normal | pro | adaptive`)
+// ---------------------------------------------------------------------------
+
+export function createBotSkillProfile(
+  preset: BotSkillPreset = DEFAULT_BOT_SKILL_PRESET,
+): BotSkillProfile {
+  const out: BotSkillProfile = {
+    preset,
+    skillLevel: 0.5,
+    reactionOffsetMs: 0,
+    spreadMult: 1.0,
+    aimBlendMult: 1.0,
+    turnSpeedMult: 1.0,
+    burstPauseMult: 1.0,
+    burstBallDelta: 0,
+    strafeFlipMult: 1.0,
+    adaptiveHumanSamples: 0,
+    adaptiveHumanKd: 1.0,
+  };
+  populateBotSkillProfileFromLevel(preset, preset === 'easy' ? 0 : preset === 'pro' ? 1 : 0.5, out);
+  return out;
+}
+
+export function normalizeBotSkillPreset(
+  value: unknown,
+  fallback: BotSkillPreset = DEFAULT_BOT_SKILL_PRESET,
+): BotSkillPreset {
+  if (isBotSkillPreset(value)) return value;
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase();
+    if (isBotSkillPreset(v)) return v;
+  }
+  return fallback;
+}
+
+/**
+ * Reads `RoomSettings.botSkill` via `@dp3/sim`'s `getEffectiveBotSkill` (with `sv_bot_skill`
+ * fallback) safely from `MatchWorld.settings` with zero allocations and defaults to `'adaptive'`.
+ */
+export function resolveWorldBotSkillPreset(world: MatchWorld): BotSkillPreset {
+  const s = world.settings as
+    | (typeof world.settings & { sv_bot_skill?: unknown })
+    | undefined;
+  if (!s) return DEFAULT_BOT_SKILL_PRESET;
+  if (isBotSkillPreset(s.botSkill)) return getEffectiveBotSkill(s);
+  if (s.botSkill !== undefined) return normalizeBotSkillPreset(s.botSkill, DEFAULT_BOT_SKILL_PRESET);
+  if (s.sv_bot_skill !== undefined) return normalizeBotSkillPreset(s.sv_bot_skill, DEFAULT_BOT_SKILL_PRESET);
+  return getEffectiveBotSkill(s);
+}
+
+function lerpScalar(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+/**
+ * Maps continuous `skillLevel` in `[0.0 (easy) .. 0.5 (normal) .. 1.0 (pro)]` onto exact
+ * human-paced combat parameters (zero-GC!). `skillLevel === 0.5` is an exact identity match
+ * with Wave 7–10 `normal` tuning.
+ */
+export function populateBotSkillProfileFromLevel(
+  preset: BotSkillPreset,
+  rawSkillLevel: number,
+  out: BotSkillProfile,
+): void {
+  const level = rawSkillLevel < 0 ? 0 : rawSkillLevel > 1 ? 1 : rawSkillLevel;
+  out.preset = preset;
+  out.skillLevel = level;
+
+  if (level <= 0.5) {
+    // Interpolate Easy (0.0) -> Normal (0.5)
+    const t = level * 2;
+    out.reactionOffsetMs = Math.round(lerpScalar(115, 0, t));
+    out.spreadMult = lerpScalar(1.62, 1.0, t);
+    out.aimBlendMult = lerpScalar(0.62, 1.0, t);
+    out.turnSpeedMult = lerpScalar(0.78, 1.0, t);
+    out.burstPauseMult = lerpScalar(1.55, 1.0, t);
+    out.burstBallDelta = level < 0.28 ? -1 : 0;
+    out.strafeFlipMult = lerpScalar(1.35, 1.0, t);
+  } else {
+    // Interpolate Normal (0.5) -> Pro (1.0)
+    const t = (level - 0.5) * 2;
+    out.reactionOffsetMs = Math.round(lerpScalar(0, -25, t));
+    out.spreadMult = lerpScalar(1.0, 0.72, t);
+    out.aimBlendMult = lerpScalar(1.0, 1.28, t);
+    out.turnSpeedMult = lerpScalar(1.0, 1.18, t);
+    out.burstPauseMult = lerpScalar(1.0, 0.76, t);
+    out.burstBallDelta = level > 0.72 ? 1 : 0;
+    out.strafeFlipMult = lerpScalar(1.0, 0.84, t);
+  }
+}
+
+/**
+ * Evaluates the target `BotSkillProfile` for `world` & `players` (zero-GC!).
+ *
+ * - `'easy'` -> `skillLevel = 0.0`
+ * - `'normal'` -> `skillLevel = 0.5`
+ * - `'pro'` -> `skillLevel = 1.0`
+ * - `'adaptive'` -> uses a Bayesian-smoothed live human performance ratio (`(kills + 0.75*caps + 2) / (deaths + 2)`)
+ *   centered at `1.0 -> 0.50 (normal)` so brand-new `0-0` lobbies start fair, struggling guests ease
+ *   toward `easy`, and dominating DP2 veterans ramp smoothly up toward `pro`!
+ *
+ * When `previousAdaptiveLevel` and `dtSec > 0` are supplied in `'adaptive'` mode, slews
+ * `skillLevel` gently (`<= 0.18 / sec`) so bots never snap difficulty abruptly mid-gunfight.
+ */
+export function evaluateBotSkillProfileInto(
+  world: MatchWorld,
+  players: readonly SimPlayer[],
+  out: BotSkillProfile,
+  previousAdaptiveLevel?: number,
+  dtSec = 0,
+): number {
+  const preset = resolveWorldBotSkillPreset(world);
+  out.adaptiveHumanSamples = 0;
+  out.adaptiveHumanKd = 1.0;
+
+  let targetLevel = 0.5;
+  if (preset === 'easy') {
+    targetLevel = 0.0;
+  } else if (preset === 'normal') {
+    targetLevel = 0.5;
+  } else if (preset === 'pro') {
+    targetLevel = 1.0;
+  } else {
+    // Adaptive: pace gently against live non-spectator human performance
+    let humans = 0;
+    let kills = 0;
+    let deaths = 0;
+    let captures = 0;
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (p.isBot || p.isSpectator) continue;
+      humans++;
+      kills += p.kills > 0 ? p.kills : 0;
+      deaths += p.deaths > 0 ? p.deaths : 0;
+      captures += p.captures > 0 ? p.captures : 0;
+    }
+    out.adaptiveHumanSamples = humans;
+    if (humans === 0) {
+      targetLevel = 0.5;
+      out.adaptiveHumanKd = 1.0;
+    } else {
+      // Bayesian prior (+2/+2) prevents wild swings on kill #1 and centers 0-0 / 5-5 exactly at 0.50!
+      const smoothedKd = (kills + captures * 0.75 + 2.0) / (deaths + 2.0);
+      out.adaptiveHumanKd = smoothedKd;
+      if (smoothedKd <= 1.0) {
+        const u = (smoothedKd - 0.25) / 0.75;
+        targetLevel = 0.5 * (u < 0 ? 0 : u > 1 ? 1 : u);
+      } else {
+        const u = (smoothedKd - 1.0) / 1.8;
+        targetLevel = 0.5 + 0.5 * (u < 0 ? 0 : u > 1 ? 1 : u);
+      }
+    }
+
+    if (
+      typeof previousAdaptiveLevel === 'number' &&
+      Number.isFinite(previousAdaptiveLevel) &&
+      dtSec > 0
+    ) {
+      const maxStep = 0.18 * (dtSec > 0.25 ? 0.25 : dtSec);
+      const delta = targetLevel - previousAdaptiveLevel;
+      if (delta > maxStep) targetLevel = previousAdaptiveLevel + maxStep;
+      else if (delta < -maxStep) targetLevel = previousAdaptiveLevel - maxStep;
+    }
+  }
+
+  populateBotSkillProfileFromLevel(preset, targetLevel, out);
+  return out.skillLevel;
 }
 
 /**
