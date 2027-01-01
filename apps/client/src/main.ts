@@ -61,6 +61,9 @@ import {
   type PaintballStepParams,
 } from '@dp3/sim';
 import { FootstepSurface, SoundEngine } from './audio/soundEngine.js';
+import { MedalAnnouncer } from './audio/medalAnnouncer.js';
+import { MedalBook } from './core/medalBook.js';
+import { MedalCase } from './ui/medalCase.js';
 import { TeamVoice } from './ui/teamVoice.js';
 import {
   MapSoundscapeController,
@@ -225,6 +228,7 @@ import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
 import { displayRoomName, feedPlayerName, HUD_TEAM_COLORS, updateText } from './ui/hud/presentation.js';
 import { mountDiscordIdentity } from './ui/discordIdentity.js';
 import { formatMapLabel } from './mapLabel.js';
+import './ui/medals.css';
 import { mapThumbnail, mountArenaPicker } from './ui/mapThumbnail.js';
 
 interface ReactiveFlagUserData {
@@ -437,6 +441,12 @@ class Dp3WebApp {
   private readonly pointerLockGuard = new PointerLockGuard({ autoRetryOnCooldownEnd: true });
   private readonly pickupDiffTracker = new PickupDiffTracker();
   private readonly combatFeedbackHud = new CombatFeedbackHudController();
+  private readonly medalBook = new MedalBook();
+  private readonly medalAnnouncer = new MedalAnnouncer(
+    this.medalBook, () => this.sound.getAnnouncerOutput(),
+    () => document.hidden || this.voice.speaking || this.isDemoReplaying() || !this.lobbyEl.classList.contains('hidden'),
+  );
+  private readonly medalCase: MedalCase;
   private lastVisorSplashPerfMs = 0;
   private readonly cameraJuice = new CameraJuiceController({
     feelMode: this.settings.cameraFeel,
@@ -944,6 +954,7 @@ class Dp3WebApp {
     this.fpRig.setHandMode(normalizeHandMode(this.settings.hand));
     this.combatFeedback.mount(this.hudEl, this.hitmarkerEl);
     this.combatFeedbackHud.mount(document.body);
+    this.medalCase = new MedalCase(this.medalBook, this.medalAnnouncer, () => this.sound.unlock());
     this.objectiveHud.mount(this.hudEl);
     this.captureStudio.mount(document.body);
     this.dp2Hud.mount(this.hudEl);
@@ -1595,6 +1606,7 @@ class Dp3WebApp {
           this.prevLocalAirVz = 0;
           this.inputState.resetAll();
           this.pickupDiffTracker.reset();
+          this.medalCase.reset();
           this.combatFeedbackHud.clear();
           this.localSmokeEstimate = msg.settings?.smokeGrenadesEnabled === false ? 0 : 1;
           this.lastChaseTargetId = null;
@@ -1727,7 +1739,7 @@ class Dp3WebApp {
       },
     });
     this.voice = new TeamVoice(this.settings, this.net, () => this.sound.getVoiceOutput(),
-      message => this.showStudioToast(message, 3500));
+      message => this.showStudioToast(message, 3500), () => this.medalAnnouncer.stop());
   }
 
   private parseInviteParams(): void {
@@ -1896,6 +1908,7 @@ class Dp3WebApp {
     this.gamemodeHud.destroy();
     this.controlsPanel.dispose();
     this.combatFeedbackHud.dispose();
+    this.medalCase.reset();
     this.pointerLockGuard.dispose();
     this.matchHeatmapBrowser?.destroy();
     this.intermissionHeatmap?.destroy();
@@ -2039,6 +2052,7 @@ class Dp3WebApp {
               this.engine.clearIntermissionCamera();
               this.dp2Hud.setReplayBarActive(true);
               this.pickupDiffTracker.reset();
+              this.medalCase.reset();
               this.combatFeedbackHud.clear();
               this.activeReplayTitle = formatDemoDisplayTitle(
                 header.sourceFilename || header.mapName || 'Classic Demo',
@@ -2390,6 +2404,7 @@ class Dp3WebApp {
     this.visor.clear();
     this.combatFeedback.clearAll();
     this.pickupDiffTracker.reset();
+    this.medalCase.reset();
     this.combatFeedbackHud.clear();
     this.cameraJuice.resetSprings();
     this.prevProjIds.clear();
@@ -2488,6 +2503,7 @@ class Dp3WebApp {
     this.vfx.clearSplats();
     this.vfx.updateSmokeClouds(undefined, 0, this.engine.camera.position);
     this.pickupDiffTracker.reset();
+    this.medalCase.reset();
     this.combatFeedbackHud.clear();
     this.dp2Hud.reset();
     this.clearPracticeQueryFromUrl();
@@ -4808,6 +4824,7 @@ class Dp3WebApp {
     const intermissionActive = Boolean(this.joinedRoomId && snap?.matchOver && vote?.kind === 'intermission');
     if (intermissionActive && !this.wasIntermissionVoteActive) {
       this.wasIntermissionVoteActive = true;
+      this.medalCase.showResult();
       this.localVoteChoice = null;
       this.sendNeutralSuspendInput();
       this.chatHud.closeInput();
@@ -4831,6 +4848,7 @@ class Dp3WebApp {
       }
     } else if (!intermissionActive && this.wasIntermissionVoteActive) {
       this.wasIntermissionVoteActive = false;
+      this.medalCase.reset();
       this.suppressLobbyOnPointerUnlock = false;
       this.localVoteChoice = null;
       this.intermissionHeatmapFetchedKey = '';
@@ -5709,7 +5727,9 @@ class Dp3WebApp {
   private triggerHitMarker(nowPerfMs = performance.now(), isElimination = true): void {
     this.lastHitConfirmPerfMs = nowPerfMs;
     const teamColor = this.fpTeamColor ?? 'blue';
-    this.combatFeedback.recordTag(teamColor, isElimination, nowPerfMs);
+    // The field-medal slot owns chains. Preserve the immediate marker and
+    // paint flash without a second, client-clock counter under the score.
+    this.combatFeedback.recordTag(teamColor, isElimination, nowPerfMs, false);
     this.sound.playHitConfirm(true);
   }
 
@@ -6125,6 +6145,16 @@ class Dp3WebApp {
   }
 
   private processSnapshotFeedback(snap: WorldSnapshot, localId: string | null, nowPerfMs: number): void {
+    if (snap.medals && this.medalBook.mode !== 'off' && this.medalBook.volume) {
+      void this.medalAnnouncer.prepare();
+    }
+    const play = this.medalBook.observe(snap, localId, this.practiceActive);
+    if (play) {
+      this.medalCase.updateCount();
+      // The vote metadata can open the recap before the matching binary frame.
+      if (snap.matchOver && this.wasIntermissionVoteActive) this.medalCase.showResult();
+      if (this.combatFeedbackHud.pushMedal(play, nowPerfMs)) this.medalAnnouncer.call(play, nowPerfMs);
+    }
     this.pickupDiffTracker.diff(snap, localId, (ev: Readonly<PickupDiffEvent>) => {
       if (ev.category === 'pickup') {
         const label =

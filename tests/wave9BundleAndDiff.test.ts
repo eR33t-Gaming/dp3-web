@@ -314,9 +314,10 @@ describe('Wave 9 Lane 1: PickupDiffTracker (apps/client/src/core/pickupDiffTrack
     ]);
   });
 
-  it('detects all 6 combat micro-medals with strict deduplication, 1-ball shot guard, and 4500ms multi-tag expiry', () => {
+  it('supports the 6 legacy combat micro-medals with strict deduplication, 1-ball shot guard, and 4500ms multi-tag expiry', () => {
     const tracker = new PickupDiffTracker();
     const s0 = createBaseWorldSnapshot({ serverTimeMs: 10_000 });
+    delete s0.medals; // Older servers have no award feed, so derive the six original callouts.
     tracker.step(s0, 'p_local');
 
     // 1. HEADSHOT + ONE-BALL on a 1-shot kill (self-splat ignored, duplicate splat.id ignored)
@@ -615,6 +616,17 @@ describe('Wave 9 Lane 2: Vite Bundle Architecture & Code-Splitting Invariants', 
     expect(indexBytes + fs.statSync(path.join(assetsDir, gameChunks[0])).size).toBeLessThan(400 * 1024);
     expect(assetFiles.filter(f => /^career-.*\.js$/.test(f))).toHaveLength(1);
     expect(html).not.toMatch(/rel="modulepreload"[^>]*(?:main-|dp3-|vendor-three-|career-)/);
+
+    // A Discord visitor can listen without booting gameplay, rendering or networking.
+    const preview = fs.readFileSync(path.join(CLIENT_DIST_DIR, 'medals', 'index.html'), 'utf8');
+    expect(preview).toContain('id="medal-case"');
+    expect(preview).toContain('https://play.er33t.com/medals/mega.jpg');
+    expect(preview).toMatch(/src="\/assets\/medals-[^"]+\.js"/);
+    expect(preview).toMatch(/href="\/assets\/field-medals-[^"]+\.js"/);
+    expect(preview).not.toMatch(/(?:vendor-three-|dp3-sim-|dp3-ui-|dp3-render-|dp3-models-)/);
+    expect(preview).not.toMatch(/<script(?![^>]*\bsrc=)/);
+    expect(assetFiles.filter(f => /^arena-calls-.*\.mp3$/.test(f))).toHaveLength(1);
+    expect(html).not.toContain('/medals/mega.jpg');
 
     // 3. All 4 optional lazy chunks emitted AND ZERO of them modulepreloaded in dist/index.html!
     for (const lazyName of ['replay', 'practice', 'armoryBench', 'matchHeatmapCard']) {

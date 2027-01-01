@@ -3,12 +3,15 @@
  *
  * - 100% XSS-safe DOM (`document.createElement` + `textContent` ONLY; zero raw HTML sinks).
  * - Zero GPU blur filters; auto-hidden in `body.hud-clean-mode` (and pickups hidden on mobile).
- * - Zero DOM writes when idle: preallocated fixed slots updated strictly on state transitions.
+ * - Zero DOM writes when idle. A medal adds one SVG to the event slot.
  * - Renders:
  *   1. Bottom-center subtle pickup toast (max 2 stacked lines, 1.8s lifetime, smooth fade).
- *   2. Upper-center crisp combat callout badge (`HEADSHOT`, `ONE-BALL`, `FLAG SAVE`,
- *      `DOUBLE TAG`, `TRIPLE TAG` — single non-spamming slot, 1.3s lifetime).
+ *   2. One field medal below speed, or a legacy event for older servers.
  */
+
+import { MEDALS, type MedalId } from '@dp3/sim/medals';
+import type { EarnedPlay } from '../core/medalBook.js';
+import { medalArt, medalColor } from './medalArt.js';
 
 export const COMBAT_FEEDBACK_HUD_STYLE_ID = 'dp3-combat-feedback-hud-styles';
 export const COMBAT_FEEDBACK_HUD_ROOT_ID = 'dp3-combat-feedback-hud';
@@ -68,6 +71,7 @@ interface InternalPickup {
 
 interface InternalEvent {
   id: number;
+  medal?: MedalId;
   title: string;
   subtitle: string;
   accentHex: string;
@@ -377,12 +381,22 @@ export class CombatFeedbackHudController {
     return true;
   }
 
-  /** Pushes an upper-center crisp esports combat callout (replaces active slot, 1.3s). */
+  pushMedal(play: EarnedPlay, now: number): boolean {
+    const prev = this.activeEvent;
+    const def = MEDALS[play.medal];
+    // Never let a mask hit hide a more important play while it is landing.
+    if (prev?.medal && now - prev.createdAtMs < 1000 &&
+        MEDALS[prev.medal].priority > def.priority) return false;
+    return this.pushEvent(def.name, play.detail, medalColor(play.medal), now, play.medal);
+  }
+
+  /** A single slot for legacy calls and the authoritative field medals. */
   pushEvent(
     title: string,
     subtitle?: string,
     accentHex?: string,
     nowPerfMs?: number,
+    medal?: MedalId,
   ): boolean {
     if (this.disposed) return false;
     const cleanTitle = sanitizeText(title, 36);
@@ -394,14 +408,24 @@ export class CombatFeedbackHudController {
 
     this.activeEvent = {
       id: this.nextId++,
+      medal,
       title: cleanTitle,
       subtitle: cleanSub,
       accentHex: accent,
       createdAtMs: now,
-      expiresAtMs: now + this.eventDurationMs,
+      expiresAtMs: now + (medal && MEDALS[medal].priority >= 40 ? 2000 : this.eventDurationMs),
       fading: false,
     };
 
+    const badge = this.eventBadgeEl;
+    if (badge && this.doc) {
+      badge.querySelector?.('.field-medal')?.remove();
+      badge.classList.toggle('is-medal', !!medal);
+      if (medal) {
+        badge.style.setProperty('--paint', accent);
+        badge.prepend(medalArt(medal, this.doc));
+      }
+    }
     this.dirty = true;
     this.flushDom();
     return true;

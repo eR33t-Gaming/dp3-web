@@ -13,6 +13,7 @@ import {
 } from '@dp3/bsp';
 import type { PlatSnapshot, SplatSurface } from './mapDynamics.js';
 import type { BarrelId, MarkerId } from './markers.js';
+import type { MedalEvent } from './medals.js';
 import type { BotSkillPreset, RoomSettings } from './presets.js';
 
 export { DEFAULT_TEAM_COLORS, getTeamColor, isTeamId };
@@ -490,6 +491,8 @@ export interface WorldSnapshot {
   matchOver?: boolean;
   voteState?: MapVoteState | null;
   kills: KillFeedEvent[];
+  /** Omitted by legacy servers. Present, even when empty, for authoritative medals. */
+  medals?: MedalEvent[];
   announcements: AnnouncementEvent[];
   rooms: RoomSummary[];
   pickupMask?: number[];
@@ -612,6 +615,7 @@ export type ServerMessage =
       breakableIds?: string[];
       roster: RosterMetaItem[];
       kills: KillFeedEvent[];
+      medals?: MedalEvent[];
       announcements: AnnouncementEvent[];
       rooms: RoomSummary[];
       pickupMask?: number[];

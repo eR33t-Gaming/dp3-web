@@ -259,6 +259,7 @@ export class GameRoom {
       teamColors: this.world.teamColors,
       mapBounds: this.world.map.bounds,
       startedAtMs: safeStartedAtMs,
+      worldStartMs: this.world.serverTimeMs,
       scoreLimit: getEffectiveScoreLimit(this.world.mode, this.world.settings),
     });
     this.analyticsFinalizedForMatch = false;

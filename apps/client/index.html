@@ -236,6 +236,7 @@
           </div>
           <div id="vote-countdown" class="vote-countdown">Next Map in 15s</div>
         </div>
+        <button id="match-medals" class="match-medals" type="button" hidden aria-haspopup="dialog"></button>
         <div id="postmatch-boxscore" class="postmatch-boxscore hidden"></div>
         <div id="postmatch-heatmap-mount" class="postmatch-heatmap-mount hidden"></div>
         <div id="vote-candidates" class="vote-candidates"></div>
@@ -252,6 +253,10 @@
       <div class="lobby-card">
         <div class="lobby-header">
           <div class="studio-mark"><img src="/er33t.svg" alt="" width="32" height="32" /> eR33t Gaming</div>
+          <button id="medal-case-open" type="button" aria-haspopup="dialog">
+            Medals <span id="medal-total"></span>
+            <span id="medal-focus" hidden></span>
+          </button>
           <div class="lobby-brand">
             <h1>DP3: <span class="accent">Repainted</span></h1>
             <p class="subtitle">
@@ -265,6 +270,7 @@
                 Resume Match
               </button>
               <div class="pause-jump-links">
+                <button type="button" id="pause-medals" class="btn-ghost" aria-haspopup="dialog">Medals</button>
                 <button type="button" class="btn-ghost" data-jump-tab="maps">Maps &amp; Match</button>
                 <button type="button" class="btn-ghost" data-jump-tab="replays">Replays</button>
                 <button
@@ -842,6 +848,49 @@
         <span id="lobby-cam-label">Arena Overview</span>
       </div>
     </div>
+
+    <dialog id="medal-case" aria-labelledby="medal-title">
+      <header>
+        <h2 id="medal-title">Field Medals</h2>
+        <span id="case-score"></span>
+        <span id="case-best"></span>
+        <button type="button" id="case-close" aria-label="Close medals" autofocus>×</button>
+      </header>
+      <div class="case-body">
+        <section class="case-collection" aria-label="Medal collection">
+          <div id="case-filters" role="group" aria-label="Filter medals"></div>
+          <div id="case-grid" role="group" aria-label="Inspect a medal"></div>
+          <p class="case-note">Only the highest medal in each rapid chain counts. Highlights keeps Double Kill silent. Your multiplayer collection stays in this browser.</p>
+        </section>
+        <section id="case-detail" aria-label="Selected medal">
+          <div id="case-art"></div>
+          <div class="case-description" aria-live="polite">
+            <div id="case-state"></div>
+            <h3 id="case-name"></h3>
+            <p id="case-rule"></p>
+          </div>
+          <div class="case-actions">
+            <button type="button" id="case-listen">
+              <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M3 1 15 8 3 15Z"/></svg>
+              Hear call
+            </button>
+            <button type="button" id="case-target" aria-pressed="false">Track</button>
+          </div>
+          <span id="case-error" role="status" hidden></span>
+        </section>
+      </div>
+      <footer>
+        <label for="case-mode">Announcer</label>
+        <select id="case-mode">
+          <option value="highlights">Highlights</option>
+          <option value="all">All medals</option>
+          <option value="off">Off</option>
+        </select>
+        <label for="case-volume">Volume</label>
+        <input id="case-volume" type="range" min="0" max="100" step="5" />
+        <output id="case-level" for="case-volume"></output>
+      </footer>
+    </dialog>
 
     <!-- Full-Screen 3D WebGPU Armory Gun Bench Studio Overlay -->
     <div id="armory-bench-root" class="armory-bench-root hidden" role="dialog" aria-label="3D Armory Gun Bench"></div>

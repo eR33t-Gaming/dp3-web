@@ -1,6 +1,17 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 
 const SERVER_TARGET = process.env.DP3_SERVER_URL ?? 'http://127.0.0.1:27950';
+
+// The public listening page shares the real case, call bank and HUD. Keep
+// these leaf modules independent of the renderer and the game simulation.
+const MEDAL_MODULES = new Set([
+  '/src/audio/medalAnnouncer.ts',
+  '/src/core/medalBook.ts',
+  '/src/ui/medalArt.ts',
+  '/src/ui/medalCase.ts',
+  '/src/ui/combatFeedbackHud.ts',
+]);
 
 const STATIC_REPLAY_MODULES = new Set([
   '/src/replay/demoFormat.ts',
@@ -76,6 +87,10 @@ export function resolveManualChunk(id: string): string | undefined {
     return 'vendor-three';
   }
 
+  if (clean.endsWith('/packages/sim/src/medals.ts') || MEDAL_MODULES.has(extractClientSrcSuffix(clean) ?? '')) {
+    return 'field-medals';
+  }
+
   // Shared acyclic monorepo packages (dp3-sim -> dp3-bsp)
   if (clean.includes('/packages/bsp/')) {
     return 'dp3-bsp';
@@ -139,6 +154,16 @@ export function resolveManualChunk(id: string): string | undefined {
 }
 
 export default defineConfig({
+  plugins: [{
+    name: 'dp3-medal-case',
+    transformIndexHtml(html) {
+      if (!html.includes('<!-- MEDAL_CASE -->')) return;
+      const lobby = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+      const dialog = lobby.match(/<dialog id="medal-case"[\s\S]*?<\/dialog>/)?.[0];
+      if (!dialog) throw new Error('Missing medal case in game lobby');
+      return html.replace('<!-- MEDAL_CASE -->', dialog);
+    },
+  }],
   server: {
     host: '127.0.0.1',
     port: 5173,
@@ -162,6 +187,7 @@ export default defineConfig({
     sourcemap: true,
     chunkSizeWarningLimit: 900,
     rollupOptions: {
+      input: { index: 'index.html', medals: 'medals/index.html' },
       output: {
         manualChunks(id) {
           return resolveManualChunk(id);

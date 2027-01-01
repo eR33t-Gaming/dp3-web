@@ -105,6 +105,18 @@ Hold **V** to talk. Allow microphone access when prompted and look for **TEAM ·
 
 Use HTTPS or localhost with a browser that supports microphone input and AudioWorklet. See [deployment checks](deploy/DEPLOY-PLAY-ER33T.md) for the microphone policy.
 
+### Field Medals
+
+[Listen to all 14 calls](https://play.er33t.com/medals/) in a sample case without joining a game. A direct link like [Perfect](https://play.er33t.com/medals/#perfect) starts on that medal. Audio waits for a tap and the sample leaves your real case untouched.
+
+Open **Medals** in the lobby or pause menu. Pick a badge to see its rule, hear its call or track it for your next game. The medal row on the match results opens the same case.
+
+- Tag different opponents in one life with at most two seconds between tags. Two earn **Double Kill**, three **Triple Kill**, four **Overkill** and five or more **Mega Kill**. Only the highest tier counts. A repeat opponent cannot extend a chain. Streaks reward 8, 15 and 25 tags in one life with **Killing Spree**, **Rampage** and **Unstoppable**.
+- **Perfect** takes three different eliminations with your first three balls. **Marksman** requires a mask hit from at least 1,280 map units away. Earn **Reversal** by hitting your attacker’s mask with your last ball at least 0.15 seconds after they tag you. **Shutdown** ends a streak of eight or more.
+- Stop the carrier of your flag or the neutral flag and recover that drop yourself within two seconds for **Interception**. Tag two different defenders while carrying the flag and capture it on that run for **Breakthrough**. Win a wipe as the last teammate alive with at least two solo tags for **Last Stand**.
+- **Highlights** keeps doubles silent and leaves nine seconds between calls unless you earn a higher exceptional medal. **All medals** includes doubles. **Off** silences match calls. Preview any medal in the case. Team voice takes priority.
+- The server awards medals without changing the score. Multiplayer counts, best chain and the tracked goal stay in this browser. Solo practice, warmups, watching and replays don't add to the collection.
+
 ---
 
 ## Monorepo Architecture

@@ -600,6 +600,7 @@ export class Dp3NetClient {
           this.decodeCtx.scrim = msg.scrim ? { ...msg.scrim, readyPlayerIds: [...msg.scrim.readyPlayerIds] } : undefined;
           this.pooledSnap.activeTeamCount = 2;
           this.pooledSnap.matchOver = false;
+          this.pooledSnap.medals = undefined;
           this.pooledSnap.voteState = null;
           this.pooledSnap.mvpId = null;
           this.pooledSnap.scrim = this.decodeCtx.scrim;
@@ -655,6 +656,7 @@ export class Dp3NetClient {
           this.pooledSnap.mvpId = msg.mvpId ?? null;
           this.pooledSnap.scrim = this.decodeCtx.scrim;
           this.pooledSnap.kills = msg.kills;
+          this.pooledSnap.medals = msg.medals;
           this.pooledSnap.announcements = msg.announcements;
           this.pooledSnap.rooms = msg.rooms;
           this.pooledSnap.pickupMask = msg.pickupMask;

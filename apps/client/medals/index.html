@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="Hear all 14 DP3 announcer calls. Pick a medal, learn how to earn it and see it on Blitz."
+    />
+    <link rel="canonical" href="https://play.er33t.com/medals/" />
+    <meta property="og:site_name" content="eR33t Gaming" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="DP3 Repainted · Field Medals" />
+    <meta
+      property="og:description"
+      content="Hear all 14 announcer calls. Pick a medal, learn how to earn it and see it on Blitz."
+    />
+    <meta property="og:url" content="https://play.er33t.com/medals/" />
+    <meta property="og:image" content="https://play.er33t.com/medals/mega.jpg" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="720" />
+    <meta property="og:image:alt" content="The Mega Kill medal after a five-tag run on Blitz." />
+    <title>DP3 Repainted • Field Medals | eR33t Gaming</title>
+    <link rel="icon" href="/er33t.svg" />
+  </head>
+  <body>
+    <header id="mast">
+      <a class="brand" href="/" aria-label="Play DP3 Repainted" title="Play DP3 Repainted"
+        ><img src="/er33t.svg" alt="" width="31" height="31" /> eR33t Gaming</a
+      >
+      <span class="eyebrow">DP3 &nbsp; / &nbsp; Repainted</span>
+      <button id="medal-case-open" type="button" aria-haspopup="dialog">
+        Match case <span id="medal-total"></span><span id="medal-focus" hidden></span>
+      </button>
+    </header>
+    <main>
+      <section id="top">
+        <h1>Field <em>Medals</em></h1>
+        <div id="categories" role="group" aria-label="Medal families"></div>
+      </section>
+      <section id="stage" aria-label="Medal preview">
+        <div id="field">
+          <img src="/src/medalPreview/blitz.jpg" alt="Blitz at dusk, from the red team's corner" /><img
+            hidden
+            data-still="mega"
+            src="/medals/mega.jpg"
+            alt="A single Mega Kill call on the Blitz HUD after a five-tag run"
+          /><img
+            hidden
+            data-still="interception"
+            src="/src/medalPreview/interception.jpg"
+            alt="Interception on the Blitz HUD after taking back the flag"
+          />
+        </div>
+        <div id="detail">
+          <div id="hero-art"></div>
+          <div>
+            <div id="context"></div>
+            <h2 id="title"></h2>
+            <p id="rule"></p>
+            <div id="policy"></div>
+          </div>
+          <div id="actions">
+            <button id="run">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path class="play-icon" d="M4 2 18 10 4 18Z" />
+                <path class="stop-icon" d="M3 3H17V17H3Z" /></svg
+              ><span id="runLabel">Play all 14</span>
+            </button>
+            <button id="listen">
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M1 7H5L10 3V17L5 13H1Z" />
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  d="M13 7Q16 10 13 13M16 4Q22 10 16 16"
+                /></svg
+              >Hear call
+            </button>
+          </div>
+        </div>
+      </section>
+      <div id="progress"></div>
+      <div id="bank" role="group" aria-label="Hear individual medals"></div>
+      <div id="foot">
+        <button id="group" aria-pressed="false">Play chain</button>
+        <p id="status" role="status">Blitz at dusk · Pick a medal to hear the call.</p>
+        <label
+          >Volume <input id="gain" type="range" min="0" max="100" step="5" value="60" /><output
+            for="gain"
+            id="level"
+            >60%</output
+          ></label
+        >
+      </div>
+      <section id="sample" aria-label="Sample from a controlled local Blitz match">
+        <div class="eyebrow"><b>AlexAI</b> Sample Blitz recap</div>
+        <button type="button" data-example="mega" aria-label="Hear Mega Kill in the sample recap">
+          <span aria-hidden="true">▶</span
+          ><span><strong>Mega Kill</strong>Blitz chained 5 tags · Autococker</span>
+        </button>
+        <button type="button" data-example="interception" aria-label="Hear Interception in the sample recap">
+          <span aria-hidden="true">▶</span
+          ><span
+            ><strong>Interception</strong>Blitz stopped the carrier and recovered the flag within 2s</span
+          >
+        </button>
+      </section>
+    </main>
+    <div hidden><button id="pause-medals"></button><button id="match-medals" hidden></button></div>
+    <!-- MEDAL_CASE -->
+    <script type="module" src="/src/medalPreview/main.ts"></script>
+  </body>
+</html>

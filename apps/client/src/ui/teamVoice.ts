@@ -23,6 +23,7 @@ export class TeamVoice {
     private readonly net: Dp3NetClient,
     master: () => GainNode | undefined,
     private readonly notify: (message: string) => void,
+    private readonly onTalkStart?: () => void,
   ) {
     this.playback = new VoicePlayback(master, () => this.renderLive());
     this.mic = new PushToTalk(
@@ -144,11 +145,16 @@ export class TeamVoice {
     }
   }
 
+  get speaking(): boolean {
+    return !this.live.classList.contains('hidden');
+  }
+
   private renderLive(): void {
     const labels: string[] = [];
     if (this.micState === 'requesting') labels.push('Connecting mic…');
     if (this.micState === 'live') labels.push('You');
     for (const id of this.playback.active) labels.push(this.names.get(id) ?? 'Teammate');
+    if (labels.length && !this.speaking) this.onTalkStart?.();
     this.live.classList.toggle('hidden', !labels.length);
     this.live.classList.toggle('transmitting', this.micState === 'live');
     this.live.textContent = labels.length ? 'TEAM  ·  ' + labels.join('  +  ') : '';

@@ -103,6 +103,11 @@ export class SoundEngine {
     return this.running?.mixer.master;
   }
 
+  /** A settings preview may start while unlock() is resuming the context. */
+  getAnnouncerOutput(): GainNode | undefined {
+    return this.audio?.mixer.master;
+  }
+
   /**
    * Syncs Web Audio 3D listener pose to the player's camera in Three.js meters.
    * Safe to call every frame at 180Hz-360Hz (zero heap allocations, dirty-checked).

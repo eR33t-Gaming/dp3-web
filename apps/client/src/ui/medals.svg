@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 112">
+  <!-- Each award layers a family chassis and an insignia. Enamel inherits
+       the award color, including in external SVG use elements in the HUD. -->
+  <defs>
+    <linearGradient id="med-rim" x1="0" y1="0" x2=".28" y2="1">
+      <stop stop-color="#e8f6ff"/><stop offset=".25" stop-color="#718ca3"/>
+      <stop offset=".45" stop-color="#edf8ff"/><stop offset=".5" stop-color="#a8bfd3"/>
+      <stop offset=".505" stop-color="#4d657c"/><stop offset=".85" stop-color="#223748"/><stop offset="1" stop-color="#9fb7c9"/>
+    </linearGradient>
+    <linearGradient id="med-light" x1="0" y1="0" x2=".18" y2="1">
+      <stop stop-color="#fff"/><stop offset=".5" stop-color="#f6faff"/>
+      <stop offset=".51" stop-color="#a0bdd9"/><stop offset=".88" stop-color="#c6e4f7"/><stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <linearGradient id="med-glaze" x1=".2" y1="0" x2=".48" y2="1">
+      <stop stop-color="#fff" stop-opacity=".62"/><stop offset=".24" stop-color="#fff" stop-opacity=".07"/>
+      <stop offset=".49" stop-color="#003167" stop-opacity=".2"/><stop offset=".5" stop-color="#040b2c" stop-opacity=".61"/>
+      <stop offset=".84" stop-color="#020a23" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity=".23"/>
+    </linearGradient>
+    <radialGradient id="med-inset" cx=".4" cy=".16" r=".82">
+      <stop stop-color="#233d58"/><stop offset=".72" stop-color="#0a192a"/><stop offset="1" stop-color="#040911"/>
+    </radialGradient>
+
+    <path id="med-wings" d="M32 37 2 25 8 43 32 56ZM88 37 118 25 112 43 88 56Z"/>
+    <path id="med-star" d="m60 26 8 19 22 2-17 14 5 22-18-12-18 12 5-22-17-14 22-2Z"/>
+    <path id="med-shield" d="m60 4 43 16-6 52-13 19-24 17-24-17-13-19-6-52Z"/>
+    <path id="med-hex" d="M45 14H75L99 36V74L75 96H45L21 74V36Z"/>
+    <path id="med-plate" d="M60 5 74 24 99 17 92 43 114 56 92 69 99 95 74 88 60 107 46 88 21 95 28 69 6 56 28 43 21 17 46 24Z"/>
+    <g id="med-collar">
+      <circle cx="60" cy="56" r="38" fill="#060f1a" stroke="#060f1a" stroke-width="3"/>
+      <circle cx="60" cy="56" r="37" fill="currentColor"/>
+      <circle cx="60" cy="56" r="37" fill="url(#med-glaze)"/>
+      <circle cx="60" cy="56" r="31.5" fill="url(#med-inset)" stroke="#061021" stroke-width="2.5"/>
+      <circle cx="60" cy="56" r="29.5" stroke="currentColor" fill="none" opacity=".55"/>
+      <path d="m43 26 4-2m4-1 4-1m10 0 4 1m4 1 4 2M43 86l4 2m4 1 4 1m10 0 4-1m4-1 4-2" stroke="#061322" stroke-width="3"/>
+    </g>
+    <g id="med-fins" fill="currentColor" stroke="#061424" stroke-width="2" stroke-linejoin="round">
+      <path d="m23 50-16-7 5 13 11 6zm74 0 16-7-5 13-11 6Z"/>
+      <path d="m23 63-11-5 5 12 7 4zm74 0 11-5-5 12-7 4Z"/>
+    </g>
+    <g id="med-crown">
+      <path d="M36 29 32 9 49 18 60 2 71 18 88 9 84 29 60 19Z" fill="currentColor" stroke="#0c1823" stroke-width="2.5"/>
+      <path d="M36 29 32 9 49 18 60 2 71 18 88 9 84 29 60 19Z" fill="url(#med-glaze)"/>
+      <path d="m60 9 4 6-4 3-4-3Z" fill="#fff"/>
+    </g>
+  </defs>
+
+  <g id="chain">
+    <use href="#med-wings" stroke="#061321" stroke-linejoin="round" stroke-width="4" fill="currentColor"/>
+    <use href="#med-wings" fill="url(#med-glaze)"/>
+    <path d="M46 87v10l14 11 14-11V87" fill="currentColor" stroke="#071829" stroke-width="3"/>
+    <use href="#med-hex" fill="url(#med-rim)" stroke="#081423" stroke-width="3"/>
+    <use href="#med-collar"/>
+    <path d="M24 40v30m72 0V40M49 94h22" fill="none" stroke="#dcecff" opacity=".56"/>
+    <path d="m55 15 5 5 5-5" fill="#0d1b29"/>
+  </g>
+  <g id="double">
+    <path d="M43 48v-6l8-8h19l8 8v12L55 68h23v10H42V62l24-14v-4H54v4Z" fill="url(#med-light)"/>
+  </g>
+  <g id="triple">
+    <path d="M23 51 8 45l6 13 9 5m74-12 15-6-6 13-9 5" fill="url(#med-rim)" stroke="#061422" stroke-width="2"/>
+    <path d="M43 34h27l8 8v9l-5 5 5 5v9l-8 8H43V68h22v-7H52V51h13v-7H43Z" fill="url(#med-light)"/>
+  </g>
+  <g id="overkill">
+    <use href="#med-fins"/>
+    <path d="M59 33H47L38 58v9h24v11h12V67h6V57h-6V39H62v18H50Z" fill="url(#med-light)"/>
+    <path d="m39 22-7-14 17 7m32 7 7-14-17 7" fill="currentColor" stroke="#071523" stroke-width="2"/>
+  </g>
+  <g id="mega">
+    <use href="#med-fins"/><use href="#med-crown"/>
+    <path d="M43 34h34v10H55v7h15l8 7v12l-8 8H43V68h23v-7H43Z" fill="url(#med-light)"/>
+    <path d="M32 83 59 97 88 83 80 96 60 105 40 96Z" fill="currentColor" stroke="#091624" stroke-width="2"/>
+    <path d="m60 79 3 6 7 1-5 5 1 7-6-4-6 4 1-7-5-5 7-1Z" fill="currentColor" stroke="#081625" stroke-width="1.7"/>
+  </g>
+
+  <g id="streak">
+    <use href="#med-plate" fill="url(#med-rim)" stroke="#081526" stroke-width="3"/>
+    <use href="#med-plate" fill="currentColor" transform="translate(7.2 6.7) scale(.88)"/>
+    <use href="#med-plate" fill="url(#med-glaze)" transform="translate(7.2 6.7) scale(.88)"/>
+    <use href="#med-collar"/>
+  </g>
+  <g id="spree">
+    <path d="M39 49 60 33 81 49v13L60 47 39 62Z" fill="url(#med-light)"/>
+    <path d="M41 66 60 53 79 66v12L60 65 41 78Z" fill="currentColor"/>
+  </g>
+  <g id="rampage">
+    <path d="M60 11 33 61h20L45 99 88 45H66L78 17Z" fill="url(#med-light)" stroke="#09172b" stroke-width="3"/>
+    <path d="m35 50 21-36-11 5-15 28zm50 11-22 32 12-4 15-25Z" fill="currentColor"/>
+  </g>
+  <g id="unstoppable">
+    <use href="#med-crown"/>
+    <path d="m27 37 19 6 6 17-24-6-9-10 17 4zm66 0-19 6-6 17 24-6 9-10-17 4Z" fill="currentColor"/>
+    <path d="M60 24 79 39 69 68 60 87 51 68 41 39Z" fill="url(#med-light)" stroke="#0a1522" stroke-width="3"/>
+    <path d="m47 43 13 7 13-7-5 13-8 4-8-4Z" fill="#0a1a2a"/>
+  </g>
+
+  <g id="skill">
+    <circle cx="60" cy="56" r="44" fill="url(#med-rim)" stroke="#071321" stroke-width="3"/>
+    <circle cx="60" cy="56" r="41" fill="#1a2c41" stroke="#08121e" stroke-width="2"/>
+    <use href="#med-collar"/>
+    <path d="M54 7h12l-2 16h-8zM54 105h12l-2-16h-8zM11 50v12l16-2v-8zM109 50v12l-16-2v-8z" fill="url(#med-rim)" stroke="#071424" stroke-width="2"/>
+  </g>
+  <g id="perfect">
+    <use href="#med-star" fill="url(#med-light)"/>
+    <path d="m60 42 7 12-7 12-7-12Z" fill="#0e1d2e"/>
+    <path d="m60 49 3 5-3 5-3-5Z" fill="currentColor"/>
+    <path d="m42 103 4-13 5 4-2 6zm36 0-4-13-5 4 2 6zM60 109l-6-16h12Z" fill="currentColor" stroke="#0b1a28" stroke-width="1.5"/>
+  </g>
+  <g id="marksman">
+    <g fill="none" stroke="url(#med-light)" stroke-width="5"><circle cx="60" cy="56" r="20"/></g>
+    <path stroke="currentColor" stroke-width="5" d="M60 26v20m0 20v20M30 56h20m20 0h20"/>
+    <circle cx="60" cy="56" r="4" fill="white"/>
+  </g>
+  <g id="reversal">
+    <path d="M38 57V47L50 35h13v-8l17 13-17 13v-8H53l-6 6v6Z" fill="url(#med-light)"/>
+    <path d="M82 55v10L70 77H57v8L40 72l17-13v8h10l6-6v-6Z" fill="currentColor"/>
+  </g>
+  <g id="shutdown">
+    <path d="m44 38 8 8a16 16 0 1 0 16 0l8-8a26 26 0 1 1-32 0Z" fill="url(#med-light)"/>
+    <path d="M54 30h12v29H54Z" fill="currentColor"/>
+  </g>
+
+  <g id="team">
+    <use href="#med-shield" fill="url(#med-rim)" stroke="#071420" stroke-width="3"/>
+    <g transform="translate(6 5.6) scale(.9)">
+      <use href="#med-shield" fill="currentColor" stroke="#081828" stroke-width="2"/>
+      <use href="#med-shield" fill="url(#med-glaze)"/>
+    </g>
+    <use href="#med-shield" fill="url(#med-inset)" transform="translate(12 11.2) scale(.8)" stroke="#061429" stroke-width="3"/>
+    <path d="m33 37 4 29 9 12M87 37l-4 29-9 12M52 90l8 5 8-5" fill="none" stroke="currentColor" stroke-width="2"/>
+    <path d="m33 30 27-10 27 10-27-5Z" fill="currentColor"/>
+  </g>
+  <g id="interception">
+    <path d="M44 34h8v46h-8zM55 34h26l-9 10 9 11H55Z" fill="url(#med-light)"/>
+    <path d="M76 62 61 73l15 10v-6h10v-9H76Z" fill="currentColor"/>
+  </g>
+  <g id="breakthrough">
+    <path d="M31 59h14V43L60 29 75 43v16h14L60 86Z" fill="url(#med-light)"/>
+    <path d="m60 44 11 11h-6v13H55V55h-6Z" fill="#0b1523"/>
+    <path d="m25 47 12-13v11L25 57zm70 0L83 34v11l12 12Z" fill="currentColor"/>
+  </g>
+  <g id="last_stand">
+    <use href="#med-crown"/>
+    <path d="m60 27 9 14-5 24h-8l-5-24ZM42 59l18 5 18-5-4 10H46zm13 13h10v13H55Z" fill="url(#med-light)"/>
+    <path d="M29 36 45 47l3 10-16-8zm62 0L75 47l-3 10 16-8ZM46 76l6 6v6l-6-5zm28 0-6 6v6l6-5Z" fill="currentColor"/>
+  </g>
+</svg>

@@ -10,9 +10,12 @@ import {
 import {
   MARKER_PROFILES,
   getTeamScore,
+  isMedalId,
+  type MedalId,
   type GameMode,
   type MarkerId,
 } from '@dp3/sim';
+import { medalArt, medalColor } from './medalArt.js';
 
 export type HeatmapLayerId = 'eliminations' | 'flagPaths' | 'shotHotZones';
 
@@ -36,6 +39,7 @@ const VALID_HIGHLIGHT_KINDS = new Set<ClientMatchHighlightKind>([
   'multi_kill',
   'clutch_round',
   'decisive_capture',
+  'medal',
 ]);
 
 export interface HeatmapRgba {
@@ -83,11 +87,13 @@ export interface ClientMatchHeatmapData {
   };
 }
 
-export type ClientMatchHighlightKind = 'multi_kill' | 'clutch_round' | 'decisive_capture';
+export type ClientMatchHighlightKind = 'multi_kill' | 'clutch_round' | 'decisive_capture' | 'medal';
 
 export interface ClientMatchHighlight {
   id: number;
   kind: ClientMatchHighlightKind;
+  medal?: MedalId;
+  spotlight?: 1 | 2;
   timestampMs: number;
   playerId?: string;
   playerName?: string;
@@ -1004,6 +1010,8 @@ export function normalizeRecentMatchRecord(raw: unknown): ClientRecentMatchRecor
       highlights.push({
         id: safeInt(h.id, i + 1),
         kind,
+        medal: isMedalId(h.medal) ? h.medal : undefined,
+        spotlight: h.spotlight === 1 || h.spotlight === 2 ? h.spotlight : undefined,
         timestampMs: safeNonNegNum(h.timestampMs, startedAtMs),
         playerId: typeof h.playerId === 'string' ? h.playerId : undefined,
         playerName: typeof h.playerName === 'string' ? h.playerName : undefined,
@@ -1333,11 +1341,13 @@ export function buildClipboardRecapText(match: ClientRecentMatchRecord): string 
     lines.push(`\n**Top Performers**\n${topLines.join('\n')}`);
   }
 
-  if (safeMatch.highlights.length > 0) {
+  const picks = safeMatch.highlights.filter(h => h.spotlight || !h.medal)
+    .sort((a, b) => (a.spotlight ?? 3) - (b.spotlight ?? 3));
+  if (picks.length > 0) {
     const hlLines: string[] = [];
-    const cap = Math.min(6, safeMatch.highlights.length);
+    const cap = Math.min(6, picks.length);
     for (let i = 0; i < cap; i++) {
-      const h = safeMatch.highlights[i];
+      const h = picks[i];
       const tStr = formatMatchDuration(Math.max(0, h.timestampMs - safeMatch.startedAtMs));
       hlLines.push(`[${tStr}] ${h.label}: ${h.description}`);
     }
@@ -1389,6 +1399,7 @@ const MHC_DEFAULT_CSS = `
 .mhc-refresh-btn,
 .mhc-layer-tab,
 .mhc-smooth-btn,
+.mhc-details-toggle,
 .mhc-copy-btn {
   cursor: pointer;
   font-family: var(--font-mono, 'JetBrains Mono', monospace);
@@ -1514,11 +1525,12 @@ const MHC_DEFAULT_CSS = `
 }
 .mhc-layer-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: 1.15fr 1fr 1fr;
   gap: 4px;
 }
 .mhc-layer-tab {
-  padding: 5px 4px;
+  white-space: normal;
+  padding: 4px 2px;
   font-size: 10px;
   text-align: center;
 }
@@ -1666,6 +1678,31 @@ const MHC_DEFAULT_CSS = `
   color: #cbd5e1;
   min-width: 0;
 }
+.mhc-highlight-item:has(.field-medal) { align-items: center; }
+.mhc-highlight-item .field-medal { width: 30px; }
+.mhc-highlight-item:has(.field-medal) .mhc-hl-kind { max-width: 24%; overflow-wrap: anywhere; }
+.mhc-highlight-item.mhc-featured { background: #a4fc360d; box-shadow: inset 2px 0 #a4fc36; }
+/* During a vote the plays and share controls fit above the map choices.
+   The detailed heatmap uses the vote card's single scroll area. */
+.postmatch-heatmap-mount:has(.mhc-spotlights) { max-height: none; overflow: visible; }
+.mhc-mode-compact:has(.mhc-spotlights) .mhc-header { border: 0; padding: 0; }
+.mhc-mode-compact:has(.mhc-spotlights) .mhc-title-block { flex: 1 1 230px; }
+.mhc-mode-compact:has(.mhc-spotlights) .mhc-map-title {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px;
+}
+.mhc-mode-compact:has(.mhc-spotlights) .mhc-score-strip,
+.mhc-mode-compact:has(.mhc-body[hidden]) .mhc-map-summary,
+.mhc-body[hidden] { display: none; }
+.mhc-details-toggle:hover, .mhc-details-toggle[aria-expanded=true] { color: #b3ff66; border-color: currentColor; }
+.mhc-spotlights { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)); gap: 8px; }
+.mhc-spotlights .mhc-featured {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 2px 8px;
+  padding: 7px 10px; box-shadow: none; background: #ffffff09; overflow-wrap: anywhere;
+}
+.mhc-spotlights .field-medal { grid-column: 1; grid-row: 1 / 3; width: 38px; }
+.mhc-spotlights .mhc-featured .mhc-hl-kind { grid-column: 2; grid-row: 1; max-width: none; font: 800 13px var(--font-sans); }
+.mhc-spotlights .mhc-hl-time { grid-column: 3; grid-row: 1; color: #aab9c7; }
+.mhc-spotlights .mhc-hl-text { grid-column: 2 / -1; grid-row: 2; font-size: 12px; }
 .mhc-map-summary {
   font-family: var(--font-mono, 'JetBrains Mono', monospace);
   font-size: 10.5px;
@@ -1973,6 +2010,7 @@ export class MatchHeatmapCardController {
   private readonly endpoint: string;
   private readonly fetchTimeoutMs: number;
   private readonly maxPlayersShown: number;
+  private expandedMatchId: string | null = null;
 
   private layer: HeatmapLayerId;
   private smooth: boolean;
@@ -2634,6 +2672,24 @@ export class MatchHeatmapCardController {
     // 4. Body Grid: Left 32×32 Overhead Heatmap, Right MVP + Player Table + Highlights
     const body = document.createElement('div');
     body.className = 'mhc-body';
+    let spotlights: HTMLElement | undefined;
+    if (this.mode === 'compact' && match.highlights.some(h => h.spotlight && h.medal)) {
+      spotlights = document.createElement('div');
+      spotlights.className = 'mhc-spotlights';
+      this.rootEl.appendChild(spotlights);
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'mhc-details-toggle';
+      const setExpanded = (open: boolean) => {
+        this.expandedMatchId = open ? match.matchId : null;
+        body.hidden = !open;
+        toggle.setAttribute('aria-expanded', String(open));
+        toggle.textContent = open ? 'Hide stats' : 'Stats & heatmap';
+      };
+      setExpanded(this.expandedMatchId === match.matchId);
+      this.listen(toggle, 'click', () => setExpanded(body.hidden));
+      headerRight.appendChild(toggle);
+    }
 
     // --- Left Column: Canvas2D Overhead Heatmap ---
     const heatmapCol = document.createElement('div');
@@ -2853,7 +2909,7 @@ export class MatchHeatmapCardController {
       statsCol.appendChild(weaponsSection);
     }
 
-    // Chronological Highlights Feed
+    // The server's two picks lead the card even when late in a long timeline.
     if (match.highlights.length > 0) {
       const hlSection = document.createElement('div');
       hlSection.className = 'mhc-highlights-section';
@@ -2865,11 +2921,12 @@ export class MatchHeatmapCardController {
 
       const hlList = document.createElement('div');
       hlList.className = 'mhc-highlights-list';
-      const maxHl = Math.min(8, match.highlights.length);
+      const picks = match.highlights.slice().sort((a, b) => (a.spotlight ?? 3) - (b.spotlight ?? 3));
+      const maxHl = Math.min(8, picks.length);
       for (let i = 0; i < maxHl; i++) {
-        const h = match.highlights[i];
+        const h = picks[i];
         const item = document.createElement('div');
-        item.className = 'mhc-highlight-item';
+        item.className = h.spotlight ? 'mhc-highlight-item mhc-featured' : 'mhc-highlight-item';
 
         const timeEl = document.createElement('span');
         timeEl.className = 'mhc-hl-time';
@@ -2884,13 +2941,21 @@ export class MatchHeatmapCardController {
         textEl.textContent = h.description;
 
         item.appendChild(timeEl);
+        if (h.medal) {
+          item.appendChild(medalArt(h.medal));
+          kindEl.style.color = medalColor(h.medal);
+        }
         item.appendChild(kindEl);
         item.appendChild(textEl);
-        hlList.appendChild(item);
+        if (spotlights && h.spotlight && h.medal) spotlights.appendChild(item);
+        else hlList.appendChild(item);
       }
 
-      hlSection.appendChild(hlList);
-      statsCol.appendChild(hlSection);
+      if (hlList.children.length) {
+        if (spotlights) hlLabel.textContent = 'More highlights';
+        hlSection.appendChild(hlList);
+        statsCol.appendChild(hlSection);
+      }
     }
 
     body.appendChild(heatmapCol);

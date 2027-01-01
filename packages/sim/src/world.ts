@@ -23,6 +23,7 @@ import {
   computePaintballLaunchVelocity,
   stepPaintballInto,
 } from './ballistics.js';
+import { MatchMedals } from './matchMedals.js';
 import {
   DynamicPlayerRef,
   MapDynamicsController,
@@ -465,6 +466,12 @@ export interface SimPlayer {
 
 interface SimProjectile {
   id: number;
+  /** Launch facts for awarded tags, never used by ballistics. */
+  shotSeq?: number;
+  launchTimeMs?: number;
+  launchX?: number;
+  launchY?: number;
+  launchZ?: number;
   ownerId: string;
   team: TeamId;
   color: TeamColor;
@@ -962,6 +969,7 @@ export class MatchWorld {
   private spawnCounters: Record<TeamId, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
   private recentSplats: SplatEvent[] = [];
   private recentKills: KillFeedEvent[] = [];
+  private readonly medals = new MatchMedals();
   private recentAnnouncements: AnnouncementEvent[] = [];
 
   // Classic DP2 Wave 6 Mode runtime state (KOTH / Siege / Pong)
@@ -2076,6 +2084,7 @@ export class MatchWorld {
     }
     this.dropCarriedFlag(p);
     this.players.delete(id);
+    this.medals.leave(p);
     this.playerIdToSlot.delete(id);
     if (p.slot >= 1 && p.slot < this.usedSlots.length) {
       this.usedSlots[p.slot] = 0;
@@ -2211,6 +2220,7 @@ export class MatchWorld {
   }
 
   spawnPlayer(p: SimPlayer): void {
+    this.medals.spawn(p, this.serverTimeMs);
     if (p.carryingFlagId) {
       this.dropCarriedFlag(p);
     }
@@ -3479,6 +3489,7 @@ export class MatchWorld {
 
     const proj: SimProjectile = {
       id: this.nextProjId++,
+      shotSeq: p.shotSeq,
       ownerId: p.id,
       team: p.team,
       color: this.getTeamColorFor(p.team),
@@ -3499,10 +3510,16 @@ export class MatchWorld {
       ownerLagMs: lagCompMode === 'rewind' ? cappedHalfRttMs : 0,
     };
 
+    // Capture the actual muzzle position before lag compensation can move the ball.
+    proj.launchX = proj.origin[0];
+    proj.launchY = proj.origin[1];
+    proj.launchZ = proj.origin[2];
+
     // Bounded Forward Spawn-Advance ('forward' mode): advance marker ball along real-time BSP + real-time players, ZERO hitbox rewind!
     if (lagCompMode === 'forward' && cappedHalfRttMs > 0.5) {
       const steps = Math.max(1, Math.ceil(cappedHalfRttMs / (SIM_DT * 1000)));
       const subDt = (cappedHalfRttMs * 0.001) / steps;
+      proj.launchTimeMs = this.serverTimeMs;
       proj.spawnTimeMs = this.serverTimeMs - cappedHalfRttMs;
       for (let s = 0; s < steps; s++) {
         if (!this.stepSingleProjectile(proj, subDt, tickSplats, tickShatterEvents, false)) {
@@ -4853,7 +4870,10 @@ export class MatchWorld {
       this.recordSplat(splat);
 
       const shooter = this.players.get(b.ownerId) ?? null;
-      this.eliminatePlayer(hitPlayer, shooter, b.marker, b.fromGrenade ? 'grenade' : 'marker');
+      const maskRange = hitZone === 'head' && b.launchX !== undefined && b.launchY !== undefined && b.launchZ !== undefined
+        ? Math.hypot(hitPos[0] - b.launchX, hitPos[1] - b.launchY, hitPos[2] - b.launchZ)
+        : 0;
+      this.eliminatePlayer(hitPlayer, shooter, b.marker, b.fromGrenade ? 'grenade' : 'marker', b, maskRange);
       return false;
     }
 
@@ -4935,6 +4955,8 @@ export class MatchWorld {
   }
 
   resetRound(clearStats = false): void {
+    if (clearStats) this.medals.resetMatch();
+    else this.medals.events(this.serverTimeMs, true);
     this.roundStartMs = this.serverTimeMs;
     this.pendingTags.clear();
     this.projectiles.length = 0;
@@ -5490,6 +5512,8 @@ export class MatchWorld {
     killer: SimPlayer | null,
     marker: MarkerId,
     cause: 'marker' | 'grenade' = 'marker',
+    shot?: SimProjectile,
+    maskRange = 0,
   ): void {
     if (!victim.alive) return;
     this.lastEliminationTick = this.tick;
@@ -5525,6 +5549,18 @@ export class MatchWorld {
           : SIEGE_ATTACKER_RESPAWN_MS);
     } else {
       victim.respawnAtMs = 0;
+    }
+    // Observe the carrier before dropCarriedFlag clears it. Keep posthumous
+    // paint separate from the shooter's next life.
+    const eligible = !inWarmup && !this.isPlayInterrupted() && !this.isCountdownFrozen();
+    if (eligible) this.medals.defeat(victim, killer, this.serverTimeMs);
+    if (killer && eligible) {
+      const defending = !!victim.carryingFlagId && this.flags.some(
+        f => f.id === victim.carryingFlagId && (f.team === 0 || f.team === killer.team) && f.carrierId === victim.id,
+      );
+      const alone = killer.alive && !this.playerList.some(p =>
+        p !== killer && p.team === killer.team && p.alive && !p.manualSpectate && !p.isSpectator);
+      this.medals.tag(killer, victim, this.serverTimeMs, cause === 'grenade' ? cause : marker, shot, maskRange, defending, alone);
     }
     this.dropCarriedFlag(victim, true);
     this.dropGearOnElimination(victim);
@@ -5684,6 +5720,7 @@ export class MatchWorld {
             teamColor,
             { kind: 'flag', flagAction: 'capture', actorId: carrier.id },
           );
+          this.medals.capture(carrier, this.serverTimeMs);
           if (this.handleTeamScoreAdvance(carrier.team)) return;
         }
         continue;
@@ -5713,6 +5750,7 @@ export class MatchWorld {
           // Touch own dropped flag -> instant return & increment returns stat!
           if (fl.state === 'dropped') {
             p.returns++;
+            if (!this.isScrimWarmup()) this.medals.recover(p, fl.id, fl.droppedAtMs, this.serverTimeMs);
             const teamColor = this.getTeamColorFor(p.team);
             this.returnFlagHome(
               fl,
@@ -5723,12 +5761,16 @@ export class MatchWorld {
           }
         } else if (!p.carryingFlagId) {
           // Grab any enemy (fl.team !== p.team) or neutral (0) flag!
+          if (fl.team === 0 && fl.state === 'dropped' && !this.isScrimWarmup()) {
+            this.medals.recover(p, fl.id, fl.droppedAtMs, this.serverTimeMs);
+          }
           fl.state = 'carried';
           fl.carrierId = p.id;
           fl.dropperId = null;
           fl.dropperGraceUntilMs = 0;
           this.removeDroppedFlagItems(fl.id);
           p.carryingFlagId = fl.id;
+          this.medals.grab(p);
           p.escortBy.clear();
           this.pushAnnouncement(`${p.name} grabbed the flag!`, this.getTeamColorFor(p.team), {
             kind: 'flag',
@@ -5804,6 +5846,10 @@ export class MatchWorld {
           winColor,
           { kind: 'round' },
         );
+        if (this.mode !== 'duel' && alive[soleSurvivor] === 1 && total[soleSurvivor] > 1) {
+          const survivor = this.playerList.find(p => p.team === soleSurvivor && p.alive && !p.manualSpectate && !p.isSpectator);
+          if (survivor) this.medals.lastStand(survivor, this.serverTimeMs);
+        }
         if (this.handleTeamScoreAdvance(soleSurvivor)) return;
       } else {
         this.pushAnnouncement('ROUND DRAW — DOUBLE ELIMINATION!', 'neutral', { kind: 'round' });
@@ -6800,6 +6846,7 @@ export class MatchWorld {
       breakableIds: breakables.length > 0 ? breakables.map((b) => b.id) : undefined,
       roster,
       kills: this.recentKills.slice(-5),
+      medals: this.medals.events(this.serverTimeMs, this.isPlayInterrupted()),
       announcements: this.recentAnnouncements.slice(-3),
       rooms,
       pickupMask: this.pickupMask.slice(),
@@ -6979,6 +7026,7 @@ export class MatchWorld {
       matchOver: this.matchOver,
       voteState: this.cloneVoteState(),
       kills: this.recentKills.slice(-5),
+      medals: this.medals.events(this.serverTimeMs, this.isPlayInterrupted()),
       announcements: this.recentAnnouncements.slice(-3),
       rooms,
       pickupMask: this.pickupMask.slice(),

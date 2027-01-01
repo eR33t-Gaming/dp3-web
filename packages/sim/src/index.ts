@@ -8,6 +8,7 @@ export type {
 } from '@dp3/bsp';
 export * from './presets.js';
 export * from './markers.js';
+export * from './medals.js';
 export * from './ballistics.js';
 export * from './mapDynamics.js';
 export * from './pmove.js';

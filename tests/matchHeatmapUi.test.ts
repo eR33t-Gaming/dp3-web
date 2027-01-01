@@ -108,6 +108,7 @@ class FakeElement {
   readonly style: Record<string, string> & { setProperty: (k: string, v: string) => void };
   readonly dataset: Record<string, string> = {};
   readonly attributes = new Map<string, string>();
+  hidden = false;
   readonly children: FakeElement[] = [];
   parentElement: FakeElement | null = null;
   parentNode: FakeElement | null = null;
@@ -254,6 +255,9 @@ function installFakeDocument() {
     head,
     body,
     createElement(tag: string) {
+      return new FakeElement(tag);
+    },
+    createElementNS(_ns: string, tag: string) {
       return new FakeElement(tag);
     },
     getElementById(id: string): FakeElement | null {
@@ -646,6 +650,37 @@ describe('Wave 5 Heatmap Card: MatchHeatmapCardController DOM lifecycle & XSS ne
       // destroy() cleans up host DOM & listeners cleanly
       ctrl.destroy();
       expect(host.children.length).toBe(0);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('shows the two medal plays during a vote and keeps stats open while switching heatmap layers', () => {
+    const env = installFakeDocument();
+    try {
+      const host = new FakeElement('div');
+      const ctrl = new MatchHeatmapCardController(host as unknown as HTMLElement, { mode: 'compact' });
+      const match = makeSampleMatch({
+        highlights: [
+          { id: 1, kind: 'multi_kill', timestampMs: 1_030_000, medal: 'mega', label: 'Mega Kill',
+            description: 'Blitz chained 5 tags', spotlight: 2 },
+          { id: 2, kind: 'medal', timestampMs: 1_040_000, medal: 'breakthrough', label: 'Breakthrough',
+            description: 'Blitz tagged two defenders on a scoring run', spotlight: 1 },
+        ],
+      });
+      ctrl.renderMatch(match);
+      const byClass = (key: string) => host.findByClass('mhc-' + key)[0];
+      expect(byClass('spotlights').findByClass('mhc-hl-kind').map(el => el.textContent))
+        .toEqual(['Breakthrough', 'Mega Kill']);
+      expect(host.findByClass('mhc-featured')).toHaveLength(2);
+      expect(byClass('body').hidden).toBe(true);
+      byClass('details-toggle').click();
+      expect(byClass('body').hidden).toBe(false);
+      host.findByClass('mhc-layer-tab')[1].click();
+      expect(byClass('details-toggle').getAttribute('aria-expanded')).toBe('true');
+      ctrl.renderMatch({ ...match, matchId: 'match-2' });
+      expect(byClass('body').hidden).toBe(true);
+      ctrl.destroy();
     } finally {
       env.restore();
     }

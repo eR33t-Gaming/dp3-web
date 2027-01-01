@@ -27,6 +27,7 @@ import {
   normalizeMarkerHand,
   normalizeScrimSlug,
 } from '@dp3/sim';
+import { pickupRecapV2 } from './medalHighlights.js';
 import { MapRepository } from './mapRepo.js';
 import {
   DEFAULT_LEADERBOARD_LIMIT,
@@ -280,7 +281,10 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             parsedLimit = Math.max(1, Math.min(MAX_PERSISTED_MATCHES, Math.floor(num)));
           }
         }
-        const matches = manager.listRecentMatches(parsedLimit);
+        const recent = manager.listRecentMatches(parsedLimit);
+        const matches = req.headers['user-agent'] === 'AlexAI-DP3-Pickup/2.0'
+          ? recent.map(pickupRecapV2) : recent;
+        res.setHeader('Vary', 'User-Agent');
         res.writeHead(200, {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',

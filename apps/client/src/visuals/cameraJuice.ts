@@ -772,6 +772,7 @@ export class CombatFeedbackController {
     teamColor: TeamColor,
     isElimination = true,
     nowMs: number = typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    trackLocalStreak = true,
   ): StreakTierName {
     const safeNowMs = Number.isFinite(nowMs)
       ? nowMs
@@ -796,7 +797,7 @@ export class CombatFeedbackController {
     this.state.cornerFlashColor = cssColor;
 
     // 3. Multi-tag streak chain (5.5s window; handles non-monotonic jumps safely)
-    if (isElimination) {
+    if (isElimination && trackLocalStreak) {
       const elapsedMs = safeNowMs - this.lastTagMs;
       if (elapsedMs >= 0 && elapsedMs <= STREAK_CHAIN_WINDOW_MS) {
         this.state.streakCount++;

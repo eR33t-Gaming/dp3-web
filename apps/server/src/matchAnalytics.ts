@@ -8,6 +8,10 @@ import {
   type Vec3,
 } from '@dp3/bsp';
 import {
+  MEDALS,
+  leadMedal,
+  type MedalEvent,
+  type MedalId,
   MARKER_PROFILES,
   getTeamScore,
   isGameMode,
@@ -17,6 +21,7 @@ import {
   type SplatEvent,
   type WorldSnapshot,
 } from '@dp3/sim';
+import { cardHighlightsFor, describeMedal, markSpotlights } from './medalHighlights.js';
 
 /** Fixed 32×32 overhead heatmap resolution (1,024 cells per layer). */
 export const HEATMAP_GRID_SIZE = 32;
@@ -34,7 +39,7 @@ export const MAX_HIGHLIGHTS = 32;
 /** Default position-sampling interval for overhead flag-path density (~2 Hz). */
 export const DEFAULT_SAMPLE_INTERVAL_MS = 500;
 
-/** Default consecutive chain window for multi-kill detection (Double/Triple/Quad/Mega). */
+/** Legacy timeline fallback for snapshots without an authoritative medal feed. */
 export const DEFAULT_MULTI_KILL_WINDOW_MS = 4_000;
 
 /** Default FIFO retention cap for `MatchAnalyticsHistory`. */
@@ -107,11 +112,13 @@ export interface MatchHeatmapData {
   peakValues: MatchHeatmapPeaks;
 }
 
-export type MatchHighlightKind = 'multi_kill' | 'clutch_round' | 'decisive_capture';
+export type MatchHighlightKind = 'multi_kill' | 'clutch_round' | 'decisive_capture' | 'medal';
 
 export interface MatchHighlight {
   id: number;
   kind: MatchHighlightKind;
+  medal?: MedalId;
+  spotlight?: 1 | 2;
   timestampMs: number;
   playerId?: string;
   playerName?: string;
@@ -220,6 +227,8 @@ export interface MatchAnalyticsInitOptions {
   teamColors?: TeamColorsMap;
   mapBounds?: { mins: Vec3; maxs: Vec3 } | HeatmapBounds;
   startedAtMs?: number;
+  /** Simulation clock when this match began, including same-map restarts. */
+  worldStartMs?: number;
   sampleIntervalMs?: number;
   multiKillWindowMs?: number;
   maxPlayers?: number;
@@ -654,6 +663,8 @@ export class MatchAnalyticsCollector {
   private lastIngestedShotId = 0;
   private lastIngestedSplatId = 0;
   private lastIngestedKillId = 0;
+  private lastMedalId = 0;
+  private readonly worldStartMs: number;
   private lastIngestedAnnouncementId = 0;
   private lastIngestedRoundNumber = 0;
   private readonly prevAliveTeamSlots: readonly [string[], string[], string[], string[]] = [
@@ -672,6 +683,7 @@ export class MatchAnalyticsCollector {
         ? Math.round(options.startedAtMs)
         : Date.now();
     this.lastEventTimestampMs = this.startedAtMs;
+    this.worldStartMs = options.worldStartMs ?? 0;
     this.matchId = sanitizeLabel(
       options.matchId ?? `match-${this.startedAtMs}-${++matchIdCounter}`,
       64,
@@ -998,7 +1010,7 @@ export class MatchAnalyticsCollector {
     else if (bucket === 'leg') shooter.legHits += 1;
   }
 
-  recordKill(ev: RecordKillInput): void {
+  recordKill(ev: RecordKillInput, deriveHighlights = true): void {
     const ts = this.touchTimestamp(ev.timestampMs);
     this.totalKills += 1;
     this.stampGrid(this.elimGrid, ev.origin);
@@ -1041,6 +1053,8 @@ export class MatchAnalyticsCollector {
           }
         }
 
+        // Legacy feeds only. New snapshots carry the simulation's exact plays.
+        if (!deriveHighlights) return;
         // Multi-kill chain tracking within `multiKillWindowMs` (default 4000 ms)
         if (
           killer.chainCount > 0 &&
@@ -1107,7 +1121,7 @@ export class MatchAnalyticsCollector {
     }
   }
 
-  recordFlagEvent(ev: RecordFlagEventInput): void {
+  recordFlagEvent(ev: RecordFlagEventInput, deriveHighlights = true): void {
     const ts = this.touchTimestamp(ev.timestampMs);
     if (ev.team === 3 || ev.team === 4) {
       this.activeTeamCount = 4;
@@ -1139,7 +1153,7 @@ export class MatchAnalyticsCollector {
         Boolean(ev.isWinningCapture) ||
         (this.scoreLimit > 0 && scoreNow >= this.scoreLimit);
 
-      if (isDecisive) {
+      if (deriveHighlights && isDecisive) {
         const teamName = getTeamColor(this.teamColors, ev.team).toUpperCase();
         const actorName = player?.name ?? sanitizeLabel(ev.playerName ?? teamName, 32, teamName);
         this.pushHighlight({
@@ -1155,6 +1169,25 @@ export class MatchAnalyticsCollector {
         });
       }
     }
+  }
+
+  private recordMedal(play: MedalEvent, round: number): void {
+    if (play.id <= this.lastMedalId) return;
+    this.lastMedalId = play.id;
+    const actor = this.players.get(play.playerId);
+    const at = play.earnedAtMs ?? play.timestampMs;
+    const medal = leadMedal(play.awards);
+    if (!actor || !medal || at < this.worldStartMs) return;
+    const timestampMs = this.touchTimestamp(this.startedAtMs + at - this.worldStartMs);
+    const def = MEDALS[medal];
+    // The sim closes rapid chains before publishing them. Two adjacent
+    // runs (even across lives) must never be combined by the recap.
+    this.pushHighlight({
+      kind: def.group === 'chain' ? 'multi_kill' : medal === 'last_stand' ? 'clutch_round' : 'medal',
+      medal, timestampMs, playerId: actor.id, playerName: actor.name,
+      team: play.team, label: def.name, description: describeMedal(medal, actor.name, play, round),
+      count: play.chain, roundNumber: round, priority: def.priority + (actor.isBot ? 0 : 110),
+    });
   }
 
   recordRoundWin(ev: RecordRoundWinInput): void {
@@ -1293,7 +1326,7 @@ export class MatchAnalyticsCollector {
         cause: k.cause,
         origin: victimOrigin,
         timestampMs: k.timestampMs || ts,
-      });
+      }, snap.medals === undefined);
     }
 
     // Ingest flag announcements
@@ -1325,12 +1358,16 @@ export class MatchAnalyticsCollector {
           timestampMs: ann.timestampMs || ts,
           scoresAfter: snap.scores,
           isWinningCapture: ann.flagAction === 'capture' && Boolean(snap.matchOver),
-        });
+        }, snap.medals === undefined);
       }
     }
 
-    // Detect round advancement for clutch round detection
-    if (this.lastIngestedRoundNumber > 0 && snap.roundNumber > this.lastIngestedRoundNumber) {
+    if (snap.medals) {
+      for (const play of snap.medals) this.recordMedal(play, snap.roundNumber);
+    }
+    // Detect round advancement for legacy feeds only. Live round wins are
+    // stamped on the winning tick, including a match-ending last stand.
+    if (!snap.medals && this.lastIngestedRoundNumber > 0 && snap.roundNumber > this.lastIngestedRoundNumber) {
       let soleWinningTeam: TeamId | null = null;
       let survivors: string[] = [];
       let teamsWithAlive = 0;
@@ -1539,6 +1576,7 @@ export class MatchAnalyticsCollector {
     };
 
     // Strict hard-budget safety guard (< MAX_MATCH_BYTES_BUDGET)
+    markSpotlights(summary);
     this.enforceByteBudget(summary);
     return summary;
   }
@@ -1561,7 +1599,9 @@ export class MatchAnalyticsCollector {
     }
 
     while (bytes >= MAX_MATCH_BYTES_BUDGET && summary.highlights.length > 0) {
-      summary.highlights.pop();
+      let i = summary.highlights.length - 1;
+      while (i > 0 && summary.highlights[i].spotlight) i--;
+      summary.highlights.splice(i, 1);
       bytes = Buffer.byteLength(JSON.stringify(summary), 'utf8');
     }
     while (bytes >= MAX_MATCH_BYTES_BUDGET && summary.players.length > 16) {
@@ -1714,9 +1754,10 @@ export function formatDiscordMatchRecap(summary: MatchSummaryRecord): DiscordMat
   }
 
   const highlightLines: string[] = [];
-  const maxCardHighlights = Math.min(6, summary.highlights.length);
+  const cardHighlights = cardHighlightsFor(summary);
+  const maxCardHighlights = Math.min(6, cardHighlights.length);
   for (let i = 0; i < maxCardHighlights; i++) {
-    const h = summary.highlights[i];
+    const h = cardHighlights[i];
     const tLabel = formatHighlightOffset(h.timestampMs, summary.startedAtMs);
     highlightLines.push(`[${tLabel}] ${h.label}: ${h.description}`);
   }

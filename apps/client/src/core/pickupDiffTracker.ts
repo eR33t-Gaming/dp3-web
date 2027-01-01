@@ -46,7 +46,7 @@ export interface PickupDiffEvent {
 }
 
 export interface PickupDiffTrackerOptions {
-  /** Rolling time window in ms for Double/Triple Tag medals (default `4500`). */
+  /** Rolling window for legacy servers without the authoritative medal feed. */
   multiTagWindowMs?: number;
   /** Suppression window in ms after `notifyManualMarkerSwitch()` (default `1200`). */
   manualSwitchSuppressMs?: number;
@@ -511,8 +511,6 @@ export class PickupDiffTracker {
     let emittedBarrel = false;
     let emittedHopper = false;
     let emittedCo2 = false;
-    let emittedFlagSave = false;
-    let emittedFlagCapture = false;
 
     // -----------------------------------------------------------------------
     // 1. Scan new announcements (high-water ID dedup)
@@ -841,9 +839,58 @@ export class PickupDiffTracker {
       }
     }
 
-    // -----------------------------------------------------------------------
-    // 3. Combat Micro-Medals (high-water ID dedup, zero Set/Map allocs)
-    // -----------------------------------------------------------------------
+    if (!snapshot.medals) {
+      this.legacyMedals(snapshot, localPlayerId, curr, nowMs, annFlagSave, annFlagCapture, onEvent);
+    }
+    this.lastServerTimeMs = nowMs;
+    this.lastRoundNumber = snapshot.roundNumber;
+    this.lastRoundState = snapshot.roundState;
+    this.prevAlive = curr.alive;
+    this.prevIsSpectator = currIsSpec;
+    this.prevMarker = curr.marker;
+    this.prevBarrel = currBarrel;
+    this.prevHopperMax = curr.hopperMax;
+    this.prevAmmo = curr.ammo;
+    this.prevCo2Size = currCo2Size;
+    this.prevCo2Percent = curr.co2Percent;
+    this.prevNoAir = Boolean(curr.noAir);
+    this.prevCo2SwappingMs = curr.co2SwappingMs ?? 0;
+    if (curr.co2Spares) {
+      this.hasPrevCo2Spares = true;
+      this.prevSpareG12 = curr.co2Spares.g12;
+      this.prevSpareOz7 = curr.co2Spares.oz7;
+      this.prevSpareOz12 = curr.co2Spares.oz12;
+      this.prevSpareOz20 = curr.co2Spares.oz20;
+    } else {
+      this.hasPrevCo2Spares = false;
+    }
+    this.prevGrenades = currGrenades;
+    this.prevSmokeGrenades = currSmokeGrenades;
+    this.prevKills = curr.kills;
+    this.prevCaptures = curr.captures;
+    this.prevReturns = curr.returns ?? 0;
+
+    if (hasCurrOwnedList) {
+      this.hasPrevOwnedMask = true;
+      this.prevOwnedMarkersMask = currOwnedMask;
+    } else {
+      this.hasPrevOwnedMask = false;
+      this.prevOwnedMarkersMask = 0;
+    }
+
+    if (this.manualSwitchMarker !== null && nowMs > this.manualSwitchUntilMs) {
+      this.clearManualSwitch();
+    }
+
+    if (!snapshot.medals) this.captureEnemyCarriers(snapshot.players, curr.team);
+    return this.poolCursor;
+  }
+
+  private legacyMedals(
+    snapshot: WorldSnapshot, localPlayerId: string, curr: ExtendedPlayerSnapshot,
+    nowMs: number, annFlagSave: boolean, annFlagCapture: boolean,
+    onEvent: (event: Readonly<PickupDiffEvent>) => void,
+  ): void {
 
     // 3a. HEADSHOT medal from new SplatEvents
     let sawGrenadeBurstHitThisTick = false;
@@ -959,7 +1006,7 @@ export class PickupDiffTracker {
       }
       this.shotsSinceLastKill = 0;
 
-      // Rolling 4500ms multi-tag window (pure scalar!)
+      // Legacy Double/Triple Tag timing.
       const withinWindow =
         this.multiTagCount > 0 && nowMs - this.lastKillTimeMs <= this.multiTagWindowMs;
       const prevMultiCount = withinWindow ? this.multiTagCount : 0;
@@ -1019,8 +1066,7 @@ export class PickupDiffTracker {
       }
     }
 
-    if ((returnIncreased || annFlagSave || taggedEnemyCarrier) && !emittedFlagSave) {
-      emittedFlagSave = true;
+    if (returnIncreased || annFlagSave || taggedEnemyCarrier) {
       this.emit(
         onEvent,
         'medal',
@@ -1038,8 +1084,7 @@ export class PickupDiffTracker {
 
     // 3f. FLAG CAPTURE (captures counter increase or capture announcement, deduped per tick)
     const captureIncreased = curr.captures > this.prevCaptures;
-    if ((captureIncreased || annFlagCapture) && !emittedFlagCapture) {
-      emittedFlagCapture = true;
+    if (captureIncreased || annFlagCapture) {
       this.emit(
         onEvent,
         'medal',
@@ -1052,53 +1097,6 @@ export class PickupDiffTracker {
         'flag_capture',
       );
     }
-
-    // -----------------------------------------------------------------------
-    // 4. Commit updated scalar baseline (zero allocations)
-    // -----------------------------------------------------------------------
-    this.lastServerTimeMs = nowMs;
-    this.lastRoundNumber = snapshot.roundNumber;
-    this.lastRoundState = snapshot.roundState;
-    this.prevAlive = curr.alive;
-    this.prevIsSpectator = currIsSpec;
-    this.prevMarker = curr.marker;
-    this.prevBarrel = currBarrel;
-    this.prevHopperMax = curr.hopperMax;
-    this.prevAmmo = curr.ammo;
-    this.prevCo2Size = currCo2Size;
-    this.prevCo2Percent = curr.co2Percent;
-    this.prevNoAir = Boolean(curr.noAir);
-    this.prevCo2SwappingMs = curr.co2SwappingMs ?? 0;
-    if (curr.co2Spares) {
-      this.hasPrevCo2Spares = true;
-      this.prevSpareG12 = curr.co2Spares.g12;
-      this.prevSpareOz7 = curr.co2Spares.oz7;
-      this.prevSpareOz12 = curr.co2Spares.oz12;
-      this.prevSpareOz20 = curr.co2Spares.oz20;
-    } else {
-      this.hasPrevCo2Spares = false;
-    }
-    this.prevGrenades = currGrenades;
-    this.prevSmokeGrenades = currSmokeGrenades;
-    this.prevKills = curr.kills;
-    this.prevCaptures = curr.captures;
-    this.prevReturns = currReturns;
-
-    if (hasCurrOwnedList) {
-      this.hasPrevOwnedMask = true;
-      this.prevOwnedMarkersMask = currOwnedMask;
-    } else {
-      this.hasPrevOwnedMask = false;
-      this.prevOwnedMarkersMask = 0;
-    }
-
-    if (this.manualSwitchMarker !== null && nowMs > this.manualSwitchUntilMs) {
-      this.clearManualSwitch();
-    }
-
-    this.captureEnemyCarriers(snapshot.players, curr.team);
-
-    return this.poolCursor;
   }
 
   /**
