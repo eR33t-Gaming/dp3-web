@@ -777,11 +777,19 @@ export class PballAssetLoader {
     usePballAssets: boolean,
   ): LoadedPbrMaterial {
     const normKey = bspTextureName.replace(/\\/g, '/').toLowerCase();
-    const cacheKey = `${usePballAssets ? 'p' : 'b'}:${normKey}`;
+    const def = matLookup[`textures/${normKey}`] ?? matLookup[normKey];
+    // Shared BSP names can resolve to different maps, surface properties and UV scales.
+    // Reuse equivalent bindings even when the map's lookup object has been rebuilt.
+    const cacheKey = usePballAssets
+      ? JSON.stringify([
+          normKey, def?.textureBase, def?.textureNormals, def?.textureHeight, def?.textureEmissive,
+          def?.originalWidth, def?.originalHeight, def?.bumpScale, def?.metalnessFactor,
+          def?.roughnessOverride, def?.isLight,
+        ])
+      : `b:${normKey}`;
     const cached = this.matCache.get(cacheKey);
     if (cached) return cached;
 
-    const def = matLookup[`textures/${normKey}`] ?? matLookup[normKey];
     const [baseHex, accentHex] = hashColor(normKey);
 
     if (!usePballAssets) {
