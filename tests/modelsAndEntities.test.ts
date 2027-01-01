@@ -1102,6 +1102,21 @@ describe('Wave 4 #8 (Skeletal tris.iqm): Rest-Pose Inverse Skinning, 8-Slot Dryi
     const wgsl = compileMeshWithWgslNodeBuilder(testSkinned, 'Wave4-IQM-WGSL');
     const glsl = compileMeshWithGlslNodeBuilder(testSkinned, 'Wave4-IQM-GLSL');
 
+    // The program cache keys on full shader text. A player-specific GLSL
+    // buffer identifier would trigger another blocking link at every join.
+    const otherKit = createIqmAthleteMaterial({ teamHex: 0xc92b2b });
+    const otherSkel = createIqmSkeleton(iqm);
+    const other = new THREE.SkinnedMesh(geom, otherKit.material);
+    other.add(otherSkel.rootBone);
+    other.bind(otherSkel.skeleton);
+    const second = compileMeshWithGlslNodeBuilder(other, 'second IQM player');
+    expect(second.vertexShader).toBe(glsl.vertexShader);
+    expect(second.fragmentShader).toBe(glsl.fragmentShader);
+    expect(other.skeleton.boneMatrices).not.toBe(testSkinned.skeleton.boneMatrices);
+    expect(otherKit.uTeamColor).not.toBe(matHandle.uTeamColor);
+    otherKit.material.dispose();
+    other.skeleton.dispose();
+
     // Verify pre-skinning vIqmRestPos varying is emitted in BOTH WGSL and GLSL, with 0 texelFetch!
     expect(wgsl.vertexShader).toContain('vIqmRestPos');
     expect(wgsl.fragmentShader).toContain('vIqmRestPos');

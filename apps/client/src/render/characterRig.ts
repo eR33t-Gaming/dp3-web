@@ -16,6 +16,7 @@ import {
   positionViewDirection,
   pow,
   sin,
+  skinning,
   smoothstep,
   texture,
   time,
@@ -166,6 +167,8 @@ export interface VisibilityRimState {
 
 export interface ThirdPersonPlayerRig {
   root: THREE.Group;
+  /** Settled when the starting marker model or its procedural fallback is ready. */
+  readonly initialMarkerReady?: Promise<void>;
   setTeamColor(color: RigTeamColor): void;
   /**
    * Sets an explicit resolved 24-bit RGB display hex (or semantic `RigTeamColor`) for jersey, mask,
@@ -1704,6 +1707,33 @@ function createKitPartMaterial(opts: {
   };
 }
 
+// Three r175 gives each buffer node a unique GLSL block name. A new bone
+// reference per kit then forces another full skin + paint shader link for
+// every player. Reuse only the layout reference for this shared IQM geometry.
+// Three resolves skeleton.boneMatrices against the current object on each draw.
+const iqmBoneReferences = new WeakMap<THREE.BufferGeometry, {
+  count: number;
+  reference: ReturnType<typeof skinning>['boneMatricesNode'];
+}>();
+
+class IqmKitMaterial extends THREE.MeshPhysicalNodeMaterial {
+  override setupPosition(builder: Parameters<THREE.MeshPhysicalNodeMaterial['setupPosition']>[0]) {
+    const player = builder.object;
+    const gl = (builder.renderer?.backend as { isWebGLBackend?: boolean } | undefined)?.isWebGLBackend;
+    if (!gl || !(player instanceof THREE.SkinnedMesh) || this.displacementMap || this.positionNode ||
+        Object.keys(player.geometry.morphAttributes).length > 0) {
+      return super.setupPosition(builder);
+    }
+    const node = skinning(player);
+    const count = player.skeleton.bones.length;
+    const shared = iqmBoneReferences.get(player.geometry);
+    if (shared && shared.count === count) node.boneMatricesNode = shared.reference;
+    else iqmBoneReferences.set(player.geometry, { count, reference: node.boneMatricesNode });
+    node.append();
+    return positionLocal;
+  }
+}
+
 export interface IqmAthleteMaterialHandle {
   material: THREE.MeshPhysicalNodeMaterial;
   albedoNode: ReturnType<typeof texture>;
@@ -1738,7 +1768,7 @@ export function createIqmAthleteMaterial(opts: {
   atlas?: SharedAthleteAtlas | null;
   visibilityRimStrength?: number;
 }): IqmAthleteMaterialHandle {
-  const mat = new THREE.MeshPhysicalNodeMaterial({
+  const mat = new IqmKitMaterial({
     roughness: 0.66,
     metalness: 0.08,
     clearcoat: 0.16,
@@ -2655,7 +2685,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     obj.visible = true;
     activeMarkerObj = obj;
 
-    void loadThirdPersonMarkerMd3(marker).then((md3Group) => {
+    return loadThirdPersonMarkerMd3(marker).then((md3Group) => {
       if (!md3Group || disposed) return;
       const prev = markerSlots.get(marker);
       if (prev && prev !== md3Group && prev.parent) {
@@ -2669,7 +2699,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       }
     });
   };
-  attachMarker('autococker');
+  const initialMarkerReady = attachMarker('autococker');
 
   // --- Upgraded 3P Carried CTF Back-Flag (angled ~14° backward out of back harness, zero head/shoulder clip!) ---
   // Mounted on `pelvis` (not pitch-tilted `upperBody`) so crouching & downward aim NEVER tilt the pole into the helmet!
@@ -3204,7 +3234,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
   return {
     root,
-
+    initialMarkerReady,
     setTeamColor: setTeamColorImpl,
     setDisplayColor: setDisplayColorImpl,
     setVisibilityRim: setVisibilityRimImpl,
