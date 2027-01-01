@@ -49,6 +49,7 @@ import {
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
 import { MatchRejoins } from './matchRejoins.js';
+import type { CareerStore } from './careerStore.js';
 import {
   DEFAULT_HISTORY_LIMIT,
   MatchAnalyticsCollector,
@@ -205,7 +206,7 @@ export class GameRoom {
     mode: GameMode,
     maxPlayers = 8,
     scrimOpts?: GameRoomScrimOptions,
-    private readonly onMatchComplete?: (summary: MatchSummaryRecord) => void,
+    private readonly onMatchComplete?: (summary: MatchSummaryRecord, owners: ReadonlyMap<string, string>) => void,
     initialSettings?: Partial<RoomSettings>,
   ) {
     this.id = id;
@@ -300,7 +301,7 @@ export class GameRoom {
       });
       if (this.onMatchComplete) {
         try {
-          this.onMatchComplete(summary);
+          this.onMatchComplete(summary, this.rejoins.matchOwners);
         } catch (cbErr) {
           console.error(
             '[DP3][MatchCompleteCallbackError]',
@@ -1219,6 +1220,7 @@ export class RoomManager {
     readonly maps: MapRepository,
     readonly maxPlayersPerRoom = 8,
     storeOpts?: MatchHistoryStore | MatchHistoryStoreOptions,
+    private readonly careers?: CareerStore,
   ) {
     this.defaultBotSkill = resolveEnvBotSkill();
     this.matchStore =
@@ -1316,7 +1318,13 @@ export class RoomManager {
     }
   }
 
-  private readonly handleMatchComplete = (summary: MatchSummaryRecord): void => {
+  private readonly handleMatchComplete = (summary: MatchSummaryRecord, owners: ReadonlyMap<string, string>): void => {
+    try {
+      this.careers?.record(summary, owners);
+    } catch (err) {
+      // Preserve the normal recap even if the private score database is unavailable.
+      console.error('[DP3][CareerWriteError]', summary.matchId, err instanceof Error ? err.name : 'write failed');
+    }
     this.recordCompletedMatch(summary);
   };
 
@@ -1359,12 +1367,17 @@ export class RoomManager {
     }
   }
 
+  private rankingRecords(): MatchSummaryRecord[] {
+    const records = this.matchStore.list();
+    return this.careers?.forRankings(records) ?? records;
+  }
+
   getArenaLeaderboard(options?: {
     limit?: number;
     mapName?: string;
     includeBots?: boolean;
   }): ArenaLeaderboardResponse {
-    return computeArenaLeaderboard(this.matchStore.list(), {
+    return computeArenaLeaderboard(this.rankingRecords(), {
       ...options,
       updatedAtMs: this.matchStore.updatedAtMs,
     });
@@ -1374,7 +1387,7 @@ export class RoomManager {
     mapLimit?: number;
     includeBots?: boolean;
   }): ServerStatsSummaryResponse {
-    return computeServerStatsSummary(this.matchStore.list(), {
+    return computeServerStatsSummary(this.rankingRecords(), {
       ...options,
       updatedAtMs: this.matchStore.updatedAtMs,
     });

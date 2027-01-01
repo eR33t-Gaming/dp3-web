@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { careerSlug } from '@dp3/sim';
 
 const SESSION_LIFETIME = 30 * 24 * 60 * 60 * 1000;
 const CODE_LIFETIME = 5 * 60_000;
@@ -241,6 +242,22 @@ export class PlayerIdentity {
     if (!account) return { enabled: true, linked: false };
     const name = this.registry.accounts[account].name;
     return { enabled: true, linked: true, name, aliases: account === this.ownerKey ? [...OWNER_NAMES] : [name] };
+  }
+
+  /** Look up a public URL only. A callsign must never be used to award a score. */
+  careerByName(input: string) {
+    if (!/^[\x20-\x7e]{1,18}$/.test(input)) return;
+    const key = input.toLowerCase();
+    const account = this.claims.get(callsignKey(careerSlug(key)));
+    const name = account && this.registry.accounts[account]?.name;
+    if (!account || !name) return;
+    const aliases = account === this.ownerKey ? [...OWNER_NAMES] : [name];
+    if (!aliases.some(a => a.toLowerCase() === key || careerSlug(a) === key)) return;
+    return { account, name, aliases, slug: careerSlug(aliases.at(-1) ?? name) };
+  }
+
+  careerName(account: string): string | undefined {
+    return this.registry.accounts[account]?.name;
   }
 
   resolve(hash: string | undefined, requested: string) {

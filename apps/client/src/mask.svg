@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 320" fill="none">
+  <defs>
+    <linearGradient id="shell" x2=".8" y2="1">
+      <stop stop-color="#768389"/><stop offset=".26" stop-color="#35434a"/><stop offset=".58" stop-color="#202c34"/><stop offset="1" stop-color="#0b1317"/>
+    </linearGradient>
+    <linearGradient id="trim" x2=".12" y2="1">
+      <stop stop-color="#b3c9c6"/><stop offset=".14" stop-color="#46575c"/><stop offset=".52" stop-color="#1f2e34"/><stop offset="1" stop-color="#0c161b"/>
+    </linearGradient>
+    <linearGradient id="glass" x1=".55" y1="0" x2=".48" y2="1">
+      <stop stop-color="#1f562f"/><stop offset=".21" stop-color="#63bc29"/><stop offset=".44" stop-color="#d1ff45"/>
+      <stop offset=".57" stop-color="#fcff90"/><stop offset=".61" stop-color="#a0e423"/><stop offset=".8" stop-color="#42891f"/><stop offset="1" stop-color="#102e28"/>
+    </linearGradient>
+    <linearGradient id="curve">
+      <stop stop-color="#123836" stop-opacity=".75"/><stop offset=".25" stop-color="white" stop-opacity=".05"/>
+      <stop offset=".55" stop-color="#305612" stop-opacity=".12"/><stop offset="1" stop-color="#063022" stop-opacity=".99"/>
+    </linearGradient>
+    <pattern id="mesh" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(26)">
+      <circle cx="3" cy="3" r="2" fill="#080e11"/>
+    </pattern>
+    <pattern id="dots" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(25)">
+      <circle cx="3" cy="3" r="1.4" fill="#d0ff68"/>
+    </pattern>
+    <path id="lens" d="M111 89C119 60 187 58 264 68Q313 74 311 95Q307 126 269 152C247 166 222 164 200 155L172 141Q161 136 153 149L143 164C132 179 115 158 111 139Q105 112 111 89Z"/>
+    <clipPath id="window"><use href="#lens"/></clipPath>
+    <path id="vent" stroke-linejoin="round" d="M197 193l76-24-67 34zM194 207l60-19-53 28zM191 221l45-14-40 23zM188 235l31-10-27 18z"/>
+  </defs>
+  <!-- Paint and halftone behind the faceplate. -->
+  <path opacity=".65" fill="url(#dots)" d="M17 254 256 4h167L150 320H20z"/>
+  <path fill="#a0fa2a" d="M45 320 349 0h47L93 320zm71 0L415 0h6L122 320zm-92-3L313 10 78 281z"/>
+  <path fill="#adff28" d="m336 146 60-30-30 24 58-8-48 24 9 14-26-9-15 35-19-22zM111 117 67 98l28 22-45 3 27 7-37 24 54-8 13 17z"/>
+  <g fill="#b4ff38">
+    <circle cx="368" cy="100" r="5"/><circle cx="378" cy="90" r="2"/><circle cx="366" cy="205" r="3"/>
+    <circle cx="398" cy="162" r="5"/><circle cx="59" cy="174" r="5"/><circle cx="47" cy="179" r="2"/>
+    <circle cx="71" cy="138" r="9"/><circle cx="38" cy="126" r="2"/><circle cx="54" cy="90" r="3"/>
+  </g>
+  <g transform="rotate(-10 222 155)">
+    <path fill="#050d11" stroke="#0a1115" stroke-width="10" d="M105 70Q149 21 316 54L348 86Q380 125 351 190L318 228 207 277 155 272 113 201 96 135z"/>
+    <path fill="url(#shell)" stroke="#53666c" stroke-width="2" d="M273 57Q361 49 369 117L359 184 326 219 248 244 282 156z"/>
+    <path fill="#0b1418" d="m312 88 57 9 1 43-66-10z"/>
+    <path fill="#b4fd31" d="m336 95 34 5v8l-35-5zm-2 14 36 5v3l-37-4z"/>
+    <path fill="url(#mesh)" d="M334 141l23 5-7 36-21 23-44 13z"/>
+    <path fill="url(#trim)" stroke="#0b1418" stroke-width="5" d="M100 89 118 48Q185 9 305 41L341 70l-12 57-20 38 11 24-79 64-52 32-42-13-36-74-12-46z"/>
+    <path fill="#101b21" d="m128 61 16-18 12-2-18 20zm21-4 18-19 12-1-18 20zm22-3 20-19 12 1-19 18zm23-2 21-17 13 2-18 16zm28 1 20-15 13 3-19 14zm26 3 19-13 10 2-15 14z"/>
+    <path fill="#4d5b60" stroke="#8fa0a5" d="M85 64Q158 24 301 52L319 63Q183 40 110 79z"/>
+    <path fill="#09151a" d="M85 64Q164 34 309 58l-15 22L117 99z"/>
+    <path fill="url(#shell)" stroke="#060e13" stroke-width="5" d="m113 134 30 28 20-27 49 31 46 1 74-51-25 67-36 48-78 45-44-8-36-69z"/>
+    <path fill="#091217" d="m108 152 19 24 17 3 20-27 35 21-21 67-26 18-32-68z"/>
+    <path fill="#2f4149" stroke="#556970" stroke-width="2" d="m128 178 15 13 20-28 19 15-2 45-24 36-23-46z"/>
+    <path stroke="#0a1217" stroke-width="5" d="m141 196 11 41m0-48 7 42m4-51 3 44m8-41-2 30"/>
+    <path fill="url(#trim)" stroke="#788d91" d="m203 177 44-2 61-30-15 35-64 58-51 29z"/>
+    <path fill="#0a1319" d="m200 185 36-4 59-23-56 60-56 40z"/>
+    <use href="#vent" fill="#597078" transform="translate(1 2)"/>
+    <use href="#vent" fill="#02080b"/>
+    <path fill="#9ee929" d="m267 220 29-36-58 50-32 22zM121 194l18 46-16-30z"/>
+    <path fill="#070f13" d="M98 84Q110 34 288 62L332 72l-10 54-48 36q-33 19-79 0l-28-13-17 22q-20 19-36-6L96 130z"/>
+    <use href="#lens" fill="url(#glass)"/>
+    <g clip-path="url(#window)">
+      <path fill="#163c25" opacity=".7" d="m99 142 29-17 15 1 11-8 17 8 27-5 20 6 11-6 18 2 4-9 16 5 29-21 30 17v55l-228 1z"/>
+      <path fill="#97db20" opacity=".62" d="m91 163 78-37 34 2 117 5-12 6-95-8 50 23-53-15-28-10-40 39z"/>
+      <path fill="#16361b" opacity=".8" d="m121 140 26-8v11l-28 22zm98-7 25-4 14 9-19 7zm54-8 22-3 3 17-25-4z"/>
+      <use href="#lens" fill="url(#curve)"/>
+      <path fill="#fff" opacity=".32" d="m137 57 58-5-54 119-17-4zm63-4 10 1-44 92-6-2zm65 4 42 9-81 97-21-6z"/>
+      <path stroke="#e9ffbd" stroke-width="3" opacity=".68" d="M114 103Q110 58 256 73"/>
+      <path fill="#fff" opacity=".62" d="m147 105 15 4 22-22-15 24 31 3-35 1-13 17 8-18z"/>
+    </g>
+    <use href="#lens" stroke="#77933a" stroke-width="2"/>
+    <path fill="#16272d" stroke="#61767b" stroke-width="3" d="m318 78 22-1 4 37-21 29-26 2 18-37z"/>
+    <circle cx="327" cy="112" r="12" fill="#081014" stroke="#728187"/>
+    <path d="m320 116 9-13h5l-9 13z" fill="#a3ff29"/>
+    <path d="m184 265 33-13 59-42-20 24-65 42-36-7-14-24 21 15z" fill="#060e12"/>
+    <path stroke="#627a80" stroke-width="2" d="m145 254 12 12 31 5 28-16"/>
+  </g>
+</svg>

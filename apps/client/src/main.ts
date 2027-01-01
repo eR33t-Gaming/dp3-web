@@ -223,11 +223,8 @@ import { WorldPickupsSystem } from './visuals/worldPickups.js';
 import { ContactShadowPool } from './visuals/contactShadows.js';
 import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
 import { displayRoomName, feedPlayerName, HUD_TEAM_COLORS, updateText } from './ui/hud/presentation.js';
-import './style.css';
-import './lobby.css';
-import './identity.css';
 import { mountDiscordIdentity } from './ui/discordIdentity.js';
-import './ui/hud/match.css';
+import { formatMapLabel } from './mapLabel.js';
 import { mapThumbnail, mountArenaPicker } from './ui/mapThumbnail.js';
 
 interface ReactiveFlagUserData {
@@ -320,15 +317,6 @@ function isAnodizedFinishId(value: unknown): value is AnodizedFinishId {
     if (ANODIZED_FINISH_LIST[i].id === value) return true;
   }
   return false;
-}
-
-function formatMapLabel(mapName: string): string {
-  const trimmed = mapName.trim();
-  if (!trimmed) return 'PBCup';
-  const low = trimmed.toLowerCase();
-  if (low === 'pbcup') return 'PBCup';
-  if (low === 'builtin_speedball') return 'Speedball';
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 function formatBarrelDisplay(barrel: string): string {

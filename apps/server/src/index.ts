@@ -43,6 +43,7 @@ import { ClientConnection, GameRoom, RoomManager } from './roomManager.js';
 import { PrecisionTicker } from './ticker.js';
 import { IdentityError, PlayerIdentity, type IdentityOptions, readSession } from './playerIdentity.js';
 import { configuredIdentity, identityApi, listenForAlex, sameSite } from './identityApi.js';
+import { CareerStore } from './careerStore.js';
 
 const PORT = Number(process.env.DP3_PORT ?? 27950);
 const HOST = process.env.DP3_HOST ?? '127.0.0.1';
@@ -120,7 +121,8 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
     ...(opts?.enablePersistence !== undefined ? { enablePersistence: opts.enablePersistence } : {}),
   };
   const matchStore = new MatchHistoryStore(storeOpts);
-  const manager = new RoomManager(maps, opts?.maxPlayersPerRoom ?? 8, matchStore);
+  const careers = identity ? new CareerStore(identity) : undefined;
+  const manager = new RoomManager(maps, opts?.maxPlayersPerRoom ?? 8, matchStore, careers);
   const activeConnections = new Set<() => void>();
   let closing = false;
   let closePromise: Promise<void> | null = null;
@@ -148,6 +150,24 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
       if (url.pathname === '/api/identity' || url.pathname.startsWith('/api/identity/')) {
         void identityApi(req, res, identity);
         return;
+      }
+      if (url.pathname.startsWith('/api/players/')) {
+        res.setHeader('Cache-Control', 'no-store, private');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        if (req.method !== 'GET') {
+          res.writeHead(405, { Allow: 'GET' });
+          return res.end(JSON.stringify({ error: 'Read only' }));
+        }
+        const slug = url.pathname.slice('/api/players/'.length);
+        let name = '';
+        try { if (slug.length <= 54 && !slug.includes('/')) name = decodeURIComponent(slug); }
+        catch { /* Malformed URL. Treat it like an unknown name. */ }
+        const viewer = identity && sameSite(req, identity, false) ? identity.account(readSession(req.headers.cookie)) : undefined;
+        const profile = careers?.profile(name, matchStore, viewer);
+        res.writeHead(profile ? 200 : 404);
+        return res.end(JSON.stringify(profile ?? { error: 'No public matches for this callsign.' }));
       }
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -434,6 +454,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
     }
   });
 
+  httpServer.once('close', () => careers?.close());
   const wss = new WebSocketServer({
     server: httpServer, path: '/ws', perMessageDeflate: false,
     verifyClient: ({ req }: { req: http.IncomingMessage }) => {
@@ -1135,6 +1156,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
       closePromise = new Promise<void>((resolve) => {
         wss.close(() => {
           if (!httpServer.listening) {
+            careers?.close();
             resolve();
             return;
           }

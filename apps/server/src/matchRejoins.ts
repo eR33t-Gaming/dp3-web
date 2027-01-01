@@ -21,10 +21,16 @@ const guestKey = (ticket: string) => 'tab:' + createHash('sha256').update(ticket
 export class MatchRejoins {
   private readonly connected = new Map<string, Seat>();
   private readonly retired = new Map<string, SavedSeat>();
+  // Kept separate from snapshots, public recaps and tab tickets. A disconnected
+  // player still earns their score even if they leave before the final whistle.
+  private readonly owners = new Map<string, string>();
+
+  get matchOwners(): ReadonlyMap<string, string> { return this.owners; }
 
   newMatch(): void {
     // Players still connected keep their current credentials. No saved score crosses a map/reset.
     this.retired.clear();
+    for (const id of this.owners.keys()) if (!this.connected.has(id)) this.owners.delete(id);
   }
 
   join(name: string, freshId: string, account?: string, ticket?: string, now = Date.now()) {
@@ -42,6 +48,7 @@ export class MatchRejoins {
     // A cloned tab or a replayed ticket never takes over a live player. Rotate on each join.
     const next = account ? undefined : randomBytes(32).toString('base64url');
     const id = saved?.id ?? freshId;
+    if (account) this.owners.set(id, account);
     this.connected.set(id, { id, name, key: next ? guestKey(next) : key });
     return { id, saved, next };
   }

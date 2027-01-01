@@ -62,6 +62,8 @@ export function resolveManualChunk(id: string): string | undefined {
   }
 
   const clean = normalized.split('?')[0];
+  // Styling shared with the profile must not preload the game and renderer via dp3-ui.
+  if (clean.endsWith('.css')) return undefined;
 
   // Strict Three.js singleton invariant (all of three/webgpu, three/tsl, three/addons in ONE chunk)
   if (clean.includes('/node_modules/three/')) {

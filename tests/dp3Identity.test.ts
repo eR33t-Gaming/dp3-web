@@ -183,6 +183,72 @@ function route(port: number | string, endpoint: string, body?: object | string, 
 }
 
 describe('identity transport', () => {
+  it('credits a linked reconnect once, shares both aliases, and keeps the account out of recaps', async () => {
+    const { server, port, open, join, close } = await serve();
+    try {
+      server.ticker.stop(); // Finish rounds deterministically, independent of bot timing.
+      const ids = server.identity!;
+      const cookie = cookieValue(ids.redeem(ids.issue(guildId, ownerId), 'Blitz', 'local'));
+      const endpoint = '/api/players/blitz';
+      expect((await route(port, endpoint)).status).toBe(404);
+      expect((await route(port, endpoint, undefined, { Cookie: cookie })).data.stats).toMatchObject({ matches: 0 });
+      expect((await route(port, endpoint, { kills: 100 })).status).toBe(405);
+      const first = await open(cookie);
+      const w = await join(first, '[eR33t]Blitz');
+      const room = server.manager.rooms.get(w.roomId)!;
+      const player = room.world.players.get(w.playerId)!;
+      const victim = [...room.world.players.values()].find(p => p.team !== player.team)!;
+      const tag = (name: string) => room.analytics.recordKill({
+        killerId: w.playerId, killerName: name, killerTeam: player.team,
+        victimId: victim.id, victimName: victim.name, victimTeam: victim.team, marker: 'autococker',
+      });
+      tag(player.name);
+      await leave(server, first, w);
+      const second = await open(cookie);
+      const rejoin = await join(second, 'Blitz', { roomId: room.id });
+      expect(rejoin.playerId).toBe(w.playerId);
+      tag('Blitz');
+      room.world.scores[player.team] = 5;
+      room.world.matchOver = true;
+      await leave(server, second, rejoin);
+      const another = await open(cookie);
+      const next = await join(another, '[eR33t]Blitz', { createNew: true });
+      const nextRoom = server.manager.rooms.get(next.roomId)!;
+      nextRoom.world.matchOver = true;
+      await leave(server, another, next);
+      const guest = await open();
+      const fake = await join(guest, 'Someone else', { createNew: true, verified: true, discordId: ownerId });
+      server.manager.rooms.get(fake.roomId)!.world.matchOver = true;
+      await leave(server, guest, fake);
+      const spectator = await open(cookie);
+      const watch = await join(spectator, 'Blitz', { createNew: true, spectate: true });
+      server.manager.rooms.get(watch.roomId)!.world.matchOver = true;
+      await leave(server, spectator, watch);
+
+      const profile = await route(port, endpoint);
+      expect(profile.status).toBe(200);
+      expect(profile.headers['cache-control']).toContain('no-store');
+      expect(profile.headers['access-control-allow-origin']).toBeUndefined();
+      expect(profile.data).toMatchObject({
+        name: '[eR33t]Blitz', aliases: ['[eR33t]Blitz', 'Blitz'], slug: 'blitz',
+        stats: { matches: 2, wins: 1, kills: 2, bestStreak: 1, bestKills: 2 },
+      });
+      expect(profile.data.recent).toHaveLength(2);
+      for (const alias of ['Blitz', 'er33tblitz', '%5BeR33t%5DBlitz']) {
+        expect((await route(port, '/api/players/' + alias)).data).toEqual(profile.data);
+      }
+      for (const bad of ['bl!tz', 'bl%2Fitz', 'BL%ZZ', 'someoneelse', '']) {
+        expect((await route(port, '/api/players/' + bad)).status).toBe(404);
+      }
+      const leaders = server.manager.getArenaLeaderboard().leaders.byKills;
+      expect(leaders.filter(p => /blitz/i.test(p.name))).toMatchObject([{ name: '[eR33t]Blitz', matches: 2, kills: 2 }]);
+      const saved = server.matchStore.list().find(m => m.roomId === room.id)!;
+      expect(saved.players.filter(p => !p.isBot)).toMatchObject([{ name: 'Blitz', kills: 2 }]);
+      const wire = JSON.stringify([profile.data, server.manager.listRecentMatches(), leaders]);
+      for (const value of [ownerId, ids.account(readSession(cookie))!, cookie.split('=')[1]]) expect(wire).not.toContain(value);
+    } finally { await close(); }
+  });
+
   it('requires same-origin JSON, never issues codes over TCP and revokes the session at logout', async () => {
     const { port, server, close, open, join } = await serve();
     try {

@@ -1,3 +1,4 @@
+import { careerSlug } from '@dp3/sim';
 import { generateDefaultCallsign } from '../core/settingsStore.js';
 
 type Profile =
@@ -24,6 +25,7 @@ export function mountDiscordIdentity(
 ) {
   const dialog = document.querySelector<HTMLDialogElement>('#identity')!;
   const open = document.querySelector<HTMLButtonElement>('#identity-open')!;
+  const career = document.querySelector<HTMLAnchorElement>('#career-link')!;
   const form = dialog.querySelector('form')!;
   const save = dialog.querySelector<HTMLButtonElement>('#identity-save')!;
   const logout = dialog.querySelector<HTMLButtonElement>('#identity-logout')!;
@@ -46,6 +48,10 @@ export function mountDiscordIdentity(
     profile = next;
     const linked = next.enabled && next.linked;
     open.hidden = !next.enabled;
+    career.hidden = !linked;
+    if (next.enabled && next.linked) {
+      career.href = '/player/' + careerSlug(next.aliases.at(-1) ?? next.name);
+    } else career.removeAttribute('href');
     open.classList.toggle('linked', linked);
     open.querySelector('span')!.textContent = linked ? 'Discord linked' : 'Link Discord';
     callsign.readOnly = linked;

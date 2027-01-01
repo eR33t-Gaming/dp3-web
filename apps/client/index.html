@@ -345,6 +345,11 @@
             <div class="play-hero-col">
               <div class="identity-label">
                 <label class="field-label" for="player-name">Callsign</label>
+                <a id="career-link" hidden>
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+                    <path d="M4 17V9m6 8V3m6 14V6"/>
+                  </svg>Career
+                </a>
                 <button type="button" id="identity-open" hidden aria-haspopup="dialog" aria-controls="identity">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path class="id-link" d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
@@ -853,7 +858,7 @@
             AlexAI will DM you a code that works once for five minutes.</p>
           <label for="identity-name">Callsign</label>
           <input type="text" id="identity-name" maxlength="18" autocomplete="off" spellcheck="false" required>
-          <p class="id-hint">First time? This name stays with your Discord account. Returning players keep their saved name.</p>
+          <p class="id-hint">Your first link reserves your name. Public matches appear on your career page. Private scrims stay private.</p>
           <label for="identity-code">Private code</label>
           <input type="text" id="identity-code" placeholder="Paste the code from AlexAI" maxlength="64" autocapitalize="characters" autocomplete="one-time-code" spellcheck="false" required>
           <p class="id-hint">Only use a code you requested. This browser stays linked for 30 days.</p>
@@ -870,6 +875,6 @@
         </div>
       </form>
     </dialog>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module" src="/src/entry.ts"></script>
   </body>
 </html>

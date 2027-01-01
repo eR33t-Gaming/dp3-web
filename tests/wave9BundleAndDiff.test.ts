@@ -609,7 +609,12 @@ describe('Wave 9 Lane 2: Vite Bundle Architecture & Code-Splitting Invariants', 
     const indexChunks = assetFiles.filter((f) => /^index-.*\.js$/.test(f));
     expect(indexChunks.length).toBe(1);
     const indexBytes = fs.statSync(path.join(assetsDir, indexChunks[0])).size;
-    expect(indexBytes).toBeLessThan(400 * 1024);
+    // The shared entry routes to either the game or the lightweight player page.
+    const gameChunks = assetFiles.filter(f => /^main-.*\.js$/.test(f));
+    expect(gameChunks).toHaveLength(1);
+    expect(indexBytes + fs.statSync(path.join(assetsDir, gameChunks[0])).size).toBeLessThan(400 * 1024);
+    expect(assetFiles.filter(f => /^career-.*\.js$/.test(f))).toHaveLength(1);
+    expect(html).not.toMatch(/rel="modulepreload"[^>]*(?:main-|dp3-|vendor-three-|career-)/);
 
     // 3. All 4 optional lazy chunks emitted AND ZERO of them modulepreloaded in dist/index.html!
     for (const lazyName of ['replay', 'practice', 'armoryBench', 'matchHeatmapCard']) {

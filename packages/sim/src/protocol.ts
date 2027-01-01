@@ -334,6 +334,41 @@ export interface MapVoteState {
   callvoteValue?: string;
 }
 
+/** A shareable URL component only. Never use a callsign to assign a score. */
+export function careerSlug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/** Public profile data. Account identifiers stay in the private score store. */
+export interface PlayerCareer {
+  name: string;
+  aliases: string[];
+  slug: string;
+  stats: {
+    matches: number;
+    wins: number;
+    kills: number;
+    deaths: number;
+    captures: number;
+    bestStreak: number;
+    bestKills: number;
+    shotsFired: number;
+    directHits: number;
+  };
+  recent: {
+    matchId: string;
+    mapName: string;
+    mapTitle: string;
+    mode: string;
+    endedAtMs: number;
+    result: -1 | 0 | 1;
+    kills: number;
+    deaths: number;
+    captures: number;
+    hasRecap: boolean;
+  }[];
+}
+
 export interface KillFeedEvent {
   id: number;
   /** Authoritative attribution. Legacy feeds can still supply only labels. */
