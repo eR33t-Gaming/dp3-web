@@ -934,6 +934,14 @@ export class MatchAnalyticsCollector {
     this.getOrCreatePlayer(p.id, p.name, p.team, Boolean(p.isBot));
   }
 
+  endLife(id: string): void {
+    const player = this.players.get(id);
+    if (!player) return;
+    player.currentStreak = 0;
+    player.chainCount = 0;
+    player.chainHighlightId = 0;
+  }
+
   recordShot(ev: RecordShotInput): void {
     this.touchTimestamp(ev.timestampMs);
     this.totalShotsFired += 1;
@@ -1261,15 +1269,15 @@ export class MatchAnalyticsCollector {
       const k = snap.kills[i];
       if (k.id <= this.lastIngestedKillId) continue;
       this.lastIngestedKillId = k.id;
-      let killerId: string | undefined;
-      let victimId: string | undefined;
+      let killerId = k.killerId;
+      let victimId = k.victimId;
       let victimOrigin: Vec3 | undefined;
       for (let j = 0; j < snap.players.length; j++) {
         const pl = snap.players[j];
         if (!killerId && pl.name === k.killerName && pl.team === k.killerTeam) {
           killerId = pl.id;
         }
-        if (!victimId && pl.name === k.victimName && pl.team === k.victimTeam) {
+        if (victimId ? pl.id === victimId : pl.name === k.victimName && pl.team === k.victimTeam) {
           victimId = pl.id;
           victimOrigin = pl.origin;
         }

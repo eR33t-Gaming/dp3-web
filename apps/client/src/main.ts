@@ -147,6 +147,7 @@ import { PointerLockGuard } from './core/pointerLockGuard.js';
 import {
   UI_SENS_MAX,
   UI_SENS_MIN,
+  generateDefaultCallsign,
   loadSettings,
   sanitizeCallsign,
   saveSettings,
@@ -221,6 +222,8 @@ import { resolveBspFloorZQ2 } from './visuals/wave2/flagBeacons.js';
 import { displayRoomName, feedPlayerName, HUD_TEAM_COLORS, updateText } from './ui/hud/presentation.js';
 import './style.css';
 import './lobby.css';
+import './identity.css';
+import { mountDiscordIdentity } from './ui/discordIdentity.js';
 import './ui/hud/match.css';
 import { mapThumbnail, mountArenaPicker } from './ui/mapThumbnail.js';
 
@@ -557,6 +560,7 @@ class Dp3WebApp {
   private readonly inviteText = document.getElementById('invite-text')!;
   private readonly clearInviteBtn = document.getElementById('clear-invite-btn') as HTMLButtonElement;
   private readonly nameInput = document.getElementById('player-name') as HTMLInputElement;
+  private discordIdentity?: ReturnType<typeof mountDiscordIdentity>;
   private readonly mapSelect = document.getElementById('map-select') as HTMLSelectElement;
   private readonly syncArenaPicker = mountArenaPicker(this.mapSelect, formatMapLabel, (name) => {
     this.inviteMapName = null;
@@ -1693,7 +1697,8 @@ class Dp3WebApp {
           this.renderRoomsListIfDirty();
           this.updateVoteUi(this.voteStateSyncPerfMs);
         } else if (msg.type === 'error') {
-          if (!this.joinedRoomId && this.lobbyInvite.scrimSlug && this.lastSession?.scrimSlug) {
+          if (!this.joinedRoomId && (msg.code === 'identity' ||
+              (this.lobbyInvite.scrimSlug && this.lastSession?.scrimSlug))) {
             // A rejected private join (e.g. full room) must leave a retryable private lobby.
             this.lastSession = null;
             this.pendingAutoRejoin = false;
@@ -1704,7 +1709,11 @@ class Dp3WebApp {
             this.hudEl.classList.add('hidden');
             this.pointerLockGuard.clearPending();
             if (document.pointerLockElement === this.canvas) document.exitPointerLock?.();
-            this.lobbyInvite.rejection = msg.message;
+            if (msg.code === 'identity') {
+              this.loadingBarrier.cancelActive();
+              this.lobbyMenu.setInMatch(false);
+              this.discordIdentity?.rejected(msg.message);
+            } else this.lobbyInvite.rejection = msg.message;
             this.syncInviteBanner();
             this.statusLine.textContent = msg.message;
           }
@@ -2778,7 +2787,7 @@ class Dp3WebApp {
     this.lobbyInvite.autoSpectate = false;
     if (this.practiceActive) this.exitSoloPractice(false);
     this.sound.unlock();
-    const callsign = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
+    const callsign = this.nameInput.value.trim().slice(0, 18) || generateDefaultCallsign();
     if (callsign !== this.settings.callsign) {
       this.settings.callsign = callsign;
       saveSettings(this.settings);
@@ -2786,16 +2795,10 @@ class Dp3WebApp {
     this.userDisconnected = false;
     const mapName = this.mapSelect.value || this.loadedMapName || 'pbcup';
     const mode = this.selectedMode;
-    if (!this.joinedRoomId) {
-      this.net.send({
-        type: 'join',
-        name: callsign,
-        mapName,
-        mode,
-        binary: true,
-      });
-    }
+    // Set up the private seat directly. Joining a public match first leaves a phantom recap row.
+    if (!this.net.isConnected()) this.net.connect();
     this.net.createScrim({
+      name: callsign,
       slug: opts?.slug,
       mapName,
       mode,
@@ -3442,6 +3445,10 @@ class Dp3WebApp {
         break;
       }
       case 'name': {
+        if (this.nameInput.readOnly) {
+          this.dp2Console.cvars.set('name', this.nameInput.value, { silent: true });
+          break;
+        }
         const cleaned = sanitizeCallsign(String(value)) ?? this.settings.callsign;
         this.settings.callsign = cleaned;
         this.nameInput.value = cleaned;
@@ -4057,12 +4064,21 @@ class Dp3WebApp {
     });
     document.getElementById('sb-close')?.addEventListener('click', () => this.scoreboardHud.setVisible(false));
 
-    this.nameInput.addEventListener('change', () => {
-      const cleaned = this.nameInput.value.trim().slice(0, 18) || 'Blitz';
+    const setCallsign = (cleaned: string) => {
       this.nameInput.value = cleaned;
+      this.nameInput.removeAttribute('aria-invalid');
       this.settings.callsign = cleaned;
       this.dp2Console.cvars.set('name', cleaned, { silent: true });
       saveSettings(this.settings);
+    };
+    this.discordIdentity = mountDiscordIdentity(this.nameInput, setCallsign, () => {
+      // Refresh the lobby socket so its handshake uses the current HttpOnly cookie.
+      this.net.disconnect();
+      this.net.connect();
+    }, () => !this.joinedRoomId && !this.pendingAutoRejoin && !this.practiceActive &&
+      !this.lobbyEl.classList.contains('hidden'));
+    this.nameInput.addEventListener('change', () => {
+      if (!this.nameInput.readOnly) setCallsign(sanitizeCallsign(this.nameInput.value) ?? generateDefaultCallsign());
     });
 
     for (const btn of this.presetBtns) {

@@ -327,6 +327,9 @@ export interface MapVoteState {
 
 export interface KillFeedEvent {
   id: number;
+  /** Authoritative attribution. Legacy feeds can still supply only labels. */
+  killerId?: string;
+  victimId?: string;
   killerName: string;
   killerTeam: TeamId;
   victimName: string;
@@ -455,6 +458,8 @@ export type ClientMessage =
   | {
       type: 'join';
       name: string;
+      /** Opaque one-use proof for guest score recovery, never a roster ID. */
+      rejoinTicket?: string;
       roomId?: string;
       mapName?: string;
       mode?: GameMode;
@@ -473,9 +478,12 @@ export type ClientMessage =
   | { type: 'drop_item'; kind: DropItemKind }
   | { type: 'empty_co2' }
   | { type: 'switch_map'; mapName: string; mode?: GameMode }
-  | { type: 'create_room'; mapName: string; mode: GameMode; botSkill?: BotSkillPreset }
+  | { type: 'create_room'; name?: string; mapName: string; mode: GameMode; botSkill?: BotSkillPreset }
   | {
       type: 'create_scrim';
+      name?: string;
+      binary?: boolean;
+      rejoinTicket?: string;
       slug?: string;
       mapName?: string;
       mode?: GameMode;
@@ -523,6 +531,8 @@ export type ServerMessage =
   | {
       type: 'welcome';
       playerId: string;
+      /** Sent only to the joining connection, excluded from snapshots and room metadata. */
+      rejoinTicket?: string;
       roomId: string;
       mapName: string;
       mapSource: 'bsp' | 'builtin';
@@ -564,4 +574,4 @@ export type ServerMessage =
   | { type: 'chat'; event: ChatMessageEvent }
   | { type: 'pong'; clientTimeMs: number; serverTimeMs: number }
   | { type: 'server_ping'; nonce: number; serverTimeMs: number }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; code?: 'identity' };

@@ -123,6 +123,20 @@ export function computeReconnectDelayMs(
  *    all reconnect timers immediately.
  */
 export class Dp3NetClient {
+  private rejoinTicket: string | undefined;
+
+  // Tab-scoped, one-use score recovery only. Discord sign-in is a separate HttpOnly cookie.
+  private tabTicket(value?: string): string | undefined {
+    if (value) this.rejoinTicket = value;
+    try {
+      if (value) globalThis.sessionStorage?.setItem('dp3.rejoin', value);
+      else this.rejoinTicket ??= globalThis.sessionStorage?.getItem('dp3.rejoin') ?? undefined;
+    } catch {
+      // Private browsing can deny storage. In-memory reconnects still work.
+    }
+    return this.rejoinTicket;
+  }
+
   private ws: WebSocket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private warmupPingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -361,9 +375,10 @@ export class Dp3NetClient {
     return Boolean(this.ws && this.ws.readyState === getWsOpenState());
   }
 
-  createScrim(opts?: { slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }): void {
+  createScrim(opts?: { name?: string; slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }): void {
     this.send({
       type: 'create_scrim',
+      ...(opts?.name ? { name: opts.name, binary: true } : {}),
       ...(opts?.slug ? { slug: opts.slug } : {}),
       ...(opts?.mapName ? { mapName: opts.mapName } : {}),
       ...(opts?.mode ? { mode: opts.mode } : {}),
@@ -568,6 +583,10 @@ export class Dp3NetClient {
         } else if (msg.type === 'server_ping') {
           this.send({ type: 'server_pong', nonce: msg.nonce });
         } else if (msg.type === 'welcome') {
+          if (msg.rejoinTicket) {
+            this.tabTicket(msg.rejoinTicket);
+            delete msg.rejoinTicket;
+          }
           this.decodeCtx.slotToPlayer.clear();
           this.binaryActive = Boolean(msg.binaryEnabled);
           this.confirmRecoveredSession();
@@ -759,7 +778,8 @@ export class Dp3NetClient {
 
   send(msg: ClientMessage): void {
     if (this.ws && this.ws.readyState === getWsOpenState()) {
-      this.ws.send(JSON.stringify(msg));
+      const ticket = (msg.type === 'join' && !msg.createNew) || msg.type === 'create_scrim' ? this.tabTicket() : undefined;
+      this.ws.send(JSON.stringify(ticket ? { ...msg, rejoinTicket: ticket } : msg));
       return;
     }
     // P1-04: Queue pre-open join / create_scrim requests so early clicks never silently drop!

@@ -1,0 +1,44 @@
+/* Share the lobby's type and signal color without affecting the in-game HUD. */
+#lobby-overlay .identity-label {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  margin:-5px 0 4px; min-height:25px;
+}
+#lobby-overlay .identity-label label { margin:0; }
+#identity-open, #identity button { font-family:var(--font-sans); cursor:pointer; }
+#identity-open {
+  display:inline-flex; gap:6px; align-items:center; padding:5px 0 5px 9px; border:0;
+  color:#e5e9ff; background:none; font-size:13px; font-weight:700;
+}
+#identity-open:hover, #identity-open.linked { color:var(--signal); }
+#identity-open[hidden], #identity [hidden], #identity-open.linked .id-link, #identity-open:not(.linked) .id-check { display:none; }
+#lobby-overlay .callsign-input[readonly] { border-color:#a1fa385c; }
+#identity {
+  --signal:#9dff22; width:min(418px,calc(100vw - 28px)); max-height:calc(100dvh - 28px);
+  margin:auto; padding:0; border:1px solid #ffffff36; border-radius:12px; color:#f4f6f7;
+  background:#10161b; box-shadow:0 20px 100px #000b; color-scheme:dark;
+  font:500 15px/1.48 var(--font-sans); text-align:left;
+}
+#identity::backdrop { background:#02060ad9; }
+#identity form { padding:clamp(18px,4vw,26px); }
+#identity .identity-head, #identity .id-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+#identity h2 { color:inherit; margin:0; font:800 24px/1.1 var(--font-sans); letter-spacing:-.035em; }
+#identity p { margin:12px 0; color:#d4dbe2; }
+#identity button { border:0; color:inherit; background:none; padding:0; font-weight:700; }
+#identity .id-close { font:400 25px/32px var(--font-sans); width:32px; margin-right:-6px; color:#cdd6db; }
+#identity a { color:var(--signal); text-underline-offset:3px; white-space:nowrap; }
+#identity #identity-copy { color:#fff; border:1px solid #ffffff45; border-radius:4px; background:#ffffff0a; font:650 13px var(--font-mono); padding:3px 7px; }
+#identity label { display:block; margin:18px 0 5px; font-size:13px; font-weight:700; }
+#identity input, #identity select {
+  width:100%; min-height:44px; border:1px solid #ffffff45; border-radius:6px; padding:10px 12px;
+  color:#fff; background:#070b0f; font:600 16px/1.3 var(--font-sans);
+}
+#identity input::placeholder { font-size:14px; color:#97a4b1; font-weight:500; }
+#identity .id-hint { margin:7px 0; color:#adbac4; font-size:13px; }
+#identity-feedback:not(:empty) { margin:13px 0 0; color:var(--signal); font-size:14px; }
+#identity-feedback.invalid { color:#ffb2a3; }
+#identity .id-actions { margin-top:20px; }
+#identity #identity-save { padding:13px 15px; flex:1; background:var(--signal); color:#0d1705; border-radius:6px; font-size:16px; }
+#identity #identity-logout { padding:13px 12px 13px 0; font-size:14px; }
+#identity #identity-save:hover { background:#baff67; }
+#identity button:disabled { opacity:.6; cursor:wait; }
+#identity :focus-visible, #identity-open:focus-visible { outline:2px solid var(--signal); outline-offset:3px; }

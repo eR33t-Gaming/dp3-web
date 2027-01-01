@@ -342,7 +342,16 @@
         >
           <div class="play-tab-grid">
             <div class="play-hero-col">
-              <label class="field-label" for="player-name">Callsign</label>
+              <div class="identity-label">
+                <label class="field-label" for="player-name">Callsign</label>
+                <button type="button" id="identity-open" hidden aria-haspopup="dialog" aria-controls="identity">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path class="id-link" d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
+                    <path class="id-check" d="m3 5 9-3 9 3v6c0 5-5 9-9 11-4-2-9-6-9-11zM8 12l3 3 5-6"/>
+                  </svg>
+                  <span>Link Discord</span>
+                </button>
+              </div>
               <input
                 id="player-name"
                 class="text-input callsign-input"
@@ -831,6 +840,35 @@
     <!-- Full-Screen 3D WebGPU Armory Gun Bench Studio Overlay -->
     <div id="armory-bench-root" class="armory-bench-root hidden" role="dialog" aria-label="3D Armory Gun Bench"></div>
 
+    <dialog id="identity" aria-labelledby="identity-title">
+      <form method="dialog" autocomplete="off">
+        <div class="identity-head">
+          <h2 id="identity-title">Protect your callsign</h2>
+          <button type="button" class="id-close" aria-label="Close">×</button>
+        </div>
+        <div id="identity-connect">
+          <p>Send <button type="button" id="identity-copy" title="Copy command">!dp3 link</button> in
+            <a href="https://discord.com/channels/552524857875628042/552553133742489601" target="_blank" rel="noopener noreferrer">#paintball ↗</a>.
+            AlexAI will DM you a code that works once for five minutes.</p>
+          <label for="identity-name">Callsign</label>
+          <input type="text" id="identity-name" maxlength="18" autocomplete="off" spellcheck="false" required>
+          <p class="id-hint">First time? This name stays with your Discord account. Returning players keep their saved name.</p>
+          <label for="identity-code">Private code</label>
+          <input type="text" id="identity-code" placeholder="Paste the code from AlexAI" maxlength="64" autocapitalize="characters" autocomplete="one-time-code" spellcheck="false" required>
+          <p class="id-hint">Only use a code you requested. This browser stays linked for 30 days.</p>
+        </div>
+        <div id="identity-linked" hidden>
+          <p>Your callsign belongs to your Discord account. Signing out of this browser keeps it protected.</p>
+          <label for="identity-alias">Play as</label>
+          <select id="identity-alias"></select>
+        </div>
+        <div id="identity-feedback" role="status" aria-live="polite"></div>
+        <div class="id-actions">
+          <button type="button" id="identity-logout" hidden>Sign out</button>
+          <button type="submit" id="identity-save">Link Discord</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

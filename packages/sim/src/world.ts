@@ -5526,6 +5526,8 @@ export class MatchWorld {
       }
       this.recentKills.push({
         id: this.nextEventId++,
+        killerId: killer.id,
+        victimId: victim.id,
         killerName: killer.name,
         killerTeam: killer.team,
         victimName: victim.name,

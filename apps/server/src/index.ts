@@ -40,6 +40,8 @@ import {
 } from './matchStore.js';
 import { ClientConnection, GameRoom, RoomManager } from './roomManager.js';
 import { PrecisionTicker } from './ticker.js';
+import { IdentityError, PlayerIdentity, type IdentityOptions, readSession } from './playerIdentity.js';
+import { configuredIdentity, identityApi, listenForAlex, sameSite } from './identityApi.js';
 
 const PORT = Number(process.env.DP3_PORT ?? 27950);
 const HOST = process.env.DP3_HOST ?? '127.0.0.1';
@@ -99,6 +101,7 @@ function clampFinite(value: unknown, min: number, max: number, fallback: number)
 }
 
 export interface CreateDp3ServerOptions {
+  identity?: IdentityOptions;
   pballDir?: string;
   maxPlayersPerRoom?: number;
   dataDir?: string | null;
@@ -108,6 +111,7 @@ export interface CreateDp3ServerOptions {
 
 export function createDp3Server(opts?: CreateDp3ServerOptions) {
   const startedAtMs = Date.now();
+  const identity = opts?.identity ? new PlayerIdentity(opts.identity) : undefined;
   const maps = new MapRepository(opts?.pballDir);
   const storeOpts: MatchHistoryStoreOptions = {
     ...(opts?.dataDir !== undefined ? { dataDir: opts.dataDir } : {}),
@@ -139,6 +143,11 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
         return;
       }
 
+      // Private responses must stay out of the public, cross-origin telemetry routes.
+      if (url.pathname === '/api/identity' || url.pathname.startsWith('/api/identity/')) {
+        void identityApi(req, res, identity);
+        return;
+      }
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
       if (req.method === 'OPTIONS') {
@@ -424,7 +433,14 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
     }
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws', perMessageDeflate: false });
+  const wss = new WebSocketServer({
+    server: httpServer, path: '/ws', perMessageDeflate: false,
+    verifyClient: ({ req }: { req: http.IncomingMessage }) => {
+      // Non-browser guests can connect without a cookie. Reject cross-site handshakes.
+      if (!identity || (!req.headers.origin && !req.headers.cookie)) return true;
+      return sameSite(req, identity, true);
+    },
+  });
   let nextClientSeq = 1;
   const scratchInput: PlayerInputPacket = {
     seq: 0,
@@ -440,7 +456,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
     throwSmoke: false,
   };
 
-  wss.on('connection', (ws: WebSocket) => {
+  wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     if (closing) {
       try {
         ws.terminate();
@@ -450,7 +466,12 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
       return;
     }
 
-    const playerId = `p_${nextClientSeq++}_${Math.random().toString(36).slice(2, 6)}`;
+    const newPlayerId = () => `p_${nextClientSeq++}_${Math.random().toString(36).slice(2, 6)}`;
+    let playerId = newPlayerId();
+    const session = identity ? readSession(req.headers.cookie) : undefined;
+    let account: string | undefined;
+    let rejoinTicket: string | undefined;
+    let joinedBefore = false;
     let currentRoom: GameRoom | null = null;
     let displayName = `Player${nextClientSeq}`;
     let nextPingNonce = 1;
@@ -512,6 +533,15 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
 
     const sendServerPingChallenge = () => {
       if (cleanedUp || closing || !currentRoom || ws.readyState !== WebSocket.OPEN) return;
+      if (identity) {
+        try {
+          if (identity.resolve(session, displayName).account !== account) throw new IdentityError(401, 'Sign in again.');
+        } catch {
+          // Recheck expiry, sign-out and new reservations even on an open socket.
+          ws.close(1008, 'Identity changed');
+          return;
+        }
+      }
       const nonce = nextPingNonce++;
       if (nextPingNonce > 0x7fffffff) nextPingNonce = 1;
       if (pendingPings.size >= 16) {
@@ -554,6 +584,20 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
       }, 1500);
     };
 
+    const enter = (room: GameRoom, spectate: boolean, proof?: string): boolean => {
+      if (joinedBefore) conn.id = newPlayerId();
+      const grant = room.joinHuman(conn, displayName, spectate, account, proof);
+      if (!grant) {
+        conn.send({ type: 'error', code: 'identity', message: 'You are already playing in this room. Close the other tab first.' });
+        return false;
+      }
+      currentRoom = room;
+      playerId = conn.id;
+      rejoinTicket = grant.ticket;
+      joinedBefore = true;
+      return true;
+    };
+
     const sendWelcome = (room: GameRoom, includeMeta = false) => {
       const summaries = manager.listSummariesForRoom(room.id);
       const scrim = room.world.scrim
@@ -565,6 +609,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
       conn.send({
         type: 'welcome',
         playerId,
+        ...(rejoinTicket ? { rejoinTicket } : {}),
         roomId: room.id,
         mapName: room.world.map.name,
         mapSource: room.world.map.source,
@@ -705,6 +750,21 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
         const msg = parsed as ClientMessage;
         if (typeof msg.type !== 'string') return;
+        if (msg.type === 'join' || msg.type === 'create_room' || msg.type === 'create_scrim') {
+          const raw = typeof msg.name === 'string' ? msg.name : '';
+          const clean = raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 20) || displayName || 'Player';
+          if (identity) {
+            try {
+              const user = identity.resolve(session, raw.trim() ? raw : clean);
+              displayName = user.name;
+              account = user.account;
+            } catch (err) {
+              conn.send({ type: 'error', code: 'identity',
+                message: err instanceof IdentityError ? err.message : 'Could not verify your callsign.' });
+              return;
+            }
+          } else displayName = clean;
+        }
 
         if (msg.type === 'ping') {
           // Echo client-side display ping ONLY — authoritative RTT is strictly server-measured!
@@ -763,8 +823,8 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             typeof msg.botsEnabled === 'boolean' ? msg.botsEnabled : undefined,
             requestedBotSkill ? { botSkill: requestedBotSkill } : undefined,
           );
-          currentRoom = room;
-          room.addHuman(conn, displayName);
+          if (typeof msg.binary === 'boolean') conn.binary = msg.binary;
+          if (!enter(room, false, msg.rejoinTicket ?? rejoinTicket)) return;
           sendWelcome(room, true);
           broadcastMetaToOthers(room);
           startServerPingLoop();
@@ -796,9 +856,6 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             }
           }
           leaveCurrentRoom();
-          const rawName = typeof msg.name === 'string' ? msg.name : '';
-          displayName =
-            rawName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 20) || displayName || 'Player';
           conn.binary = Boolean(msg.binary);
           const requestedMode = isGameMode(msg.mode) ? msg.mode : undefined;
           const requestedMap =
@@ -816,9 +873,8 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
           } else {
             room = manager.assignRoomForJoin(requestedRoomId, requestedMap, requestedMode);
           }
-          currentRoom = room;
           const isSpectate = msg.spectate === true;
-          room.addHuman(conn, displayName, isSpectate);
+          if (!enter(room, isSpectate, msg.rejoinTicket ?? rejoinTicket)) return;
           if (!room.isScrim) {
             manager.ensureWarmOverflowRoom(room.id);
           }
@@ -1023,8 +1079,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             createdMode,
             requestedBotSkill ? { botSkill: requestedBotSkill } : undefined,
           );
-          currentRoom = created;
-          created.addHuman(conn, displayName);
+          if (!enter(created, false)) return;
           manager.ensureWarmOverflowRoom(created.id);
           sendWelcome(created);
           startServerPingLoop();
@@ -1047,6 +1102,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
 
   return {
     httpServer,
+    identity,
     wss,
     manager,
     matchStore: manager.matchStore,
@@ -1092,8 +1148,12 @@ const isMain =
   (resolvedEntry.endsWith(path.join('apps', 'server', 'src', 'index.ts')) ||
     resolvedEntry.endsWith(path.join('apps', 'server', 'dist', 'index.js')));
 if (isMain) {
-  const srv = createDp3Server({ enablePersistence: true });
+  const srv = createDp3Server({ enablePersistence: true, identity: configuredIdentity(process.env) });
   srv.httpServer.listen(PORT, HOST, () => {
+    if (srv.identity) {
+      const ipc = listenForAlex(srv.identity);
+      srv.httpServer.once('close', () => ipc.close());
+    }
     const pballInfo = srv.maps.pballDir
       ? `mounted read-only from ${srv.maps.pballDir} (${srv.maps.listCatalog().length} featured maps)`
       : 'standalone clean-room mode (builtin_speedball)';

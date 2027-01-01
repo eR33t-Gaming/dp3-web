@@ -47,6 +47,7 @@ import {
   normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
+import { MatchRejoins } from './matchRejoins.js';
 import {
   DEFAULT_HISTORY_LIMIT,
   MatchAnalyticsCollector,
@@ -184,6 +185,7 @@ export class GameRoom {
   bots: BotDirector;
   analytics!: MatchAnalyticsCollector;
   readonly clients = new Map<string, ClientConnection>();
+  private readonly rejoins = new MatchRejoins();
   private readonly createdAtMs = Date.now();
   private lastTickTimeMs = Date.now();
   private accumulatorMs = 0;
@@ -241,6 +243,7 @@ export class GameRoom {
   }
 
   private resetAnalytics(startedAtMs = Date.now()): void {
+    this.rejoins.newMatch();
     const safeStartedAtMs =
       typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
     this.analytics = new MatchAnalyticsCollector({
@@ -558,8 +561,23 @@ export class GameRoom {
     }
   }
 
-  addHuman(conn: ClientConnection, name: string, spectate = false): void {
-    const team = this.chooseHumanJoinTeam();
+  /** Resume only after disconnect. Preserve score, never inventory, a live streak or voice state. */
+  joinHuman(conn: ClientConnection, name: string, spectate: boolean, account?: string, ticket?: string) {
+    const grant = this.rejoins.join(name, conn.id, account, ticket);
+    if (!grant) return null;
+    conn.id = grant.id;
+    this.addHuman(conn, name, spectate, grant.saved?.team);
+    const player = this.world.players.get(conn.id);
+    if (player && grant.saved) Object.assign(player, grant.saved.totals);
+    return { ticket: grant.next };
+  }
+
+  addHuman(conn: ClientConnection, name: string, spectate = false, priorTeam?: TeamId): void {
+    let team = this.chooseHumanJoinTeam();
+    if (priorTeam && priorTeam <= this.world.activeTeamCount && !this.world.scrim?.teamsLocked) {
+      const { teamCounts, botCounts } = this.getActiveTeamStats();
+      if (teamCounts[priorTeam] - botCounts[priorTeam] < this.getTeamHumanCap()) team = priorTeam;
+    }
     if (!spectate) {
       this.world.retireOneBot(team);
     }
@@ -584,6 +602,10 @@ export class GameRoom {
   removeHuman(playerId: string, nowMs = Date.now()): void {
     const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
     const hadClient = this.clients.delete(playerId);
+    if (hadClient) {
+      this.rejoins.leave(playerId, this.world.players.get(playerId), safeNowMs);
+      this.analytics.endLife(playerId);
+    }
     this.chatTimestamps.delete(playerId);
     try {
       this.world.removePlayer(playerId);
@@ -1638,7 +1660,9 @@ export class RoomManager {
     }
     if (publicRooms.length > 1) {
       const empties = publicRooms.filter((r) => r.humanCount === 0);
-      const removable = empties.filter((r) => r.id !== protectRoomId);
+      // Keep one warm room. Prefer the one that just emptied so a refresh can resume its match.
+      const removable = empties.filter((r) => r.id !== protectRoomId)
+        .sort((a, b) => (b.emptySinceMs ?? 0) - (a.emptySinceMs ?? 0));
       let remainingEmpties = empties.length;
       while (remainingEmpties > 1 && removable.length > 0 && publicRooms.length > 1) {
         const drop = removable.pop()!;
