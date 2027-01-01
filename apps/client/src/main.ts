@@ -664,6 +664,9 @@ class Dp3WebApp {
   private currentCollider: BspCollider | null = null;
   private worldScene: BuiltBspScene | null = null;
   private mapGroup: THREE.Group | null = null;
+  // A URL-only art study. Ordinary joins keep the stock map and asset budget.
+  private readonly blitzStudy = new URLSearchParams(window.location.search).get('blitzOpen');
+  private blitzView: import('./render/blitzOpen/index.js').BlitzStudy | null = null;
   private loadedMapName = '';
   private mapLoadTarget = '';
   private mapLoadPromise: Promise<void> | null = null;
@@ -5911,6 +5914,8 @@ class Dp3WebApp {
             this.engine.setUnderwaterState(false);
             this.cancelGrenadeCook();
 
+            this.blitzView?.dispose();
+            this.blitzView = null;
             if (this.mapGroup) {
               this.engine.scene.remove(this.mapGroup);
               this.mapGroup = null;
@@ -5975,10 +5980,16 @@ class Dp3WebApp {
                 ? [...built.streamingPromises]
                 : [built.streamingDone];
 
-            const skyCandidate = entry?.recommendedSky ?? targetMap.sky;
+            const showcase = targetMap.name === 'blitz' && targetMap.source === 'bsp'
+              && (this.blitzStudy === 'day' || this.blitzStudy === 'dusk');
+            const dusk = showcase && this.blitzStudy === 'dusk';
+            const skyCandidate = dusk ? 'dp3sky_pbcup_a' : (entry?.recommendedSky ?? targetMap.sky);
+            const studyModule = showcase
+              ? import('./render/blitzOpen/index.js').catch(() => null)
+              : null;
             const skyPromise: Promise<void> =
               targetMap.source === 'bsp'
-                ? this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
+                ? this.assetLoader.loadSkyCube(skyCandidate, dusk ? '.tga' : assets?.skyExtension).then((skyCube) => {
                     if (this.mapLoadGen === loadGen && skyCube) {
                       this.engine.configureLightingForMap(targetMap, skyCube);
                       this.engine.applyAtmospherePack(this.atmosphere, this.settings.atmosphere);
@@ -5999,6 +6010,16 @@ class Dp3WebApp {
                     : 'Textures & sky ready';
               report(frac, label);
             });
+            if (studyModule) {
+              const preview = await studyModule;
+              if (preview && this.mapLoadGen === loadGen && this.mapGroup === built.group) {
+                try {
+                  this.blitzView = preview.mountBlitzOpen(built.group, this.engine, dusk);
+                } catch (error) {
+                  console.warn('[Blitz Open] Using original geometry', error);
+                }
+              }
+            }
           },
           loadModels: async (report) => {
             if (loadFailed || this.mapLoadGen !== loadGen) return;
