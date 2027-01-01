@@ -191,6 +191,25 @@
 .flag-banner { border-color: #ffda6e; color: #ffe89d; }
 .flag-banner::before { content: '⚑ '; }
 
+/* Leave the middle of the play clear during a public CTF respawn. */
+.elim-overlay.ctf-wait {
+  top: auto;
+  bottom: 16%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 92vw;
+  padding: .75em 1.05em;
+  background: rgba(9, 15, 21, .89);
+  border: 1px solid #ffffff2b;
+  border-radius: .45em;
+  pointer-events: none;
+  font: 600 clamp(12px, .9vw, 16px)/1.35 var(--readout);
+}
+.ctf-wait .elim-title, .ctf-wait .elim-sub { display: inline; font-size: 1em; }
+.ctf-wait .elim-title { color: #ff989a; text-transform: uppercase; letter-spacing: .06em; }
+.ctf-wait .elim-sub { color: white; margin-left: .5em; font-variant-numeric: tabular-nums; }
+#ctf-points { margin-top: .32em; color: #c1ced6; font-size: .89em; }
+
 /* Keep telemetry and chat clear of both the controls and each other. */
 #hud #dp3-playtest-hud, #hud #dp3-chat-hud {
   left: var(--safe-x);
@@ -434,7 +453,6 @@ body.dp3-watching .dp3-capture-toast { bottom: var(--match-toast-bottom); }
   .sb-team-head { gap: .62em; }
   .sb-row { grid-template-columns: minmax(0, 1fr) 2.15em 2.15em 2.55em 2.55em 3em 3.8em; }
   .scoreboard .sb-team-btn { padding: .56em; }
-  .team-goggle-badge { top: calc(100% + .4em); right: auto; left: 0; }
   .hud-top-left:has(#frametime-wrap:not(.hidden)) { top: 110px; }
 }
 @media (max-width: 965px) {
@@ -452,7 +470,17 @@ body.dp3-watching .dp3-capture-toast { bottom: var(--match-toast-bottom); }
   .hud-top-right { top: 102px; }
   .controls-hint { display: none; }
 }
+@media (max-width: 780px) {
+  /* Reserve the badge row so it never covers flag or round announcements. */
+  .team-goggle-badge { top: calc(100% + .4em); right: auto; left: 0; }
+  .score-hud-row:has(.team-goggle-badge:not(.hidden)) { margin-bottom: 2.2em; }
+}
+/* Keep the wait clock and current objective unobstructed on compact HUDs. */
+@media (max-width: 1080px) {
+  #hud:has(#elim-overlay.ctf-wait:not(.hidden)) .hud-bottom-right { display: none; }
+}
 @media (max-width: 680px) {
+  #hud:has(#announce-banner:not(.hidden), #flag-banner:not(.hidden)) :is(#speed-chip, #room-chip) { display: none; }
   .scoreboard { font-size: clamp(12px, 3.45vw, 15px); padding: .75em .55em; width: 98vw; }
   .sb-row { grid-template-columns: minmax(0, 1fr) 1.8em 1.8em 2.25em 2.25em 2.85em 3.55em; padding: 0 .18em 0 .42em; }
   .sb-col-player { gap: .38em; }

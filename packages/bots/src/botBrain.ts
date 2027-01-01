@@ -31,6 +31,7 @@ import {
   MAX_PATH_LEN,
   NAV_GRAPH_CACHE,
 } from './navGraph.js';
+import { BotMotion } from './botMotion.js';
 import {
   BotRole,
   BotSkillProfile,
@@ -298,6 +299,8 @@ interface BotMemory {
   role: BotRole;
   lane: -1 | 0 | 1;
   stagger: number;
+  motion: BotMotion;
+  coverNode: number;
   escortCarrierId: string | null;
   priorityThreatId: string | null;
   rolloutKind: RolloutTargetKind;
@@ -315,9 +318,12 @@ interface BotMemory {
   wasAlive: boolean;
   // Combat, snap-shooting & CO2-gated suppression state
   targetId: string | null;
+  carriedFlagId: string | null;
   targetDistSq: number;
   hadTargetLastTick: boolean;
   firstSeenMs: number;
+  noticeAtMs: number;
+  reactAtMs: number;
   lastSeenMs: number;
   lastSeenX: number;
   lastSeenY: number;
@@ -391,6 +397,7 @@ function wrapAngleDelta(delta: number): number {
 
 export class BotDirector {
   readonly nav: BspNavGraph;
+  private nextLaneSmokeMs = 0;
   private readonly memories = new Map<string, BotMemory>();
   private readonly playersBuf: SimPlayer[] = [];
   private readonly teamAssignCount: Record<TeamId, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
@@ -536,6 +543,8 @@ export class BotDirector {
         role: roleOrder[ord % roleOrder.length],
         lane: laneOrder[ord % laneOrder.length],
         stagger: bot.slot & 3,
+        motion: new BotMotion(),
+        coverNode: -1,
         escortCarrierId: null,
         priorityThreatId: null,
         rolloutKind: 'none',
@@ -550,9 +559,12 @@ export class BotDirector {
         spawnTimeMs: now,
         wasAlive: false,
         targetId: null,
+        carriedFlagId: null,
         targetDistSq: Infinity,
         hadTargetLastTick: false,
         firstSeenMs: 0,
+        noticeAtMs: 0,
+        reactAtMs: 0,
         lastSeenMs: -10000,
         lastSeenX: 0,
         lastSeenY: 0,
@@ -737,6 +749,24 @@ export class BotDirector {
     }
 
     return found && bestScore < 100000;
+  }
+
+  private get publicTeamFlags(): boolean {
+    return this.world.mode === 'ctf' && !!this.world.settings.publicCtfRounds &&
+      !this.world.scrim?.isScrim && this.world.flags.length > 1;
+  }
+
+  private canScreenLane(bot: SimPlayer, mem: BotMemory, now: number): boolean {
+    // One team-wide screen at a time. Don't cover a flag run or replace a
+    // player's smoke while it is in flight or still hanging over a lane.
+    if (now < this.nextLaneSmokeMs || !this.publicTeamFlags ||
+        this.world.settings.smokeGrenadesEnabled === false || this.world.smokeClouds.length ||
+        this.anyCarriers.length || this.aliveCounts[bot.team] < 2 ||
+        bot.smokeGrenades <= 0 || bot.smokeHeld || now < bot.nextSmokeMs ||
+        bot.pmove.ducked || !mem.muzzleClear || now - mem.firstSeenMs < 150 ||
+        mem.targetDistSq < 265 * 265 || mem.targetDistSq > 850 * 850) return false;
+    for (const grenade of this.world.grenades) if (grenade.kind === 'smoke') return false;
+    return true;
   }
 
   private findNearbyDroppedGearGoal(bot: SimPlayer, now: number, outGoal: Vec3): boolean {
@@ -1020,7 +1050,8 @@ export class BotDirector {
     }
 
     // 1c. Opportunistic nearby safe dropped upgrade / needed CO2 within ~160u (skipped during final-60s urgency!)
-    if (!endgameUrgent && !isInstagib && !mem.targetId && this.findNearbyDroppedGearGoal(bot, now, SCRATCH_GOAL)) {
+    const flagRun = this.publicTeamFlags && mem.role === 'runner';
+    if (!flagRun && !endgameUrgent && !isInstagib && !mem.targetId && this.findNearbyDroppedGearGoal(bot, now, SCRATCH_GOAL)) {
       mem.detourActive = true;
       this.setGoal(mem, SCRATCH_GOAL[0], SCRATCH_GOAL[1], SCRATCH_GOAL[2]);
       return;
@@ -1113,7 +1144,7 @@ export class BotDirector {
       //     Anchors burst to forward home bunkers; Runners blast down lane toward center/enemy flag!
       const timeAliveMs = now - mem.spawnTimeMs;
       const isCenterFlag = this.world.flags.length === 1 && this.world.flags[0].team === 0;
-      if (!endgameUrgent && timeAliveMs < OPENING_ROLLOUT_DURATION_MS) {
+      if (!flagRun && !endgameUrgent && timeAliveMs < OPENING_ROLLOUT_DURATION_MS) {
         const myNodeRoll = this.nav.nearestNode(bot.pmove.origin);
         const myCompRoll = myNodeRoll >= 0 ? this.nav.componentId[myNodeRoll] : this.nav.mainComponent;
         if (
@@ -1443,6 +1474,10 @@ export class BotDirector {
         inp.pitch = bot.pitch;
         const mem = this.memories.get(bot.id);
         if (mem) {
+          // A survivor also starts from a new spawn. Discard the previous
+          // lane, cover and escape plan on the first active tick.
+          mem.wasAlive = false;
+          mem.motion.reset();
           mem.targetId = null;
           mem.hadTargetLastTick = false;
           mem.lastSeenMs = -10000;
@@ -1597,6 +1632,11 @@ export class BotDirector {
       // Fresh respawn reset!
       if (!mem.wasAlive) {
         mem.wasAlive = true;
+        mem.motion.reset();
+        mem.aimErrorYaw = mem.aimErrorPitch = 0;
+        mem.aimTargetYawErr = mem.aimTargetPitchErr = 0;
+        mem.nextJitterMs = 0;
+        mem.coverNode = -1;
         mem.spawnTimeMs = now;
         mem.pathLen = 0;
         mem.pathIdx = 0;
@@ -1675,8 +1715,9 @@ export class BotDirector {
       // 1. Staggered zero-alloc enemy LOS acquisition & target tracking (smoke & door aware!)
       // -----------------------------------------------------------------------
       let target: SimPlayer | null = null;
+      const previousTarget = mem.targetId ? this.world.players.get(mem.targetId) : undefined;
       if (mem.targetId) {
-        const cur = this.world.players.get(mem.targetId);
+        const cur = previousTarget;
         if (cur && cur.alive && !cur.isSpectator && cur.team !== bot.team) {
           const dx = cur.pmove.origin[0] - bx;
           const dy = cur.pmove.origin[1] - by;
@@ -1725,7 +1766,10 @@ export class BotDirector {
               ? 0.45
               : 1.0;
         let bestEnemy: SimPlayer | null = target;
-        let bestScore = target ? mem.targetDistSq * curTargetPriority : maxAcquireDistSq;
+        // Finish a peek instead of switching between two nearly equidistant jerseys.
+        // A closer threat or a flag carrier can still win the weighted comparison.
+        const keepFocus = now - mem.firstSeenMs < 480 ? 0.45 : 0.70;
+        let bestScore = target ? mem.targetDistSq * curTargetPriority * keepFocus : maxAcquireDistSq;
         let bestRawDistSq = target ? mem.targetDistSq : Infinity;
         const botLookX = Math.cos(bot.yaw);
         const botLookY = Math.sin(bot.yaw);
@@ -1742,14 +1786,11 @@ export class BotDirector {
             mem.priorityThreatId === other.id ? 0.38 : other.carryingFlagId ? 0.45 : 1.0;
           const score = dSq * priorityMult;
           if (score >= bestScore) continue;
-          // Human-fair peripheral FOV cull for far enemies directly behind the bot's back (> 480u, outside ~220 deg):
-          // eliminates unrealistic eyes-in-the-back-of-head snaps AND cuts wasted BSP LOS traces by ~40%!
-          if (dSq > 480 * 480 && !other.carryingFlagId && mem.priorityThreatId !== other.id) {
-            const horizDot = dx * botLookX + dy * botLookY;
-            if (horizDot < 0 && horizDot * horizDot > 0.1225 * (dx * dx + dy * dy)) {
-              continue;
-            }
-          }
+          // A flag or escort assignment is a routing hint, not vision behind us.
+          // Allow a wider peripheral response to someone passing at arm's length.
+          const facing = dx * botLookX + dy * botLookY;
+          const rearLimit = dSq < 180 * 180 ? 0.36 : 0.03;
+          if (facing < 0 && facing * facing > rearLimit * (dx * dx + dy * dy)) continue;
           if (this.hasLineOfSight(SCRATCH_EYE_A, other, dSq, activeDoors)) {
             bestScore = score;
             bestRawDistSq = dSq;
@@ -1760,7 +1801,17 @@ export class BotDirector {
         if (target) {
           if (mem.targetId !== target.id) {
             mem.targetId = target.id;
+            // Commit to a reaction time at first sight. A later skill change,
+            // range change or a blink of cover must not advance this deadline.
             mem.firstSeenMs = now;
+            const publicDelay = mode === 'ctf' && this.world.settings.publicCtfRounds &&
+              !this.world.scrim?.isScrim && skillProfile.preset !== 'pro'
+              ? 64 + (bot.slot * 17 + tick % 47) % 48 : 0;
+            const reaction = Math.max(125, computeHumanReactionMs(bot.slot, mode, isClutch,
+              Math.sqrt(bestRawDistSq)) + skillProfile.reactionOffsetMs + publicDelay);
+            mem.noticeAtMs = now + reaction * (0.46 - 0.24 * skillProfile.skillLevel);
+            mem.reactAtMs = now + reaction;
+            mem.nextJitterMs = now;
             mem.openBurstState.shotsRemaining = 0;
             mem.openBurstState.pauseUntilMs = 0;
             // Opportunistic crouch-slide into cover when spotting an enemy at sprint speed!
@@ -1784,7 +1835,8 @@ export class BotDirector {
         mem.suppressBallsRemaining = 0;
         mem.suppressUntilMs = 0;
         mem.wasSuppressing = false;
-      } else if (mem.hadTargetLastTick) {
+      } else if (mem.hadTargetLastTick && previousTarget?.alive && !previousTarget.isSpectator &&
+          previousTarget.team !== bot.team && now >= mem.noticeAtMs) {
         // Enemy just broke LOS behind a bunker! Arm CO2/ammo-gated 2-3 ball lane suppression burst.
         const econ = evaluateSuppressionEconomy(bot, isInstagib);
         if (econ.allowed) {
@@ -1813,9 +1865,16 @@ export class BotDirector {
       // -----------------------------------------------------------------------
       // 2. Objective selection & zero-GC binary-heap A* navigation
       // -----------------------------------------------------------------------
+      // A grab, drop or cap changes the runner's destination immediately.
+      // Don't spend the remainder of a repath interval circling the old flag.
+      if (mem.carriedFlagId !== bot.carryingFlagId) {
+        mem.carriedFlagId = bot.carryingFlagId;
+        mem.nextRepathMs = 0;
+      }
       // Quick staggered opportunistic detour for grounded dropped upgrades / CO2 within ~160u
       if (
         !target &&
+        !(this.publicTeamFlags && mem.role === 'runner') &&
         !bot.carryingFlagId &&
         !mem.endgameUrgent &&
         !bot.noAir &&
@@ -1918,6 +1977,8 @@ export class BotDirector {
       }
 
       // Advance reached waypoints cleanly + hull-verified string-pulling (never cuts through gateposts or jump pads!)
+      const directGoalDist = Math.hypot(mem.goalX - bx, mem.goalY - by);
+      const approachingBase = !!bot.carryingFlagId && directGoalDist < 260 && Math.abs(mem.goalZ - bz) < 84;
       const reachRadius = Math.max(52, this.nav.cellSize * 0.52);
       while (mem.pathIdx < mem.pathLen) {
         const nid = mem.pathIds[mem.pathIdx];
@@ -1935,8 +1996,15 @@ export class BotDirector {
           mem.pathIdx + 2 < mem.pathLen &&
           (mem.pathFlags[mem.pathIdx + 2] & (EDGE_DROP | EDGE_LADDER | EDGE_WATER_EXIT)) !== 0;
         const isTightChoke = this.nav.coverScore[nid] >= 3 || (hasClosedDoors && isSpecialSoon);
-        const tol = isTightChoke ? 26 : isSpecialCur || isSpecialNext ? 42 : reachRadius;
-        if (dWp < tol && dzWp < 80) {
+        // At the final corner a wide reach radius can leave the runner pressing
+        // into the side of the doorway until recovery hops them off the ledge.
+        const tol = approachingBase && !curFlags ? 14 :
+          isTightChoke ? 26 : isSpecialCur || isSpecialNext ? 42 : reachRadius;
+        // Floor nodes can be far below a swimmer. Advance horizontally while
+        // submerged, but keep aiming at a bank until we have actually climbed it.
+        const swimming = (bot.pmove.waterLevel ?? 0) >= 2;
+        const climbingOut = swimming && (curFlags & EDGE_WATER_EXIT) !== 0 && rawDzWp > 18;
+        if (dWp < tol && !climbingOut && (dzWp < 80 || (swimming && rawDzWp < 0))) {
           mem.pathIdx++;
           continue;
         }
@@ -2006,10 +2074,18 @@ export class BotDirector {
         break;
       }
 
-      // When close to final goal (e.g. home capture base or flag), sprint directly onto the target!
-      const directGoalDist = Math.hypot(mem.goalX - bx, mem.goalY - by);
-      if (bot.carryingFlagId && directGoalDist < 180 && Math.abs(mem.goalZ - bz) < 84) {
-        mem.pathIdx = mem.pathLen;
+      // Only shortcut the last turn into base when the runner actually fits.
+      // A thin wall can separate a home flag from a lane just a few steps away.
+      let turningIntoBase = false;
+      if (approachingBase && mem.pathIdx < mem.pathLen) {
+        SCRATCH_P0[0] = mem.goalX;
+        SCRATCH_P0[1] = mem.goalY;
+        SCRATCH_P0[2] = mem.goalZ;
+        const lane = this.world.collider.traceBoxInto(
+          PLAYER_MINS, PLAYER_STAND_MAXS, bot.pmove.origin, SCRATCH_P0, MASK_PLAYERSOLID, TR_LOS,
+        );
+        turningIntoBase = lane.hit || lane.startsolid;
+        if (!turningIntoBase && directGoalDist < 180) mem.pathIdx = mem.pathLen;
       }
       if (mem.detourActive && directGoalDist < 36) {
         mem.detourActive = false;
@@ -2211,7 +2287,7 @@ export class BotDirector {
         }
       }
 
-      if (now >= mem.nextStrafeFlipMs) {
+      if (now >= mem.nextStrafeFlipMs && mem.snapState.phase === 'open') {
         mem.strafeSign = Math.sin(now * 0.011 + bot.slot * 3.7) >= 0 ? 1 : -1;
         const fastDuelFlip = target && (isDuel || isInstagib);
         const rawFlipMs = fastDuelFlip
@@ -2285,6 +2361,8 @@ export class BotDirector {
           SCRATCH_EYE_B[1] = mem.lastSeenY + mem.suppressAimOffsetY;
           SCRATCH_EYE_B[2] = mem.lastSeenZ;
           if (
+            // Stop laying paint down a lane once we've run past it.
+            (SCRATCH_EYE_B[0] - bx) * Math.cos(bot.yaw) + (SCRATCH_EYE_B[1] - by) * Math.sin(bot.yaw) > 0 &&
             !this.world.isLineBlockedBySmoke(SCRATCH_EYE_A, SCRATCH_EYE_B) &&
             !this.isLineBlockedByDoor(SCRATCH_EYE_A, SCRATCH_EYE_B, activeDoors)
           ) {
@@ -2309,6 +2387,16 @@ export class BotDirector {
         desiredYaw = Math.atan2(dy, dx);
         desiredPitch = Math.max(-1.05, Math.min(1.05, Math.atan2(dz, horiz)));
         wantFire = true;
+      } else if (target && now < mem.noticeAtMs) {
+        // Keep the existing sight picture briefly before reacting to a new contact.
+        desiredYaw = bot.yaw;
+        desiredPitch = bot.pitch;
+      } else if (target && this.canScreenLane(bot, mem, now)) {
+        // Aim low and let the existing turn and muzzle checks line up the
+        // throw. The grenade uses the same inventory and physics as a human's.
+        desiredYaw = Math.atan2(target.pmove.origin[1] - by, target.pmove.origin[0] - bx);
+        desiredPitch = -0.42;
+        wantSmoke = Math.abs(bot.pitch - desiredPitch) <= 0.16;
       } else if (
         wave6Kind === 'siege' &&
         mem.tacticalSmokeActive &&
@@ -2325,8 +2413,6 @@ export class BotDirector {
         desiredYaw = Math.atan2(dy, dx);
         desiredPitch = Math.max(-0.5, Math.min(0.65, Math.atan2(dz, horiz) + 0.16));
         wantSmoke = true;
-        mem.tacticalSmokeActive = false;
-        mem.nextSmokeTryMs = now + 8500;
       } else if (
         wave6Kind === 'koth' &&
         mem.tacticalGrenadeActive &&
@@ -2343,8 +2429,6 @@ export class BotDirector {
         desiredYaw = Math.atan2(dy, dx);
         desiredPitch = Math.max(-0.4, Math.min(0.66, Math.atan2(dz, horiz) + 0.22));
         wantGrenade = true;
-        mem.tacticalGrenadeActive = false;
-        mem.nextGrenadeTryMs = now + 7000;
       } else if (target) {
         const ruleset = this.world.getRuleset();
         const dist = Math.sqrt(mem.targetDistSq);
@@ -2384,10 +2468,7 @@ export class BotDirector {
           dropComp;
 
         const targetSpeed2d = Math.hypot(target.pmove.velocity[0], target.pmove.velocity[1]);
-        const reactionMs = Math.max(
-          125,
-          computeHumanReactionMs(bot.slot, mode, isClutch, dist) + skillProfile.reactionOffsetMs,
-        );
+        const reactionMs = mem.reactAtMs - mem.firstSeenMs;
         const msSinceSeen = Math.max(0, now - mem.firstSeenMs);
 
         computeHumanAimSpreadInto(
@@ -2408,10 +2489,11 @@ export class BotDirector {
           const s2 = Math.cos(now * 0.023 + bot.slot * 4.7);
           mem.aimTargetYawErr = s1 * SCRATCH_AIM_SPREAD.yawAmplitude;
           mem.aimTargetPitchErr = s2 * SCRATCH_AIM_SPREAD.pitchAmplitude;
-          mem.nextJitterMs = now + (isInstagib ? 160 : 210);
+          // A small bias persists for several balls before the next correction.
+          mem.nextJitterMs = now + (isInstagib ? 175 : 245) + (bot.slot * 29 + tick) % 101;
         }
         // Smooth human tracking blend instead of choppy discrete aim jumps (scaled gently by sv_bot_skill)
-        const aimBlend = Math.min(0.42, 0.24 * skillProfile.aimBlendMult);
+        const aimBlend = 0.14 * skillProfile.aimBlendMult;
         mem.aimErrorYaw += (mem.aimTargetYawErr - mem.aimErrorYaw) * aimBlend;
         mem.aimErrorPitch += (mem.aimTargetPitchErr - mem.aimErrorPitch) * aimBlend;
 
@@ -2422,8 +2504,7 @@ export class BotDirector {
         desiredYaw = Math.atan2(dy, dx) + mem.aimErrorYaw;
         desiredPitch = Math.max(-1.15, Math.min(1.15, Math.atan2(dz, horiz) + mem.aimErrorPitch));
 
-        // Authentic human target-acquisition reaction ramp (150-240ms: never 0ms frame-1 insta-laser!)
-        if (!bot.noAir && dist < maxFireDist && msSinceSeen >= reactionMs) {
+        if (!bot.noAir && dist < maxFireDist && now >= mem.reactAtMs) {
           wantFire = true;
         }
       } else if (breakingDoorway) {
@@ -2456,13 +2537,14 @@ export class BotDirector {
             ballGravity = ruleset.ballGravity * barrel.gravityMult;
           }
           const ft = Math.min(0.65, dist / Math.max(900, ballSpeed));
-          const sweep = Math.sin(now * 0.018 + bot.slot) * 0.038;
+          const sweep = Math.sin(now * 0.009 + bot.slot) * 0.028;
           desiredYaw = Math.atan2(dy, dx) + sweep;
           desiredPitch = Math.max(-1.0, Math.min(1.0, Math.atan2(dz + 0.5 * ballGravity * ft * ft, dist)));
-          wantFire = true;
+          // A disappearing target cannot bypass the original reaction delay.
+          wantFire = now >= mem.reactAtMs;
 
           if (
-            !isInstagib &&
+            wantFire && !isInstagib &&
             bot.grenades > 0 &&
             !bot.grenadeHeld &&
             now >= mem.nextGrenadeTryMs &&
@@ -2472,34 +2554,35 @@ export class BotDirector {
             // Lob grenade slightly higher to bounce behind enemy bunker!
             desiredPitch = Math.min(0.62, desiredPitch + 0.2);
             wantGrenade = true;
-            mem.nextGrenadeTryMs = now + 6500;
+            wantFire = false;
           }
         }
       }
 
-      // Smooth competitive turn speed (crisp snaps without robotic 1-tick 180 teleport)
-      const baseMaxTurn = target
-        ? isInstagib
-          ? 0.42
-          : isDuel
-            ? 0.36
-            : isClutch
-              ? 0.32
-              : 0.28
-        : isInstagib || isDuel
-          ? 0.26
-          : 0.2;
-      const baseMaxPitchTurn = isInstagib ? 0.26 : isDuel ? 0.22 : 0.18;
-      const maxTurn = target ? baseMaxTurn * skillProfile.turnSpeedMult : baseMaxTurn;
-      const maxPitchTurn = target ? baseMaxPitchTurn * skillProfile.turnSpeedMult : baseMaxPitchTurn;
-      const yawDiff = wrapAngleDelta(desiredYaw - bot.yaw);
-      const lookYaw = bot.yaw + Math.max(-maxTurn, Math.min(maxTurn, yawDiff));
-      const pitchDiff = desiredPitch - bot.pitch;
-      const lookPitch = bot.pitch + Math.max(-maxPitchTurn, Math.min(maxPitchTurn, pitchDiff));
+      // Hold the last observed lane through a brief occlusion. Do not track a
+      // hidden player or bypass the normal reaction, suppression or LOS rules.
+      if (!target && !suppressing && !shootingPongOrb && !breakingDoorway && !wantGrenade && !wantSmoke) {
+        if (now - mem.lastSeenMs < 280) {
+          desiredYaw = bot.yaw;
+          desiredPitch = bot.pitch;
+        } else if (wpFlags === 0 && mem.pathIdx + 1 < mem.pathLen && !pauseForDoor) {
+          // Look into the bend without cutting the actual path across a corner.
+          const next = mem.pathIds[mem.pathIdx + 1];
+          const ahead = Math.atan2(this.nav.nodeY[next] - by, this.nav.nodeX[next] - bx);
+          const blend = Math.max(0, 1 - distToWp / (this.nav.cellSize * 2));
+          desiredYaw += wrapAngleDelta(ahead - moveYaw) * blend;
+        }
+      }
 
-      // Verify gun barrel isn't blocked by our own bunker lip (checked at 32Hz when firing or throwing)
+      const yawDiff = wrapAngleDelta(desiredYaw - bot.yaw);
+      const pitchDiff = desiredPitch - bot.pitch;
+      mem.motion.turn(yawDiff, pitchDiff, !!target || wantFire || wantSmoke || wantGrenade, skillProfile.turnSpeedMult);
+      const lookYaw = bot.yaw + mem.motion.yawStep;
+      const lookPitch = bot.pitch + mem.motion.pitchStep;
+
+      // Re-check the barrel before every throw and at 32 Hz during a burst.
       if ((wantFire || wantGrenade || wantSmoke) && Math.abs(yawDiff) < 0.34) {
-        if (((tick + mem.stagger) & 1) === 0) {
+        if (wantSmoke || wantGrenade || ((tick + mem.stagger) & 1) === 0) {
           const cp = Math.cos(lookPitch);
           SCRATCH_EYE_B[0] = bx + cp * Math.cos(lookYaw) * 44;
           SCRATCH_EYE_B[1] = by + cp * Math.sin(lookYaw) * 44;
@@ -2510,7 +2593,10 @@ export class BotDirector {
       } else {
         wantFire = false;
       }
-      let fire = wantFire && mem.muzzleClear;
+      // Don't empty a burst while the marker is still crossing the lane.
+      const linedUp = Math.abs(yawDiff - mem.motion.yawStep) < 0.14 &&
+        Math.abs(pitchDiff - mem.motion.pitchStep) < 0.12;
+      let fire = wantFire && mem.muzzleClear && linedUp;
 
       // -----------------------------------------------------------------------
       // 5. Movement: Bunker-Peeking Snap-Shooting, Opening Strafe-Jump Rollouts & Crouch-Sliding!
@@ -2521,7 +2607,19 @@ export class BotDirector {
       let wantJump = false;
       let wantCrouch = false;
 
-      const nearNode = curNodeIdx >= 0 ? curNodeIdx : this.nav.nearestNode(bot.pmove.origin);
+      // A path node can be several metres ahead or on another floor. Start a
+      // peek at the actual bunker and retain its tangent across the peek/tuck.
+      let nearNode = mem.coverNode;
+      if (mem.snapState.phase === 'open' || nearNode < 0 ||
+          Math.abs(this.nav.nodeZ[nearNode] - bz) > 48 ||
+          Math.hypot(this.nav.nodeX[nearNode] - bx, this.nav.nodeY[nearNode] - by) > this.nav.cellSize) {
+        nearNode = this.nav.nearestNode(bot.pmove.origin);
+        if (nearNode >= 0 && (Math.abs(this.nav.nodeZ[nearNode] - bz) > 40 ||
+            Math.hypot(this.nav.nodeX[nearNode] - bx, this.nav.nodeY[nearNode] - by) > this.nav.cellSize * 0.82)) {
+          nearNode = -1;
+        }
+        mem.coverNode = nearNode;
+      }
       const nearCover = nearNode >= 0 ? this.nav.coverScore[nearNode] : 0;
 
       if (target && !shootingPongOrb) {
@@ -2545,6 +2643,8 @@ export class BotDirector {
         SCRATCH_SNAP_IN.speed2d = speed2d;
         SCRATCH_SNAP_IN.onGround = bot.pmove.onGround;
         SCRATCH_SNAP_IN.carryingFlag = Boolean(bot.carryingFlagId);
+        SCRATCH_SNAP_IN.runningFlagRoute = this.publicTeamFlags && mem.role === 'runner' &&
+          !mem.yieldingFlagToHumanId && !mem.detourActive && !mem.priorityThreatId;
         SCRATCH_SNAP_IN.noAir = bot.noAir;
         SCRATCH_SNAP_IN.muzzleClear = mem.muzzleClear;
         SCRATCH_SNAP_IN.shotsFiredSinceLastTick = shotsFiredSinceLastTick;
@@ -2583,7 +2683,7 @@ export class BotDirector {
           wantJump = true;
         }
       } else {
-        mem.snapState.phase = 'open';
+        if (now - mem.lastSeenMs >= 150 || !nearCover || shootingPongOrb) mem.snapState.phase = 'open';
         // Opening Strafe-Jump Rollouts + Open-Field Q2/DP2 Bunny-Hopping!
         const distToGoal = Math.hypot(mem.goalX - bx, mem.goalY - by);
         const isRollout =
@@ -2633,7 +2733,15 @@ export class BotDirector {
           );
           forward = SCRATCH_STRAFE_OUT.forward;
           right = SCRATCH_STRAFE_OUT.right;
-          wantJump = SCRATCH_STRAFE_OUT.wantJump;
+          const along = (bot.pmove.velocity[0] * moveDirX + bot.pmove.velocity[1] * moveDirY) / Math.max(1, speed2d);
+          wantJump = SCRATCH_STRAFE_OUT.wantJump &&
+            (now - mem.lastSeenMs > 360 || !!bot.carryingFlagId || bot.noAir) &&
+            mem.motion.runningJump(now, bot.slot, distToGoal, along, !!bot.carryingFlagId || bot.noAir, isRollout);
+          if (SCRATCH_STRAFE_OUT.wantJump && !wantJump) {
+            // The diagonal launch input belongs only to an actual takeoff.
+            forward = Math.cos(relAngle);
+            right = -Math.sin(relAngle);
+          }
           mem.airStrafeSign = SCRATCH_STRAFE_OUT.nextAirStrafeSign;
         }
 
@@ -2673,11 +2781,29 @@ export class BotDirector {
         }
       }
 
-      // Active jitmove crouch-slide override (keep forward sprint + crouch!)
-      if (now < mem.slideUntilMs && bot.pmove.onGround && speed2d > 140) {
+      // Aim for the corner after allowing for momentum carried through the turn.
+      if (turningIntoBase && !target && !pauseForDoor && !breakingDoorway) {
+        const brake = bot.pmove.onGround ? 0.09 : 0.27;
+        const dx = toWpX - bot.pmove.velocity[0] * brake;
+        const dy = toWpY - bot.pmove.velocity[1] * brake;
+        // Use enough stick to overcome ground friction even on a short last step.
+        const distance = Math.hypot(dx, dy);
+        const scale = 1 / Math.max(distance, Math.min(205, Math.max(42, distance * 2.4)));
+        forward = (dx * Math.cos(lookYaw) + dy * Math.sin(lookYaw)) * scale;
+        right = (dx * Math.sin(lookYaw) - dy * Math.cos(lookYaw)) * scale;
+        wantJump = false;
+        mem.slideUntilMs = 0;
+      }
+
+      // Tactical posture is optional. Forced traversal, swimming and recovery below still win.
+      const sliding = now < mem.slideUntilMs && bot.pmove.onGround && speed2d > 140;
+      wantCrouch = mem.motion.tuck(now, wantCrouch || (!!target && sliding), bot.slot,
+        bot.pmove.onGround && !pauseForDoor && !breakingDoorway && !wantJump && !isRidingPlat);
+      // Slides on the route into a pickup or flag have a precise run-up of their own.
+      if (!target && sliding) {
         wantCrouch = true;
         wantJump = false;
-        if (!target) forward = 1;
+        forward = 1;
       }
 
       // Nav-edge traversal flags (jumps, crouch tunnels, ladders, water-moat swim-out, stuck escape)
@@ -2775,11 +2901,27 @@ export class BotDirector {
       bot.yaw = lookYaw;
       bot.pitch = lookPitch;
       bot.firing = fire;
-      bot.wantThrowGrenade = wantGrenade && Math.abs(yawDiff) < 0.25 && mem.muzzleClear;
-      bot.wantThrowSmoke = wantSmoke && Math.abs(yawDiff) < 0.34 && mem.muzzleClear;
+      // A throw uses the same eased aim as a shot. Don't consume the plan or
+      // its cooldown while the marker is still rising into the launch angle.
+      const throwReady = mem.muzzleClear && Math.abs(pitchDiff - mem.motion.pitchStep) < 0.10;
+      bot.wantThrowGrenade = wantGrenade && throwReady && Math.abs(yawDiff) < 0.25;
+      bot.wantThrowSmoke = wantSmoke && throwReady && Math.abs(yawDiff) < 0.34;
+      if (bot.wantThrowSmoke) {
+        mem.tacticalSmokeActive = false;
+        mem.nextSmokeTryMs = now + 8500;
+        if (this.publicTeamFlags) this.nextLaneSmokeMs = now + 30000;
+      }
+      if (bot.wantThrowGrenade) {
+        mem.tacticalGrenadeActive = false;
+        mem.nextGrenadeTryMs = now + (suppressing ? 6500 : 7000);
+      }
       const inp = bot.pendingInput;
-      inp.forward = forward < -1 ? -1 : forward > 1 ? 1 : forward;
-      inp.right = right < -1 ? -1 : right > 1 ? 1 : right;
+      const freeGround = bot.pmove.onGround && !isRidingPlat && !pauseForDoor && !breakingDoorway &&
+        !wantJump && !wpFlags && !waterLevel && !inUnstuckBurst && mem.stuckCount === 0 &&
+        now >= mem.slideUntilMs;
+      mem.motion.steer(lookYaw, forward, right, freeGround);
+      inp.forward = mem.motion.forward;
+      inp.right = mem.motion.right;
       inp.yaw = lookYaw;
       inp.pitch = lookPitch;
       inp.jump = wantJump;

@@ -203,7 +203,7 @@ describe('Wave 9 #1 — Snappy Public Defaults vs Scrim Defaults & Backwards Com
     expect(RM_PUBLIC_SCORE_LIMITS).toBe(PUBLIC_SCORE_LIMITS);
 
     const expectedPublicLimits: Record<GameMode, number> = {
-      ctf: 5,
+      ctf: 25,
       elim: 5,
       duel: 5,
       siege: 5,
@@ -262,15 +262,16 @@ describe('Wave 9 #1 — Snappy Public Defaults vs Scrim Defaults & Backwards Com
     const maps = new SyntheticMapRepo();
     const mgr = new RoomManager(maps, 8);
 
-    // 1. Default public room-1 (ctf) automatically applies 360s & scoreLimit 5
+    // 1. Public CTF plays to 25 points over six minutes.
     const room1 = mgr.rooms.get('room-1')!;
     expect(room1).toBeDefined();
     expect(room1.isScrim).toBe(false);
     expect(room1.world.mode).toBe('ctf');
     expect(room1.world.settings.timeLimitSec).toBe(360);
-    expect(room1.world.settings.scoreLimit).toBe(5);
+    expect(room1.world.settings.scoreLimit).toBe(25);
+    expect(room1.world.settings.publicCtfRounds).toBe(true);
     expect(getEffectiveTimeLimitSec(room1.world.settings)).toBe(360);
-    expect(getEffectiveScoreLimit('ctf', room1.world.settings)).toBe(5);
+    expect(getEffectiveScoreLimit('ctf', room1.world.settings)).toBe(25);
 
     // Public time limit triggers match intermission at 360s (NOT 600s)
     room1.world.matchElapsedMs = 359_900;
@@ -309,14 +310,15 @@ describe('Wave 9 #1 — Snappy Public Defaults vs Scrim Defaults & Backwards Com
     expect(unlimitedPub.world.settings.timeLimitSec).toBe(0);
     expect(getEffectiveTimeLimitSec(unlimitedPub.world.settings)).toBe(0);
 
-    // 3. Switching modes in a default public room (ctf -> koth -> tdm -> ctf) updates default scoreLimit cleanly (5 -> 45 -> 20 -> 5)
+    // 3. Mode rotation must also switch the public CTF round format off and back on.
     const rotPub = mgr.createRoom('pbcup', 'ctf');
-    expect(rotPub.world.settings.scoreLimit).toBe(5);
+    expect(rotPub.world.settings.scoreLimit).toBe(25);
     expect(rotPub.world.settings.timeLimitSec).toBe(360);
 
     expect(rotPub.switchMap('builtin_speedball', 'koth')).toBe(true);
     expect(rotPub.world.mode).toBe('koth');
     expect(rotPub.world.settings.scoreLimit).toBe(45);
+    expect(rotPub.world.settings.publicCtfRounds).toBeUndefined();
     expect(rotPub.world.settings.timeLimitSec).toBe(360);
 
     expect(rotPub.switchMap('builtin_speedball', 'tdm')).toBe(true);
@@ -326,7 +328,8 @@ describe('Wave 9 #1 — Snappy Public Defaults vs Scrim Defaults & Backwards Com
 
     expect(rotPub.switchMap('builtin_speedball', 'ctf')).toBe(true);
     expect(rotPub.world.mode).toBe('ctf');
-    expect(rotPub.world.settings.scoreLimit).toBe(5);
+    expect(rotPub.world.settings.scoreLimit).toBe(25);
+    expect(rotPub.world.settings.publicCtfRounds).toBe(true);
     expect(rotPub.world.settings.timeLimitSec).toBe(360);
 
     // Switching modes in a public room with explicit custom scoreLimit preserves custom scoreLimit & timeLimitSec!
@@ -341,6 +344,7 @@ describe('Wave 9 #1 — Snappy Public Defaults vs Scrim Defaults & Backwards Com
     // 4. Private scrim rooms keep full tournament 600s and classic limits (koth: 60, tdm: 25, ctf: 5) unless customized
     const scrimCtf = mgr.createOrJoinScrim('w9-tourney-ctf', 'pbcup', 'ctf', false).room;
     expect(scrimCtf.isScrim).toBe(true);
+    expect(scrimCtf.world.settings.publicCtfRounds).toBeUndefined();
     expect(getEffectiveTimeLimitSec(scrimCtf.world.settings)).toBe(600);
     expect(getEffectiveScoreLimit('ctf', scrimCtf.world.settings)).toBe(5);
 

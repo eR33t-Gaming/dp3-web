@@ -37,6 +37,8 @@ export const MAX_PATH_LEN = 192;
 
 const DEG2RAD = Math.PI / 180;
 const Q2_GRAVITY = 800;
+const WATER_PROBE_DEPTH = 256;
+const WATER_EXIT_HEIGHT = 74;
 
 const FLOOD_DIRS: readonly [number, number][] = [
   [1, 0],
@@ -101,7 +103,7 @@ export function probeWaterSurfaceZ(
   y: number,
   z: number,
   collider: BspCollider,
-  maxAscent = 256,
+  maxAscent = WATER_PROBE_DEPTH,
 ): number {
   SCRATCH_PROBE[0] = x;
   SCRATCH_PROBE[1] = y;
@@ -138,9 +140,9 @@ export function probeWaterSurfaceZ(
  * `pbcup_2fort5`, `midnight2`, `siegecastle`, `pbcup_renoir`).
  *
  * When starting in `CONTENTS_WATER`, traces vertically up through the water column to
- * `min(ceilingZ, waterSurfaceZ + 44)` (matching `PM_CheckWaterJump` vault headroom),
+ * `min(ceilingZ, waterSurfaceZ + 72)` (matching `PM_CheckWaterJump` vault headroom),
  * steps horizontally onto the bank `(toX, toY)`, and verifies a walkable landing floor
- * (`planeNormal[2] >= 0.7`, `landZ <= waterSurfaceZ + 46`).
+ * (`planeNormal[2] >= 0.7`, `landZ <= waterSurfaceZ + 74`).
  * Returns `EDGE_WATER_EXIT | EDGE_JUMP` (or `EDGE_WATER_EXIT` on gentle ramp exits), or `-1` if blocked.
  */
 export function tryWaterExitStepInto(
@@ -152,7 +154,7 @@ export function tryWaterExitStepInto(
   collider: BspCollider,
   outPos: Vec3,
 ): number {
-  const surfaceZ = probeWaterSurfaceZ(fx, fy, fz, collider, 256);
+  const surfaceZ = probeWaterSurfaceZ(fx, fy, fz, collider);
   if (!Number.isFinite(surfaceZ)) return -1;
 
   // Lift up to waterSurfaceZ + 72 (matches real Q2/DP2 PM_CheckWaterJump vz=350 -> 76.5u apex!)
@@ -188,7 +190,7 @@ export function tryWaterExitStepInto(
     if (!down.hit || down.startsolid || down.planeNormal[2] < 0.7) continue;
 
     const landZ = down.endpos[2] + 2;
-    if (landZ > surfaceZ + 74) continue;
+    if (landZ > surfaceZ + WATER_EXIT_HEIGHT) continue;
 
     outPos[0] = down.endpos[0];
     outPos[1] = down.endpos[1];
@@ -1356,8 +1358,13 @@ export class BspNavGraph {
                 const mp = this.nodes[candidate].pos;
                 const d2 = (mp[0] - cp[0]) ** 2 + (mp[1] - cp[1]) ** 2;
                 const dockDz = mp[2] - cp[2];
-                if (d2 < dockDistSq && dockDz >= -44 && dockDz <= 140) {
-                  const tf = this.tryWalkStep(cp, mp[0], mp[1], collider, microOut);
+                if (d2 < dockDistSq && dockDz >= -44 && dockDz <= WATER_PROBE_DEPTH + WATER_EXIT_HEIGHT) {
+                  // A swimmer can surface well above the bottom of a deep pool.
+                  // Only the swim probe can authorize a climb beyond the walk
+                  // search, with full headroom, crossing and landing checks.
+                  const tf = dockDz > 140
+                    ? tryWaterExitStepInto(cp[0], cp[1], cp[2], mp[0], mp[1], collider, microOut)
+                    : this.tryWalkStep(cp, mp[0], mp[1], collider, microOut);
                   if (tf >= 0 && (tf & EDGE_DROP) === 0 && Math.abs(microOut[2] - mp[2]) < 44) {
                     hitKey = ck;
                     hitMainNode = candidate;
@@ -2192,15 +2199,12 @@ export class BspNavGraph {
 
     if (bestReached === startIdx) return 0;
 
-    // Reconstruct reversed into outIds, then reverse in-place (zero heap alloc!)
-    let count = 0;
-    let cur = bestReached;
-    const maxOut = outIds.length;
-    while (cur !== -1 && cur !== startIdx && count < maxOut) {
-      outIds[count] = cur;
-      outFlags[count] = cameFlags[cur];
-      count++;
-      cur = cameFrom[cur];
+    // Search is done. The heap has room for the whole parent chain, even on
+    // routes longer than a bot's waypoint window. Retain the start of the path
+    // so a short buffer never sends a bot straight at a distant wall.
+    let length = 0;
+    for (let cur = bestReached; cur !== -1 && cur !== startIdx; cur = cameFrom[cur]) {
+      heap[length++] = cur;
     }
 
     // Keep startIdx as first waypoint when bot is offset from it (>48u) so bots round doorways cleanly!
@@ -2208,19 +2212,12 @@ export class BspNavGraph {
       (nodeX[startIdx] - sx) * (nodeX[startIdx] - sx) +
       (nodeY[startIdx] - sy) * (nodeY[startIdx] - sy) +
       (nodeZ[startIdx] - sz) * (nodeZ[startIdx] - sz) * 0.25;
-    if (distToStartSq > 48 * 48 && count < maxOut) {
-      outIds[count] = startIdx;
-      outFlags[count] = 0;
-      count++;
-    }
-
-    for (let l = 0, r = count - 1; l < r; l++, r--) {
-      const ti = outIds[l];
-      outIds[l] = outIds[r];
-      outIds[r] = ti;
-      const tf = outFlags[l];
-      outFlags[l] = outFlags[r];
-      outFlags[r] = tf;
+    if (distToStartSq > 48 * 48) heap[length++] = startIdx;
+    const count = Math.min(length, outIds.length, outFlags.length);
+    for (let i = 0; i < count; i++) {
+      const node = heap[length - 1 - i];
+      outIds[i] = node;
+      outFlags[i] = cameFlags[node];
     }
     return count;
   }

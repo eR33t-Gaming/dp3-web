@@ -1,3 +1,4 @@
+import type { BspMapData } from '@dp3/bsp';
 import type { GameMode } from './protocol.js';
 
 export type LagCompMode = 'off' | 'forward' | 'rewind';
@@ -215,6 +216,8 @@ export const RULESET_PRESETS: Readonly<Record<RulesetId, Readonly<RulesetConfig>
 });
 
 export interface RoomSettings {
+  /** Server-owned, present only in a public capture-the-flag room. */
+  publicCtfRounds?: true;
   lagCompMode: LagCompMode;
   lagCompMaxMs: number;
   physicsPreset: PhysicsPresetId;
@@ -235,8 +238,51 @@ export const DEFAULT_TIME_LIMIT_SEC = 600;
 export const PUBLIC_ROOM_TIME_LIMIT_SEC = 360;
 export const SCRIM_TIME_LIMIT_SEC = 600;
 
+export const PUBLIC_CTF = Object.freeze({
+  respawnMs: 10000,
+  wipePoints: 1,
+  heldFlagPoints: 3,
+  capturePoints: 5,
+  scoreLimit: 25,
+});
+
+// Calibrated by route length, unopposed flag returns and 4v4 capture pace.
+// Midnight2, for example, has nearby bases separated by a long winding path.
+const PUBLIC_TAG_TIERS: ReadonlyArray<readonly [number, readonly string[]]> = [
+  [PUBLIC_CTF.respawnMs, [
+    'blitz', 'builtin_speedball', 'icecap', 'icewar', 'madness', 'paintballmadness',
+    'psychosity', 'siegecastle', 'totus', 'wararena',
+  ]],
+  [30_000, [
+    'airtime', 'castle1', 'dsc', 'fort20', 'fortress', 'hillside', 'kalcastle', 'midnight',
+    'midnight2', 'mirage', 'pbcup', 'pbcup_gladiator', 'propaint1', 'psychotic', 'shazam44', 'warhouse',
+  ]],
+  [45_000, [
+    'encounter', 'freedom', 'italy', 'moonlit', 'pbcup_sassault', 'propaint2', 'sandtrap',
+    'shazam33', 'ub_4cliff', 'ub_cliff',
+  ]],
+  [60_000, ['badlands', 'kaos', 'pbcup_2fort5']],
+];
+
+/** Public tags last until this deadline or the next round, whichever comes first. */
+export function publicCtfRespawnMs(map: Pick<BspMapData, 'name' | 'bases' | 'flags'>): number {
+  const name = map.name.toLowerCase();
+  for (const [ms, maps] of PUBLIC_TAG_TIERS) if (maps.includes(name)) return ms;
+  // Custom maps have no match data yet. Estimate from the playable distance
+  // between a flag and an opposing base, ignoring distant skybox geometry.
+  let run = 0;
+  for (const flag of map.flags) {
+    for (const base of map.bases) {
+      if (base.team === flag.team) continue;
+      const a = flag.origin, b = base.center;
+      run = Math.max(run, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+    }
+  }
+  return run <= 2200 ? PUBLIC_CTF.respawnMs : run <= 4400 ? 30_000 : run <= 6000 ? 45_000 : 60_000;
+}
+
 export const PUBLIC_SCORE_LIMITS: Readonly<Record<GameMode, number>> = Object.freeze({
-  ctf: 5,
+  ctf: PUBLIC_CTF.scoreLimit,
   elim: 5,
   duel: 5,
   siege: 5,
@@ -261,7 +307,7 @@ export function buildPublicRoomSettings(
   mode: GameMode,
   overrides?: Partial<RoomSettings> | null,
 ): RoomSettings {
-  return normalizeRoomSettings(overrides, {
+  return normalizeRoomSettings({ ...overrides, publicCtfRounds: mode === 'ctf' ? true : undefined }, {
     ...DEFAULT_ROOM_SETTINGS,
     scoreLimit: getPublicScoreLimit(mode),
     timeLimitSec: PUBLIC_ROOM_TIME_LIMIT_SEC,
@@ -273,7 +319,7 @@ export function buildScrimRoomSettings(
   overrides?: Partial<RoomSettings> | null,
 ): RoomSettings {
   void mode;
-  return normalizeRoomSettings(overrides, {
+  return normalizeRoomSettings({ ...overrides, publicCtfRounds: undefined }, {
     ...DEFAULT_ROOM_SETTINGS,
     scoreLimit: DEFAULT_SCORE_LIMIT,
     timeLimitSec: SCRIM_TIME_LIMIT_SEC,
@@ -291,6 +337,7 @@ export function getEffectiveScoreLimit(
   if (settings && typeof settings.scoreLimit === 'number' && Number.isFinite(settings.scoreLimit) && settings.scoreLimit > 0) {
     return Math.round(settings.scoreLimit);
   }
+  if (mode === 'ctf' && settings?.publicCtfRounds) return PUBLIC_CTF.scoreLimit;
   if (mode === 'koth') return 60;
   if (mode === 'tdm' || mode === 'instagib') return 25;
   return 5;
@@ -379,6 +426,7 @@ export function normalizeRoomSettings(
     physicsPreset,
     ruleset,
   };
+  if (partial?.publicCtfRounds === true) out.publicCtfRounds = true;
 
   if (partial && typeof partial.smokeGrenadesEnabled === 'boolean') {
     out.smokeGrenadesEnabled = partial.smokeGrenadesEnabled;

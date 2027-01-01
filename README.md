@@ -16,11 +16,15 @@ A clean-room, browser-native **Three.js WebGPU** (with automatic **WebGL2** fall
 - **Verified DP2 Movement & Ballistics (`packages/sim`):**
   - Faithful `jitmove` physics: 45.55u single jumps, crate/bunker double-jumps, 45° ramp-boosts, speedball crouch-sliding, `jitwaterjump` moat exits, and 3-2-1 breakout countdowns across `q2_plus_arena`, `dp2_b48`, and `pure_q2` physics presets + `classic_dp2_golden`, `q2_un_nerfed`, and `dp2_b48_museum` rulesets.
   - Full Build-48 marker roster (**PGP, Trracer, Stingray, VM-68, Spyder SE, 68 Carbine, Autococker, Automag**), arcing ballistic paintballs, 1-hit elimination, cookable bank-shot paint grenades, volumetric smoke grenades, dropped gear pickups, and CO₂ tank swaps.
+- **Public CTF.** Capturing earns 5 points and play continues. A wipe ends the round and pays 1 point plus 3 per enemy flag still held. Public matches default to 25 points or six minutes. Scrim scoring stays separate.
+  - A tag lasts until the next round or the arena timer expires. Blitz uses 10 seconds, PBCup, Airtime and Castle1 use 30, Propaint2 uses 45 and 2Fort5 uses 60. See [the arena list](packages/sim/src/presets.ts).
+  - `hand 0` fires from the right, `hand 1` from the left and `hand 2` from the center with the marker hidden. Refresh an older tab to use the new offsets.
 - **Adaptive Human-Paced Bots (`packages/bots`):**
   - Single-component BSP navgraphs (`navGraph.ts`) with water-moat swim-outs, 45° ramp climbing, and `< 0.15 ms/tick` 8-bot AI budget.
+  - Turn acceleration, braking and tracking use a [small offline fit](packages/bots/tools/fitLook.mjs) to first-person demo motion. Navigation and tactics still run locally at 64 Hz. No player recording, model service or inference API is required in play.
   - The server defaults to adaptive difficulty. Set `SV_BOT_SKILL` or `DP3_BOT_SKILL` to `easy`, `normal`, `pro` or `adaptive`. Room and scrim creation messages can override the default with `botSkill`. The browser console has no `sv_bot_skill` command.
 - **Hero WebGPU Visuals & Inclusive 60–360 Hz Pacing (`apps/client`):**
-  - Three.js `WebGPURenderer` (with automatic `WebGL2` fallback for Safari, Firefox, and older GPUs) + `[F2]` **Balanced (Esports) / Ultra / Low (Max FPS)** presets, `[F3]` GTAO, `[F4]` native-Hz frametime sparkline, grounded contact shadows, bone-tracked jersey splats, persistent BSP-clipped wet paint splatters, DP2 visor splatters & wipe (`R`), feathered CO₂ muzzle vapor, and per-map Look Packs.
+  - Three.js `WebGPURenderer` (with automatic `WebGL2` fallback for Safari, Firefox, and older GPUs) + `[F2]` **Balanced (Esports) / Ultra / Low (Max FPS)** presets, `[F3]` GTAO, `[F4]` native-Hz frametime sparkline, grounded contact shadows, bone-tracked jersey splats, smaller BSP-clipped hits that fade to keep lanes readable, DP2 visor splatters & wipe (`R`), feathered CO₂ muzzle vapor, and per-map Look Packs.
   - **Hero WebGPU Armory & 3D Gun Bench** with 8 CNC markers, anodized finishes, and classic `hand` viewmodel handedness (`Right / Left / Hidden`).
   - Zero-GC 64 Hz → 180–360 Hz Cubic Hermite remote-player interpolation (`remoteInterp.ts`) tuned for real `40–110 ms` internet ping, jitter, and packet-loss smoothing.
 - **BSP-Aware Acoustic Audio Engine (`apps/client/src/audio`):**

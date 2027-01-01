@@ -841,11 +841,11 @@ export class ControlsPanelController {
     handWrap.className = 'dp3-ctrl-hand-wrap';
     handWrap.setAttribute('for', 'dp3-ctrl-hand');
     const handLabel = document.createElement('span');
-    handLabel.textContent = 'Viewmodel Hand';
+    handLabel.textContent = 'Marker Hand';
     const handSelect = document.createElement('select');
     handSelect.id = 'dp3-ctrl-hand';
     handSelect.className = 'dp3-ctrl-hand-select';
-    handSelect.setAttribute('aria-label', 'Viewmodel Hand');
+    handSelect.setAttribute('aria-label', 'Marker Hand');
     for (const handMode of [0, 1, 2] as const satisfies readonly ViewmodelHandMode[]) {
       const opt = document.createElement('option');
       opt.value = String(handMode);
@@ -862,7 +862,7 @@ export class ControlsPanelController {
             : 0;
       this.cvars.set('hand', nextHand, { archive: true });
       this.setNotice(
-        `Viewmodel Hand set to ${VIEWMODEL_HAND_LABELS[nextHand]} (hand ${nextHand}).`,
+        `Marker hand set to ${VIEWMODEL_HAND_LABELS[nextHand]} (hand ${nextHand}).`,
         'ok',
       );
     };

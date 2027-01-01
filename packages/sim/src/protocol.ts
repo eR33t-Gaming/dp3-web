@@ -156,6 +156,13 @@ export function isSpectateMode(value: unknown): value is SpectateMode {
   return value === 'none' || value === 'chase' || value === 'free' || value === 'auto';
 }
 
+/** Horizontal muzzle setting. An absent or invalid value keeps legacy right-hand fire. */
+export type MarkerHand = 0 | 1 | 2;
+
+export function normalizeMarkerHand(value: unknown): MarkerHand {
+  return value === 1 || value === 2 ? value : 0;
+}
+
 export interface PlayerInputPacket {
   seq: number;
   dtMs: number;
@@ -166,6 +173,8 @@ export interface PlayerInputPacket {
   jump: boolean;
   crouch: boolean;
   fire: boolean;
+  /** 0 right, 1 left, 2 centered with the viewmodel hidden. */
+  hand?: MarkerHand;
   throwGrenade?: boolean;
   throwSmoke?: boolean;
   /** Optional cook duration in milliseconds (0..1450) when throwing a paint grenade. */
@@ -464,6 +473,8 @@ export type ClientMessage =
       mapName?: string;
       mode?: GameMode;
       binary?: boolean;
+      /** Decode long respawn timers in the high two player-extension bits. */
+      longRespawns?: boolean;
       scrimSlug?: string;
       createNew?: boolean;
       spectate?: boolean;
@@ -483,6 +494,7 @@ export type ClientMessage =
       type: 'create_scrim';
       name?: string;
       binary?: boolean;
+      longRespawns?: boolean;
       rejoinTicket?: string;
       slug?: string;
       mapName?: string;
@@ -539,6 +551,8 @@ export type ServerMessage =
       tickRate: number;
       binaryEnabled?: boolean;
       teamVoiceVersion?: 1;
+      /** Absent on servers that always launch from the right. */
+      markerHandVersion?: 1;
       settings: RoomSettings;
       maps: MapCatalogEntry[];
       rooms: RoomSummary[];

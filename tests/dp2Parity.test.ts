@@ -1010,7 +1010,8 @@ describe('Round 4 Bucket B — Live Room Preset Switching (update_settings)', ()
         lagCompMaxMs: 40,
         physicsPreset: 'q2_plus_arena',
         ruleset: 'classic_dp2_golden',
-        scoreLimit: 5,
+        publicCtfRounds: true,
+        scoreLimit: 25,
         timeLimitSec: 360,
       });
 
@@ -1040,7 +1041,8 @@ describe('Round 4 Bucket B — Live Room Preset Switching (update_settings)', ()
         lagCompMaxMs: MAX_LAG_COMP_MS,
         physicsPreset: 'pure_q2',
         ruleset: 'q2_un_nerfed',
-        scoreLimit: 5,
+        publicCtfRounds: true,
+        scoreLimit: 25,
         timeLimitSec: 360,
       });
 

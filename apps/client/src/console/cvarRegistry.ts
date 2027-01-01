@@ -62,13 +62,13 @@ export const CVAR_STORAGE_KEY = 'dp3_q2_cvars_v1';
 export const UI_SENS_MIN = 0.1;
 export const UI_SENS_MAX = 8.0;
 
-/** Classic Q2/DP2 viewmodel handedness modes: 0=Right, 1=Left, 2=Hidden. */
+/** The selected hand controls the viewmodel and the marker's launch position. */
 export type ViewmodelHandMode = 0 | 1 | 2;
 
 export const VIEWMODEL_HAND_LABELS: Readonly<Record<ViewmodelHandMode, string>> = Object.freeze({
   0: 'Right',
   1: 'Left',
-  2: 'Hidden',
+  2: 'Center (hidden)',
 });
 
 export const GAMMA_MIN = 0.75;
@@ -116,7 +116,7 @@ export const DEFAULT_CVAR_DEFS: readonly CvarDef[] = Object.freeze([
     max: 2,
     integer: true,
     archive: true,
-    description: 'Viewmodel handedness: 0=Right, 1=Left, 2=Hidden.',
+    description: 'Fire from the right (0), left (1) or center with the marker hidden (2).',
   },
   {
     name: 'cl_toggle_crouch',

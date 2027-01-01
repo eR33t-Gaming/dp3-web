@@ -50,6 +50,7 @@ import {
 import {
   ClipFrameSample,
   IQM_Q2_TO_M,
+  IQM_PLAYER_CLIPS,
   IqmPlayerClipName,
   IqmPoseBoneOverlay,
   IqmSkeletonInstance,
@@ -63,6 +64,7 @@ import {
   updateIqmGeometryAtlasRects,
 } from './iqmLoader.js';
 import { TEAM_HEX } from './paintVfx.js';
+import { AthleteGait } from './athleteGait.js';
 
 export type RigTeamColor = TeamColor | 'neutral';
 export type CharacterHitZone = HitZone;
@@ -147,6 +149,7 @@ export function convertHitLocalOffsetToRigLocal(
 }
 
 export interface ThirdPersonPoseExtra {
+  /** Authoritative or sampled map velocity in Q2 units/s (Z up). */
   velocity?: [number, number, number];
   onGround?: boolean;
   marker?: MarkerId;
@@ -2743,9 +2746,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   let prevZ = 0;
   let lastPosePerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
 
-  let smoothFwd = 0;
-  let smoothStrafe = 0;
-  let smoothVy = 0;
+  const gait = new AthleteGait();
   let duckBlend = 0;
   let slideBlend = 0;
   let airBlend = 0;
@@ -3263,6 +3264,13 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     },
 
     setAlive(alive: boolean) {
+      if (!aliveState && alive) {
+        gait.reset();
+        duckBlend = slideBlend = airBlend = recoilKick = surrenderBlend = kneelBlend = 0;
+        curClip = 'stand';
+        clipCrossfade = 1;
+        hasPrevPos = false;
+      }
       aliveState = alive;
       if (alive) {
         explicitElimPose = 'none';
@@ -3338,9 +3346,9 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       let vy = 0;
       let vz = 0;
       if (extra?.velocity) {
-        vx = extra.velocity[0];
-        vy = extra.velocity[1];
-        vz = extra.velocity[2];
+        vx = extra.velocity[0] * IQM_Q2_TO_M;
+        vy = extra.velocity[2] * IQM_Q2_TO_M;
+        vz = -extra.velocity[1] * IQM_Q2_TO_M;
         prevX = cx;
         prevY = cy;
         prevZ = cz;
@@ -3352,9 +3360,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
         const jumpDistSq = dx * dx + dy * dy + dz * dz;
         if (jumpDistSq > 12.25) {
           clearPaintHits();
-          smoothFwd = 0;
-          smoothStrafe = 0;
-          smoothVy = 0;
+          gait.reset();
         } else {
           const invDt = 1 / dt;
           vx = dx * invDt;
@@ -3371,22 +3377,8 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
         hasPrevPos = true;
       }
 
-      const ry = root.rotation.y;
-      const sinY = Math.sin(ry);
-      const cosY = Math.cos(ry);
-      const fwdX = -sinY;
-      const fwdZ = -cosY;
-      const rightX = cosY;
-      const rightZ = -sinY;
-
-      const rawFwd = vx * fwdX + vz * fwdZ;
-      const rawStrafe = vx * rightX + vz * rightZ;
-      const velLerp = Math.min(1, dt * 14);
-      smoothFwd += (rawFwd - smoothFwd) * velLerp;
-      smoothStrafe += (rawStrafe - smoothStrafe) * velLerp;
-      smoothVy += (vy - smoothVy) * Math.min(1, dt * 16);
-
-      const horizSpeed = Math.hypot(smoothFwd, smoothStrafe);
+      gait.advance(vx, vy, vz, root.rotation.y, extra?.onGround ?? Math.abs(vy) < 1.35, ducked, dt);
+      const horizSpeed = gait.speed;
       const moveNorm = Math.min(1.25, horizSpeed / 8.8);
 
       const effectiveElim: EliminatedPose =
@@ -3404,7 +3396,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
           ? extra.onGround
             ? 0
             : 1
-          : Math.abs(smoothVy) > 1.35
+          : Math.abs(gait.up) > 1.35
             ? 1
             : 0;
       airBlend += (wantAir - airBlend) * Math.min(1, dt * 12);
@@ -3413,8 +3405,8 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       recoilKick = Math.max(0, recoilKick - dt * 9.5);
 
       const clampedPitch = Math.max(-1.15, Math.min(1.15, pitch));
-      const fwdSign = smoothFwd >= -0.4 ? 1 : -1;
-      const strafeRatio = horizSpeed > 0.5 ? Math.max(-1, Math.min(1, smoothStrafe / Math.max(1.5, horizSpeed))) : 0;
+      const fwdSign = gait.direction;
+      const strafeRatio = horizSpeed > 0.5 ? gait.side / Math.max(1.5, horizSpeed) : 0;
 
       // -----------------------------------------------------------------------
       // PATH A: REAL GPU-SKINNED `players/male/tris.iqm` (1 DRAW CALL BODY!)
@@ -3422,39 +3414,37 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
       if (iqmLoaded && iqmSkeleton && iqmMesh) {
         const firing = Boolean(extra?.firing) || recoilKick > 0.14;
         let targetClip: IqmPlayerClipName;
-        if (effectiveElim === 'hands_up') {
+        if (effectiveElim === 'hands_up' && airBlend > 0.35) {
+          // Keep the feet in flight until the server has resolved the landing.
+          // The surrender overlay already raises the marker arm.
+          targetClip = 'jump';
+        } else if (effectiveElim === 'hands_up') {
           targetClip = 'elim_surrender';
         } else if (effectiveElim === 'kneel') {
           targetClip = 'elim_kneel';
-        } else if (airBlend > 0.35) {
+        } else if (airBlend > (curClip === 'jump' ? 0.3 : 0.55)) {
           targetClip = 'jump';
-        } else if (ducked || duckBlend > 0.55) {
-          if (firing) targetClip = 'crouch_attack';
-          else if (horizSpeed > 0.6) targetClip = 'crouch_walk';
-          else targetClip = 'crouch_stand';
-        } else if (firing) {
-          targetClip = 'attack';
-        } else if (horizSpeed > 0.6) {
-          targetClip = 'run';
         } else {
-          targetClip = 'stand';
+          targetClip = gait.groundClip(duckBlend > 0.45, firing);
         }
 
         if (targetClip !== curClip) {
+          const reverse = targetClip === prevClip && clipCrossfade < 1;
+          const nextTime = reverse ? prevClipTime : 0;
           prevClip = curClip;
           prevClipTime = curClipTime;
           curClip = targetClip;
-          curClipTime = 0;
-          clipCrossfade = 0;
+          curClipTime = nextTime;
+          clipCrossfade = reverse ? 1 - clipCrossfade : 0;
         }
 
-        const speedScale =
-          curClip === 'run' || curClip === 'crouch_walk'
-            ? 0.72 + moveNorm * 0.78
-            : 1.0;
-        curClipTime += dt * speedScale;
+        curClipTime = curClip === 'run' || curClip === 'crouch_walk'
+          ? gait.step * IQM_PLAYER_CLIPS[curClip].numFrames / IQM_PLAYER_CLIPS[curClip].fps
+          : curClipTime + dt;
         if (clipCrossfade < 1.0) {
-          prevClipTime += dt;
+          prevClipTime = prevClip === 'run' || prevClip === 'crouch_walk'
+            ? gait.step * IQM_PLAYER_CLIPS[prevClip].numFrames / IQM_PLAYER_CLIPS[prevClip].fps
+            : prevClipTime + dt;
           clipCrossfade = Math.min(1.0, clipCrossfade + dt * 9.0);
         }
 
@@ -3466,7 +3456,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
         }
 
         boneOverlay.aimPitchRad = isEliminated ? 0 : clampedPitch;
-        boneOverlay.spineYawRad = isEliminated ? 0 : -strafeRatio * 0.22 * fwdSign * Math.min(1, moveNorm);
+        boneOverlay.travelYawRad = isEliminated ? 0 : gait.hips;
         boneOverlay.recoilKick = isEliminated ? 0 : recoilKick;
         boneOverlay.surrenderBlend = effectiveElim === 'hands_up' ? surrenderBlend : 0;
         boneOverlay.kneelBlend = kneelBlend;
@@ -3478,7 +3468,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
           iqmLoaded.model,
           useCrossfade ? samplePrev : sampleCur,
           useCrossfade ? sampleCur : null,
-          useCrossfade ? clipCrossfade : 0,
+          useCrossfade ? clipCrossfade * clipCrossfade * (3 - 2 * clipCrossfade) : 0,
           iqmSkeleton.bones,
           boneOverlay,
         );

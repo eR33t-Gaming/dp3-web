@@ -28,6 +28,7 @@ import {
   ScrimState,
   SpectateMode,
   WorldSnapshot,
+  normalizeMarkerHand,
 } from './protocol.js';
 
 export const OP_BINARY_SNAPSHOT = 0x01;
@@ -51,6 +52,7 @@ export const INPUT_BIT_FIRE = 4;
 export const INPUT_BIT_MARKER = 8;
 export const INPUT_BIT_THROW_GRENADE = 16;
 export const INPUT_BIT_THROW_SMOKE = 32;
+const INPUT_HAND_SHIFT = 6;
 
 export const PLAYER_FLAG_ALIVE = 1 << 0;
 export const PLAYER_FLAG_DUCKED = 1 << 1;
@@ -75,6 +77,11 @@ export const PLAYER_EXT_SPECTATOR = 1 << 0;
 export const PLAYER_EXT_NO_AIR = 1 << 1;
 export const PLAYER_EXT_CO2_SIZE_SHIFT = 2; // 2 bits (0..3)
 export const PLAYER_EXT_POSE_SHIFT = 4; // 2 bits (0..2)
+// Preserve the 41-byte player and all short timers byte-for-byte. Page 0
+// uses the original 50 ms units. Pages 1..3 carry up to 767 tenths of a
+// second across the two previously unused high bits and the timer byte.
+const RESPAWN_PAGE_SHIFT = 6;
+export const LEGACY_RESPAWN_MAX_MS = 255 * 50;
 
 export const SPECTATE_TARGET_NONE = 0xffff;
 export const BINARY_PING_RTT_UNSET = 0xffff;
@@ -314,6 +321,7 @@ const INPUT_ENCODE_VIEW = new DataView(INPUT_ENCODE_BUF);
 /**
  * Encodes client input into 20 fixed bytes (~10x smaller than JSON, zero allocations).
  * Byte 17 bitmask: 1=jump, 2=crouch, 4=fire, 8=hasMarker, 16=throwGrenade, 32=throwSmoke.
+ * Byte 17 bits 6-7 carry hand (0 legacy right, 1 left, 2 center, 3 reserved).
  * Byte 19 packs grenadeCookMs in 10ms steps (0..145 => 0..1450ms).
  */
 export function encodeBinaryInput(input: PlayerInputPacket): Uint8Array {
@@ -332,6 +340,7 @@ export function encodeBinaryInput(input: PlayerInputPacket): Uint8Array {
   if (input.marker) bits |= INPUT_BIT_MARKER;
   if (input.throwGrenade) bits |= INPUT_BIT_THROW_GRENADE;
   if (input.throwSmoke) bits |= INPUT_BIT_THROW_SMOKE;
+  bits |= normalizeMarkerHand(input.hand) << INPUT_HAND_SHIFT;
   dv.setUint8(17, bits);
   dv.setUint8(18, input.marker ? (MARKER_TO_IDX[input.marker] ?? 6) : 0);
   const cookStep =
@@ -370,6 +379,7 @@ export function decodeBinaryInput(bytes: Uint8Array, out?: PlayerInputPacket): P
   res.jump = (bits & INPUT_BIT_JUMP) !== 0;
   res.crouch = (bits & INPUT_BIT_CROUCH) !== 0;
   res.fire = (bits & INPUT_BIT_FIRE) !== 0;
+  res.hand = normalizeMarkerHand(bits >>> INPUT_HAND_SHIFT);
   res.throwGrenade = (bits & INPUT_BIT_THROW_GRENADE) !== 0;
   res.throwSmoke = (bits & INPUT_BIT_THROW_SMOKE) !== 0;
   res.grenadeCookMs = cookStep > 0 ? cookStep * 10 : undefined;
@@ -509,6 +519,10 @@ export function encodeBinarySnapshot(
     pExt |= (co2SizeIdx & 0x03) << PLAYER_EXT_CO2_SIZE_SHIFT;
     const poseIdx = p.eliminatedPose ? (ELIM_POSE_TO_IDX[p.eliminatedPose] ?? 0) : 0;
     pExt |= (poseIdx & 0x03) << PLAYER_EXT_POSE_SHIFT;
+    const respawn = p.respawnMs > LEGACY_RESPAWN_MAX_MS
+      ? 256 + Math.min(767, Math.ceil(p.respawnMs / 100))
+      : Math.ceil(Math.max(0, p.respawnMs) / 50);
+    pExt |= (respawn >>> 8) << RESPAWN_PAGE_SHIFT;
     dv.setUint8(off++, pExt);
 
     const mIdx = MARKER_TO_IDX[p.marker] ?? 6;
@@ -532,7 +546,7 @@ export function encodeBinarySnapshot(
 
     dv.setUint16(off, Math.min(65535, Math.max(0, p.ammo)), true); off += 2;
     dv.setUint8(off++, Math.min(100, Math.max(0, p.co2Percent)));
-    dv.setUint8(off++, Math.min(255, Math.ceil(Math.max(0, p.respawnMs) / 50)));
+    dv.setUint8(off++, respawn & 255);
     dv.setUint8(off++, Math.min(255, Math.ceil(Math.max(0, p.co2SwappingMs ?? 0) / 50)));
     const sp = p.co2Spares;
     dv.setUint8(off++, clampNibble(sp?.g12 ?? 0) | (clampNibble(sp?.oz7 ?? 0) << 4));
@@ -1083,7 +1097,8 @@ export function decodeBinarySnapshot(
 
     p.ammo = dv.getUint16(off, true); off += 2;
     p.co2Percent = dv.getUint8(off++);
-    p.respawnMs = dv.getUint8(off++) * 50;
+    const respawn = ((pExt >>> RESPAWN_PAGE_SHIFT) << 8) | dv.getUint8(off++);
+    p.respawnMs = respawn < 256 ? respawn * 50 : (respawn - 256) * 100;
     p.co2SwappingMs = dv.getUint8(off++) * 50;
     const sp0 = dv.getUint8(off++);
     const sp1 = dv.getUint8(off++);

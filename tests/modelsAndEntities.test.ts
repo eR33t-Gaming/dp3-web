@@ -421,6 +421,19 @@ describe('Team 3 #1: Real players/male/tris.iqm Skeletal Loader & characterRig.t
       expect(Number.isFinite(b.position.x) && Number.isFinite(b.quaternion.w)).toBe(true);
     }
 
+    const { rHand, lFoot } = iqm.jointIndices;
+    const pose = (travelYawRad: number) => {
+      applyIqmBlendedPoseToBones(iqm, sA, null, 0, skel.bones, { aimPitchRad: 0.18, travelYawRad });
+      return {
+        aim: skel.bones[rHand].getWorldQuaternion(new THREE.Quaternion()),
+        foot: skel.bones[lFoot].getWorldPosition(new THREE.Vector3()),
+      };
+    };
+    const straight = pose(0);
+    const sidestep = pose(0.68);
+    expect(straight.foot.distanceTo(sidestep.foot)).toBeGreaterThan(0.04);
+    expect(straight.aim.angleTo(sidestep.aim)).toBeLessThan(0.001);
+
     // Build SkinnedMesh geometry & compile createIqmAthleteMaterial via real WGSLNodeBuilder
     const geom = buildIqmBufferGeometry(iqm);
     const matHandle = createIqmAthleteMaterial({ teamHex: 0xb65cff });
@@ -460,6 +473,28 @@ describe('Team 3 #1: Real players/male/tris.iqm Skeletal Loader & characterRig.t
     const iqmRig = createCharacterRig('purple');
     iqmRig.setPose(false, 0.5, 0.0, null);
     expect(iqmRig.isUsingIqm?.()).toBe(true);
+
+    // Q2 +Y must cover the same stride as +X. Shots must not plant the
+    // runner's feet, and a vertical-only impulse must never play a sprint.
+    const cycle = (velocity: [number, number, number], yaw: number, firing: boolean) => {
+      const rig = createCharacterRig('red');
+      rig.root.rotation.y = yaw;
+      const foot = rig.root.getObjectByName(iqm.joints[iqm.jointIndices.lFoot].name)!;
+      const p = new THREE.Vector3();
+      const heights: number[] = [];
+      for (let tick = 0; tick < 60; tick++) {
+        rig.setPose(false, 0, 0, null, { velocity, onGround: true, dt: 1 / 64, firing });
+        if (tick > 24) heights.push(foot.getWorldPosition(p).y);
+      }
+      rig.dispose?.();
+      return heights;
+    };
+    const east = cycle([288, 0, 0], -Math.PI / 2, false);
+    const north = cycle([0, 288, 0], 0, true);
+    expect(Math.max(...north) - Math.min(...north)).toBeGreaterThan(0.3);
+    north.forEach((h, i) => expect(h).toBeCloseTo(east[i], 4));
+    const stationary = cycle([0, 0, 256], 0, false);
+    expect(Math.max(...stationary) - Math.min(...stationary)).toBeLessThan(0.04);
 
     // Body SkinnedMesh draw call count must stay ultra-lean (<= 2 including weapon/gear!)
     let skinnedCount = 0;

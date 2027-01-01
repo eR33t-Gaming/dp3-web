@@ -40,6 +40,8 @@ import {
   ClippedPaintDecalLayer,
   DecalQualityPreset,
   LightmapAtlasLookup,
+  SURFACE_PAINT_LIFETIME_SEC,
+  surfacePaintOpacity,
 } from '../visuals/bspDecalClipper.js';
 import {
   DynamicSmokeCloudSystem,
@@ -247,7 +249,7 @@ export function evaluateTracerContrastProfile(
   };
 }
 
-const MAX_SPLATS = 2048; // 2K persistent wet clearcoat splats via InstancedBufferGeometry (0 UBO limit!)
+const MAX_SPLATS = 2048; // Upper bound on simultaneous fallback paint marks
 const MAX_PARTICLES = 4096; // 4K GPU-driven ballistic paint droplets (0ms CPU loop!)
 const MAX_MIST = 512; // 512 GPU-billboarded aerosol paint mist puffs
 const MAX_BALLS = 256; // 256 glossy paintballs + 256 velocity-aligned shell-trail tracers
@@ -627,7 +629,7 @@ function createContactShadowTexture(): THREE.CanvasTexture {
  * Uses `InstancedBufferGeometry` + `InstancedBufferAttribute` + TSL `NodeMaterial` everywhere —
  * completely bypassing Three.js 0.175 `InstancedMesh` 64KB UBO overflow & `count=0` WGSL bugs!
  *
- *  1. 2,048 persistent wet clearcoat paint splats (quaternion-oriented on GPU, organic sheen variation, zero z-fighting)
+ *  1. Short-lived surface paint (BSP-clipped or quaternion-oriented flat splats)
  *  2. 4,096 GPU-driven ballistic paint droplets (closed-form drag + gravity + velocity stretch in TSL — 0ms CPU loop!)
  *  3. 512 GPU-billboarded aerosol paint-splat mist puffs (impacts & paint grenades — 0ms CPU loop!)
  *  4. 256 flying glossy paintballs + 0ms client-side shot prediction
@@ -644,19 +646,23 @@ export class PaintVfxSystem {
   private readonly uBackdropLuma = uniform(0.5);
   private simTime = 0;
 
-  // 1. Persistent BSP-clipped decals + fallback flat clearcoat splats (both <= 7 vertex buffers <= 8 WebGPU limit!)
+  // 1. BSP-clipped decals + fallback flat clearcoat splats (both <= 7 vertex buffers <= 8 WebGPU limit!)
   private readonly splatMesh: THREE.Mesh;
   private readonly splatGeom: THREE.InstancedBufferGeometry;
   private readonly splatPosScale = new Float32Array(MAX_SPLATS * 4);
   private readonly splatQuat = new Float32Array(MAX_SPLATS * 4);
   private readonly splatColor = new Float32Array(MAX_SPLATS * 4);
-  /** vec4(birthTimeSec, variantIdx [0..3], cureDurationSec [~25s], initialClearcoat) */
+  /** vec4(birthTimeSec, variantIdx [0..3], cureDurationSec, initialClearcoat) */
   private readonly splatMeta = new Float32Array(MAX_SPLATS * 4);
   private readonly splatPosScaleAttr: THREE.InstancedBufferAttribute;
   private readonly splatQuatAttr: THREE.InstancedBufferAttribute;
   private readonly splatColorAttr: THREE.InstancedBufferAttribute;
   private readonly splatMetaAttr: THREE.InstancedBufferAttribute;
   private splatCursor = 0;
+  // Recent solid hits (x, y, z in metres, VFX time). Count events, including
+  // multiple hits in one snapshot, independently of render frame boundaries.
+  private readonly surfaceHits = new Float32Array(16 * 4);
+  private surfaceHitCursor = 0;
 
   // 2. GPU-driven ballistic paint burst droplets (zero per-frame CPU loop + coalesced partial GPU upload!)
   private readonly burstMesh: THREE.Mesh;
@@ -757,7 +763,7 @@ export class PaintVfxSystem {
     this.clippedDecals = new ClippedPaintDecalLayer({ alphaAtlas, normalAtlas });
     this.group.add(this.clippedDecals.mesh);
 
-    // --- 1. Persistent 2x2 4-Variant Wet-to-Dry Curing Clearcoat Paint Splats ---
+    // --- 1. 2x2 4-Variant Wet-to-Dry Curing Clearcoat Paint Splats ---
     const baseSplatPlane = new THREE.PlaneGeometry(1, 1);
     this.splatGeom = toInstancedGeometry(baseSplatPlane);
     this.splatPosScaleAttr = new THREE.InstancedBufferAttribute(this.splatPosScale, 4);
@@ -787,17 +793,18 @@ export class PaintVfxSystem {
       );
     });
 
+    const splatAge = max(float(0), uTime.sub(attribute('aSplatMeta', 'vec4').x));
     const splatDryness = Fn(() => {
       const meta = attribute('aSplatMeta', 'vec4');
-      const age = max(float(0.0), uTime.sub(meta.x));
       const cureDur = max(float(1.0), meta.z);
-      const t = clamp(age.div(cureDur), float(0.0), float(1.0));
-      // Fresh firefights glisten intensely wet (0-10s), steadily curing to satin-matte by ~25s
+      const t = clamp(splatAge.div(cureDur), float(0.0), float(1.0));
       return smoothstep(float(0.0), float(1.0), pow(t, float(0.82)));
     });
 
     const splatMat = new THREE.MeshPhysicalNodeMaterial({
-      alphaTest: 0.24,
+      transparent: true,
+      depthWrite: false,
+      alphaTest: 0.02,
       metalness: 0.03,
       clearcoat: 1.0,
       clearcoatRoughness: 0.05,
@@ -809,7 +816,9 @@ export class PaintVfxSystem {
     splatMat.positionNode = Fn(() => {
       const ps = attribute('aSplatPosScale', 'vec4');
       const q = attribute('aSplatQuat', 'vec4');
-      const scaled = positionLocal.mul(vec3(ps.w, ps.w, float(1.0)));
+      // Collapse expired quads while newer ones still occupy this instance buffer.
+      const size = ps.w.mul(float(1).sub(step(float(SURFACE_PAINT_LIFETIME_SEC), splatAge)));
+      const scaled = positionLocal.mul(vec3(size, size, float(1.0)));
       const tPos = cross(q.xyz, scaled).mul(2.0);
       const rotPos = scaled.add(tPos.mul(q.w)).add(cross(q.xyz, tPos));
 
@@ -851,7 +860,7 @@ export class PaintVfxSystem {
     );
     splatMat.normalNode = splatNormalNode;
     splatMat.clearcoatNormalNode = splatNormalNode;
-    splatMat.opacityNode = texture(alphaAtlas, splatAtlasUv()).a;
+    splatMat.opacityNode = texture(alphaAtlas, splatAtlasUv()).a.mul(surfacePaintOpacity(splatAge));
 
     const splatMesh = new THREE.Mesh(this.splatGeom, splatMat);
     splatMesh.frustumCulled = false;
@@ -1255,6 +1264,7 @@ export class PaintVfxSystem {
    */
   setMap(map: BspMapData | null, lightmapAtlas?: LightmapAtlasLookup | null): void {
     this.clippedDecals.setMap(map, lightmapAtlas ?? null);
+    this.surfaceHitCursor = 0;
     this.splatCursor = 0;
     this.splatGeom.instanceCount = 0;
     this.splatMesh.visible = false;
@@ -1271,6 +1281,7 @@ export class PaintVfxSystem {
 
   clearSplats(): void {
     this.clippedDecals.clear();
+    this.surfaceHitCursor = 0;
     this.splatCursor = 0;
     this.splatGeom.instanceCount = 0;
     this.splatMesh.visible = false;
@@ -1546,6 +1557,28 @@ export class PaintVfxSystem {
     return this.tmpVelTuple;
   }
 
+  /** Keep the first three impacts in a lane at full strength. Distant fights get their own spray. */
+  private recordSurfaceHit({ x, y, z }: THREE.Vector3): boolean {
+    const hits = this.surfaceHits;
+    const capacity = hits.length / 4;
+    const oldest = Math.max(0, this.surfaceHitCursor - capacity);
+    let nearby = 0;
+    for (let i = this.surfaceHitCursor - 1; i >= oldest; i--) {
+      const off = (i % capacity) * 4;
+      if (this.simTime - hits[off + 3] > 0.1) break;
+      const dx = x - hits[off];
+      const dy = y - hits[off + 1];
+      const dz = z - hits[off + 2];
+      if (dx * dx + dy * dy + dz * dz <= 8 * 8 && ++nearby === 3) break;
+    }
+    const slot = (this.surfaceHitCursor++ % capacity) * 4;
+    hits[slot] = x;
+    hits[slot + 1] = y;
+    hits[slot + 2] = z;
+    hits[slot + 3] = this.simTime;
+    return nearby >= 3;
+  }
+
   addSplat(ev: SplatEvent, impactVelQ2?: Vec3 | null): void {
     q2ToThreeInto(ev.origin, this.tmpPos);
     const rnx = ev.normal[0];
@@ -1563,7 +1596,8 @@ export class PaintVfxSystem {
     let clippedHitSurface = true;
 
     if (!ev.hitPlayerId) {
-      const worldDiam = Math.max(0.46, ev.radius * Q2_TO_M * 2.45);
+      // Projected footprint is independent of the impact spray and player tags.
+      const worldDiam = Math.min(0.62, Math.max(0.24, ev.radius * Q2_TO_M));
       this.tmpOriginTuple[0] = this.tmpPos.x;
       this.tmpOriginTuple[1] = this.tmpPos.y;
       this.tmpOriginTuple[2] = this.tmpPos.z;
@@ -1630,7 +1664,7 @@ export class PaintVfxSystem {
         const hash = ((ev.id * 2654435761) ^ (this.splatCursor * 1597334677)) >>> 0;
         const seed = (hash & 0xffff) / 65535;
         const variantIdx = (hash >>> 16) & 3;
-        const cureDurationSec = 22.0 + seed * 6.0; // ~25s fresh-to-dry curing window
+        const cureDurationSec = SURFACE_PAINT_LIFETIME_SEC * (0.88 + seed * 0.12);
 
         this.splatColor[o] = cr;
         this.splatColor[o + 1] = cg;
@@ -1642,18 +1676,15 @@ export class PaintVfxSystem {
         this.splatMeta[o + 2] = cureDurationSec;
         this.splatMeta[o + 3] = 1.0;
 
-        this.splatPosScaleAttr.clearUpdateRanges();
-        this.splatPosScaleAttr.addUpdateRange(o, 4);
-        this.splatPosScaleAttr.needsUpdate = true;
-        this.splatQuatAttr.clearUpdateRanges();
-        this.splatQuatAttr.addUpdateRange(o, 4);
-        this.splatQuatAttr.needsUpdate = true;
-        this.splatColorAttr.clearUpdateRanges();
-        this.splatColorAttr.addUpdateRange(o, 4);
-        this.splatColorAttr.needsUpdate = true;
-        this.splatMetaAttr.clearUpdateRanges();
-        this.splatMetaAttr.addUpdateRange(o, 4);
-        this.splatMetaAttr.needsUpdate = true;
+        // A snapshot may contain several hits. Upload all of their birth times and
+        // transforms together so an earlier hit never inherits a stale, expired slot.
+        const pending = this.splatMetaAttr.updateRanges[0];
+        const first = pending ? Math.min(o, pending.start) : o;
+        const end = pending ? Math.max(o + 4, pending.start + pending.count) : o + 4;
+        this.syncCoalescedPair(this.splatPosScaleAttr, first, end, -1, -1, 1);
+        this.syncCoalescedPair(this.splatQuatAttr, first, end, -1, -1, 1);
+        this.syncCoalescedPair(this.splatColorAttr, first, end, -1, -1, 1);
+        this.syncCoalescedPair(this.splatMetaAttr, first, end, -1, -1, 1);
       }
     }
 
@@ -1664,21 +1695,23 @@ export class PaintVfxSystem {
 
     // Emit GPU ballistic glossy paint droplets (leaner count in 360Hz RAW; tight partial GPU upload!)
     const isRaw = this.qualityPreset === 'raw';
-    const count = ev.hitPlayerId ? (isRaw ? 16 : 32) : (isRaw ? 8 : 16);
-    const spread = ev.hitPlayerId ? 5.8 : 4.3;
+    const dense = !ev.hitPlayerId && !ev.grenadeBurst && this.recordSurfaceHit(this.tmpPos);
+    const count = (isRaw ? 8 : 16) * (ev.hitPlayerId ? 2 : dense ? 0.5 : 1);
+    const speed = dense ? 0.6 : 1;
+    const spread = (ev.hitPlayerId ? 5.8 : 4.3) * speed;
     const ox = this.tmpPos.x + norm.x * 0.04;
     const oy = this.tmpPos.y + norm.y * 0.04;
     const oz = this.tmpPos.z + norm.z * 0.04;
     for (let i = 0; i < count; i++) {
-      const bounce = 1.4 + Math.random() * 3.4;
+      const bounce = (1.4 + Math.random() * 3.4) * speed;
       this.emitDroplet(
         ox,
         oy,
         oz,
         norm.x * bounce + (Math.random() - 0.5) * spread,
-        norm.y * bounce + (Math.random() - 0.32) * spread + 1.25,
+        norm.y * bounce + (Math.random() - 0.32) * spread + 1.25 * speed,
         norm.z * bounce + (Math.random() - 0.5) * spread,
-        0.34 + Math.random() * 0.44,
+        dense ? 0.22 + Math.random() * 0.24 : 0.34 + Math.random() * 0.44,
         cr,
         cg,
         cb,
@@ -1849,6 +1882,14 @@ export class PaintVfxSystem {
     this.simTime += dt;
     this.uTime.value = this.simTime;
     this.clippedDecals.setTime(this.simTime);
+    if (this.splatCursor > 0) {
+      const newest = (this.splatCursor - 1) & (MAX_SPLATS - 1);
+      if (this.simTime - this.splatMeta[newest * 4] >= SURFACE_PAINT_LIFETIME_SEC) {
+        this.splatCursor = 0;
+        this.splatGeom.instanceCount = 0;
+        this.splatMesh.visible = false;
+      }
+    }
     this.muzzleCo2.update(dt);
     this.dropDirtyMinA = -1;
     this.dropDirtyMaxA = -1;

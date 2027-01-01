@@ -29,7 +29,39 @@ export const DEFAULT_MIN_CUBIC_INTERVAL_MS = 6;
 export const DEFAULT_EXTRAP_RECOVERY_TAU_SEC = 0.055;
 export const DEFAULT_MAX_RECOVERY_CORRECTION_U = 72;
 
-export interface RemoteInterpSample {
+/** Visual stance transition for a followed bot. Never modify the replay or aim. */
+export class BotFollowEye {
+  private id: string | null = null;
+  private time = 0;
+  private height = 0;
+  private start = 0;
+  private from = 0;
+  private goal = 0;
+
+  sample(id: string, timeMs: number, height: number, snap = false): number {
+    if (this.id !== id || snap || timeMs < this.time || timeMs - this.time > 160) {
+      this.id = id;
+      this.height = this.from = this.goal = height;
+      this.start = timeMs;
+    } else if (height !== this.goal) {
+      this.from = this.height;
+      this.start = this.time;
+      this.goal = height;
+    }
+    this.time = timeMs;
+    const u = Math.min(1, (timeMs - this.start) / 125);
+    this.height = this.from + (height - this.from) * u * u * (3 - 2 * u);
+    return this.height;
+  }
+}
+
+export interface RemoteStance {
+  onGround: boolean;
+  ducked: boolean;
+  crouchSliding: boolean;
+}
+
+export interface RemoteInterpSample extends RemoteStance {
   timeMs: number;
   x: number;
   y: number;
@@ -59,7 +91,7 @@ export interface RemoteInterpBuffer {
   errZ: number;
 }
 
-export interface RemoteInterpPose {
+export interface RemoteInterpPose extends RemoteStance {
   x: number;
   y: number;
   z: number;
@@ -159,6 +191,9 @@ export function createRemoteInterpPose(): RemoteInterpPose {
     yaw: 0,
     pitch: 0,
     extrapolatedMs: 0,
+    onGround: true,
+    ducked: false,
+    crouchSliding: false,
     snapped: false,
     valid: false,
   };
@@ -182,6 +217,9 @@ export function createRemoteInterpBuffer(
       yaw: 0,
       pitch: 0,
       hasVelocity: false,
+      onGround: true,
+      ducked: false,
+      crouchSliding: false,
       teleport: false,
     };
   }
@@ -233,6 +271,7 @@ export function pushRemoteInterpSample(
   vz?: number,
   forceTeleport = false,
   teleportThreshold = DEFAULT_TELEPORT_SNAP_DIST,
+  stance?: Partial<RemoteStance>,
 ): void {
   if (!Number.isFinite(timeMs)) return;
 
@@ -290,6 +329,7 @@ export function pushRemoteInterpSample(
     prev.pitch = spitch;
     prev.hasVelocity = hasVel;
     prev.teleport = prev.teleport || isTeleport;
+    copyStance(prev, stance);
     return;
   }
 
@@ -312,6 +352,13 @@ export function pushRemoteInterpSample(
   slot.pitch = spitch;
   slot.hasVelocity = hasVel;
   slot.teleport = isTeleport;
+  copyStance(slot, stance);
+}
+
+function copyStance(out: RemoteStance, stance?: Partial<RemoteStance>): void {
+  out.onGround = stance?.onGround ?? true;
+  out.ducked = stance?.ducked ?? false;
+  out.crouchSliding = stance?.crouchSliding ?? false;
 }
 
 /**
@@ -347,6 +394,7 @@ export function sampleRemoteInterpInto(
   // Single sample or render time at/before oldest buffered sample
   if (count === 1 || renderTimeMs <= oldest.timeMs) {
     out.x = oldest.x;
+    copyStance(out, oldest);
     out.y = oldest.y;
     out.z = oldest.z;
     out.vx = oldest.vx;
@@ -424,6 +472,7 @@ export function sampleRemoteInterpInto(
     }
 
     out.x = newest.x + evx * extraSec;
+    copyStance(out, newest);
     out.y = newest.y + evy * extraSec;
     out.z = newest.z + evz * extraSec;
     out.vx = evx;
@@ -476,6 +525,7 @@ export function sampleRemoteInterpInto(
   // Respawn / teleport discontinuity -> snap cleanly instead of streaking across the map!
   if (b.teleport || distSq > effectiveTeleportThresh * effectiveTeleportThresh) {
     out.x = b.x;
+    copyStance(out, b);
     out.y = b.y;
     out.z = b.z;
     out.vx = b.vx;
@@ -661,6 +711,7 @@ export function sampleRemoteInterpInto(
   }
 
   out.yaw = lerpAngleRad(a.yaw, b.yaw, u);
+  copyStance(out, u < 0.5 ? a : b);
   out.pitch = clampPitchRad(a.pitch + (b.pitch - a.pitch) * u);
   out.extrapolatedMs = 0;
   out.snapped = false;
@@ -696,6 +747,9 @@ export class AdaptiveInterpClock {
   private targetDelayMs: number;
   private lastSnapArrivalMs = -1;
   private lastRenderTimeMs = Number.NEGATIVE_INFINITY;
+  private lastSimulationMs = -1;
+  private offsetMs = 0;
+  private targetOffsetMs = 0;
 
   constructor(options: AdaptiveInterpClockOptions = {}) {
     this.minDelayMs = Math.max(12, finiteOr(options.minDelayMs, DEFAULT_INTERP_MIN_DELAY_MS));
@@ -729,6 +783,35 @@ export class AdaptiveInterpClock {
     this.targetDelayMs = base;
     this.lastSnapArrivalMs = -1;
     this.lastRenderTimeMs = Number.NEGATIVE_INFINITY;
+    this.lastSimulationMs = -1;
+    this.offsetMs = this.targetOffsetMs = 0;
+  }
+
+  /**
+   * Store poses on the simulation timeline. Two packets delivered together by the
+   * socket still describe two separate 64 Hz ticks. Only the mapping between the
+   * clocks should respond to delivery jitter, never the spacing of those poses.
+   * Returns true when previous samples belong to a different timeline.
+   */
+  observeTick(simulationMs: number, arrivalMs: number, binary: boolean, jitterMs?: number): boolean {
+    if (!Number.isFinite(simulationMs) || !Number.isFinite(arrivalMs)) return false;
+    const measured = arrivalMs - simulationMs;
+    const reset = this.lastSimulationMs < 0 || simulationMs < this.lastSimulationMs ||
+      simulationMs - this.lastSimulationMs > 250 || Math.abs(measured - this.offsetMs) > 250;
+    if (reset) {
+      this.reset(binary);
+      this.targetOffsetMs = this.offsetMs = measured;
+    } else if (simulationMs === this.lastSimulationMs) {
+      return false;
+    } else {
+      // Limit the effect of a single late/batched packet. A sustained change in
+      // one-way latency still converges without rewinding the visible player.
+      const gain = 1 - Math.exp((this.lastSimulationMs - simulationMs) / 400);
+      this.targetOffsetMs += clamp(measured - this.targetOffsetMs, -48, 48) * gain;
+    }
+    this.lastSimulationMs = simulationMs;
+    this.observeSnapshot(arrivalMs, binary, jitterMs);
+    return reset;
   }
 
   /** Feeds each incoming network snapshot timestamp to adapt jitter, packet-loss padding & target delay. */
@@ -784,7 +867,10 @@ export class AdaptiveInterpClock {
       this.currentDelayMs -= step;
     }
 
-    let renderTimeMs = nowPerfMs - this.currentDelayMs;
+    const offsetError = this.targetOffsetMs - this.offsetMs;
+    const limit = safeDt * (Math.abs(offsetError) > 20 ? 100 : 25);
+    this.offsetMs += clamp(offsetError * (1 - Math.exp(-safeDt * 6)), -limit, limit);
+    let renderTimeMs = nowPerfMs - this.currentDelayMs - this.offsetMs;
     // Guarantee non-decreasing renderTimeMs even across coarse frame-time jitter
     if (Number.isFinite(this.lastRenderTimeMs) && renderTimeMs < this.lastRenderTimeMs) {
       renderTimeMs = this.lastRenderTimeMs;

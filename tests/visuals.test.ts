@@ -56,6 +56,7 @@ import {
   LightmapAtlasLookup,
   MAX_OBLIQUE_STRETCH,
   Q2_TO_M,
+  SURFACE_PAINT_LIFETIME_SEC,
   buildBspFaceGrid,
   clipDecalToBspGrid,
   clipPolygonAgainstPlane,
@@ -626,6 +627,53 @@ describe('Lane 2: BSP-Clipped Living Paint & Refracting Visor Optics', () => {
     for (const v of cutVerts) {
       expect(v.lmU).toBeCloseTo(0.3, 5); // exact midpoint of [0.1, 0.5]
     }
+  });
+
+  it('retires only expired triangles across a ring wrap without uploading geometry', () => {
+    const { map } = makeSyntheticCrateMap();
+    const layer = new ClippedPaintDecalLayer({ maxTriangles: 16 });
+    layer.setMap(map);
+    expect(SURFACE_PAINT_LIFETIME_SEC).toBe(6);
+    expect(layer.material.transparent).toBe(true);
+    expect(layer.material.depthWrite).toBe(false);
+    const stamp = (time: number) => {
+      layer.setTime(time);
+      const result = layer.addSplat({
+        originThree: [0.5, 0.5, 0], normalThree: [0, 0, 1], radius: 0.1, color: 'red',
+      });
+      expect(result.triangleCount).toBe(2);
+    };
+    const { geometry } = layer;
+    const meta = geometry.getAttribute('aDecalMeta') as THREE.BufferAttribute;
+    const births = () => {
+      const { start, count } = geometry.drawRange;
+      const index = geometry.getIndex()!;
+      return Array.from({ length: count / 3 }, (_, i) => meta.getX(index.getX(start + i * 3)));
+    };
+    for (let i = 0; i < 7; i++) stamp(0);
+    stamp(2);
+    stamp(4);
+    expect(layer.triangleCount).toBe(16);
+    expect(births()).toEqual([...Array(12).fill(0), 2, 2, 4, 4]);
+    const version = meta.version;
+    layer.setTime(6);
+    expect(births()).toEqual([2, 2, 4, 4]);
+    layer.setTime(8);
+    expect(births()).toEqual([4, 4]);
+    expect(meta.version).toBe(version);
+    stamp(9);
+    layer.setTime(10);
+    expect(births()).toEqual([9, 9]);
+    layer.setTime(15);
+    expect(layer.triangleCount).toBe(0);
+    expect(layer.mesh.visible).toBe(false);
+    stamp(16);
+    expect(layer.mesh.visible).toBe(true);
+    expect(births()).toEqual([16, 16]);
+    layer.setMap(null);
+    expect(geometry.drawRange.count).toBe(0);
+    expect(layer.mesh.visible).toBe(false);
+    layer.dispose();
   });
 
   it('packs ClippedPaintDecalLayer into 1 ring-buffered BufferGeometry with <= 8 WebGPU vertex attributes', () => {

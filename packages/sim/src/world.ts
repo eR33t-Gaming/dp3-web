@@ -54,11 +54,14 @@ import {
   PmoveInput,
   PmoveState,
   STAND_EYE_Z,
+  stepPassivePose,
   stepPmove,
 } from './pmove.js';
 import {
   DEFAULT_ROOM_SETTINGS,
   PHYSICS_PRESETS,
+  PUBLIC_CTF,
+  publicCtfRespawnMs,
   RULESET_PRESETS,
   RoomSettings,
   RulesetConfig,
@@ -85,6 +88,7 @@ import {
   HitZone,
   KillFeedEvent,
   MapVoteState,
+  MarkerHand,
   ModeRuntimeState,
   PickupKind,
   PickupSnapshot,
@@ -103,6 +107,7 @@ import {
   getTeamScore,
   isGameMode,
   isSpectateMode,
+  normalizeMarkerHand,
 } from './protocol.js';
 
 interface SolidBoxRaycastHit {
@@ -198,6 +203,7 @@ const AUTO_DIRECTOR_INTERVAL_TICKS = 256;
 
 const DROPPED_ITEM_SELF_GRACE_MS = 350;
 const DROPPED_ITEM_GRAVITY = 800;
+const SURRENDER_MS = 1500;
 const DROPPED_ITEM_RESTITUTION = 0.35;
 const DROPPED_ITEM_MINS: Vec3 = [-6, -6, -6];
 const DROPPED_ITEM_MAXS: Vec3 = [6, 6, 6];
@@ -403,6 +409,7 @@ export interface SimPlayer {
   pendingCo2SwapSize: Co2BottleSize | null;
   noAir: boolean;
   eliminatedPose: EliminatedPose;
+  surrenderUntilMs: number;
   gunHeat: number;
   grenades: number;
   smokeGrenades: number;
@@ -430,6 +437,7 @@ export interface SimPlayer {
   prevJumpHeld: boolean;
   pendingInput: PmoveInput;
   firing: boolean;
+  fireHand: MarkerHand;
   lastHumanInputMs: number;
   wantJumpLatch: boolean;
   wantFireLatch: boolean;
@@ -815,10 +823,75 @@ function raycastSolidBoxes(
   return out;
 }
 
+/**
+ * Resolve the crosshair ray and actual launch point for both client prediction
+ * and the server. Only the lateral offset changes with hand. Cover still takes
+ * precedence over the selected hand, even for moving doors and breakables.
+ */
+export function traceMarkerShotInto(
+  collider: BspCollider,
+  solids: readonly PlatColliderBox[] | undefined,
+  pose: Pick<PmoveState, 'origin' | 'eyeHeight'>,
+  yaw: number,
+  pitch: number,
+  hand: MarkerHand | undefined,
+  muzzle: Vec3,
+  dir: Vec3,
+): void {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch);
+  const fx = cp * cy, fy = cp * sy, fz = Math.sin(pitch);
+  const ex = pose.origin[0], ey = pose.origin[1], ez = pose.origin[2] + pose.eyeHeight;
+  const eye = SCRATCH_PROBE_A, end = SCRATCH_PROBE_B;
+  eye[0] = ex;
+  eye[1] = ey;
+  eye[2] = ez;
+  end[0] = ex + fx * 8192;
+  end[1] = ey + fy * 8192;
+  end[2] = ez + fz * 8192;
+  const tr = collider.traceRayInto(eye, end, MASK_SHOT, SCRATCH_WORLD_TR);
+  const dynamic = solids && raycastSolidBoxes(eye, end, solids, null, SCRATCH_SOLID_HIT);
+  const hit = dynamic && dynamic.fraction < tr.fraction ? dynamic.hitPos : tr.hit ? tr.endpos : end;
+  // The next trace reuses the scratch hit buffers.
+  const hx = hit[0], hy = hit[1], hz = hit[2];
+  const eyeDist = Math.hypot(hx - ex, hy - ey, hz - ez);
+  dir[0] = fx;
+  dir[1] = fy;
+  dir[2] = fz;
+  if (eyeDist <= 24) {
+    const safe = Math.min(4, eyeDist * 0.5);
+    muzzle[0] = ex + fx * safe;
+    muzzle[1] = ey + fy * safe;
+    muzzle[2] = ez + fz * safe;
+    return;
+  }
+
+  // Q2 right is (sin(yaw), -cos(yaw), 0), independent of pitch.
+  const right = hand === 2 ? 0 : hand === 1 ? -4 : 4;
+  muzzle[0] = ex + fx * 18 + sy * right;
+  muzzle[1] = ey + fy * 18 - cy * right;
+  muzzle[2] = ez + fz * 18 - 2;
+  const guard = collider.traceRayInto(eye, muzzle, MASK_SHOT, SCRATCH_WORLD_TR);
+  if (guard.hit || guard.startsolid ||
+      (solids && raycastSolidBoxes(eye, muzzle, solids, null, SCRATCH_SOLID_HIT))) {
+    muzzle[0] = ex + fx * 6;
+    muzzle[1] = ey + fy * 6;
+    muzzle[2] = ez + fz * 6;
+  }
+
+  const dx = hx - muzzle[0], dy = hy - muzzle[1], dz = hz - muzzle[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (len > 1e-4) {
+    dir[0] = dx / len;
+    dir[1] = dy / len;
+    dir[2] = dz / len;
+  }
+}
+
 export class MatchWorld {
   readonly roomId: string;
   readonly roomName: string;
   readonly map: BspMapData;
+  readonly publicTagMs: number;
   readonly collider: BspCollider;
   readonly surfaceIndex: MapSurfaceIndex;
   readonly dynamics: MapDynamicsController;
@@ -830,6 +903,10 @@ export class MatchWorld {
   serverTimeMs = 0;
   matchElapsedMs = 0;
   roundNumber = 1;
+  private lastEliminationTick = -1;
+  // A validated rejoin restores the same player id. Keep just the unfinished
+  // public tag and the view from the sideline, never a loadout or a live body.
+  private readonly pendingTags = new Map<string, { until: number; origin: Vec3; yaw: number }>();
   roundState: 'active' | 'intermission' = 'active';
   roundStartMs = 0;
   roundEndMs = 0;
@@ -924,6 +1001,7 @@ export class MatchWorld {
     this.roomId = roomId;
     this.roomName = roomName;
     this.map = map;
+    this.publicTagMs = publicCtfRespawnMs(map);
     this.collider = new BspCollider(map);
     this.surfaceIndex = new MapSurfaceIndex(map);
     this.dynamics = new MapDynamicsController(map);
@@ -1592,9 +1670,16 @@ export class MatchWorld {
     return RULESET_PRESETS[this.settings.ruleset];
   }
 
+  private get publicCtfRounds(): boolean {
+    return this.mode === 'ctf' && !!this.settings.publicCtfRounds && !this.scrim?.isScrim;
+  }
+
   updateSettings(partial: Partial<RoomSettings>): RoomSettings {
     const prevRuleset = this.settings.ruleset;
-    this.settings = normalizeRoomSettings(partial, this.settings);
+    // Clients can tune a preset, but only the room builder chooses the scoring format.
+    this.settings = normalizeRoomSettings(
+      { ...partial, publicCtfRounds: this.settings.publicCtfRounds }, this.settings,
+    );
     const nextRuleset = this.getRuleset();
     const smokeEnabled = getEffectiveSmokeGrenadesEnabled(this.settings);
     if (this.settings.ruleset !== prevRuleset || !smokeEnabled) {
@@ -1876,6 +1961,7 @@ export class MatchWorld {
       pendingCo2SwapSize: null,
       noAir: false,
       eliminatedPose: 'none',
+      surrenderUntilMs: 0,
       gunHeat: 0,
       grenades: MAX_GRENADES,
       smokeGrenades: getEffectiveSmokeGrenadesEnabled(this.settings) ? SMOKE_START_COUNT : 0,
@@ -1903,6 +1989,7 @@ export class MatchWorld {
       prevJumpHeld: false,
       pendingInput: { forward: 0, right: 0, yaw: 0, pitch: 0, jump: false, crouch: false },
       firing: false,
+      fireHand: 0,
       lastHumanInputMs: this.serverTimeMs,
       wantJumpLatch: false,
       wantFireLatch: false,
@@ -1961,10 +2048,17 @@ export class MatchWorld {
       midRoundInProgress = anyDead && aliveTeams >= 2;
     }
 
-    if (midRoundInProgress || this.matchOver) {
+    const tag = this.pendingTags.get(id);
+    if (tag) this.pendingTags.delete(id);
+    if (midRoundInProgress || this.matchOver || (this.publicCtfRounds && this.roundState !== 'active')) {
       player.alive = false;
       player.respawnAtMs = 0;
       this.assignAutoSpectate(player);
+    } else if (tag && !isBot && this.publicCtfRounds && tag.until > this.serverTimeMs) {
+      player.respawnAtMs = tag.until;
+      player.eliminatedThisRound = true;
+      player.yaw = tag.yaw;
+      player.pmove.origin = player.dynRef.origin = tag.origin;
     } else {
       this.spawnPlayer(player);
     }
@@ -1974,6 +2068,12 @@ export class MatchWorld {
   removePlayer(id: string): boolean {
     const p = this.players.get(id);
     if (!p) return false;
+    if (!p.isBot && this.publicCtfRounds && !p.alive && p.respawnAtMs > this.serverTimeMs) {
+      for (const [key, tag] of this.pendingTags) {
+        if (tag.until <= this.serverTimeMs) this.pendingTags.delete(key);
+      }
+      this.pendingTags.set(id, { until: p.respawnAtMs, origin: [...p.pmove.origin], yaw: p.yaw });
+    }
     this.dropCarriedFlag(p);
     this.players.delete(id);
     this.playerIdToSlot.delete(id);
@@ -2096,7 +2196,7 @@ export class MatchWorld {
 
   canSpawnPlayer(p: SimPlayer): boolean {
     if (this.matchOver) return false;
-    if (this.mode === 'siege' && this.roundState !== 'active') return false;
+    if ((this.mode === 'siege' || this.publicCtfRounds) && this.roundState !== 'active') return false;
     if (this.isEliminationStyleMode() && !this.isScrimWarmup()) {
       if (this.roundState !== 'active') return false;
       if (p.eliminatedThisRound) return false;
@@ -2155,6 +2255,7 @@ export class MatchWorld {
     p.spectateTargetId = null;
     p.manualSpectate = false;
     p.eliminatedPose = 'none';
+    p.surrenderUntilMs = 0;
     p.prevFireHeld = false;
     p.prevJumpHeld = false;
     p.yaw = yaw;
@@ -2326,6 +2427,8 @@ export class MatchWorld {
       const wasWantThrowGrenade = p.wantThrowGrenade;
       p.firing = fire;
       p.wantJumpLatch = p.wantJumpLatch || jump;
+      // A release packet can arrive before the tick that consumes a short tap.
+      if (fire) p.fireHand = normalizeMarkerHand(pkt.hand);
       p.wantFireLatch = p.wantFireLatch || fire;
       // Round-7 latch fix: brief 1-frame throw taps arriving before the next tick are never overwritten by a subsequent false packet
       p.wantThrowGrenade = p.wantThrowGrenade || tg;
@@ -2485,7 +2588,8 @@ export class MatchWorld {
       p.manualSpectate = true;
       p.alive = false;
       p.dynRef.alive = false;
-      p.respawnAtMs = 0;
+      // Watching from the sidelines cannot shorten an active public tag.
+      if (!this.publicCtfRounds || p.respawnAtMs <= this.serverTimeMs) p.respawnAtMs = 0;
       p.eliminatedPose = 'none';
       this.retargetSpectatorsOf(p.id);
       this.assignAutoSpectate(p);
@@ -3339,110 +3443,18 @@ export class MatchWorld {
     p.lastFireMs = this.serverTimeMs;
     p.shotSeq++;
 
-    const cp = Math.cos(p.pitch);
-    const sp = Math.sin(p.pitch);
-    const cy = Math.cos(p.yaw);
-    const sy = Math.sin(p.yaw);
-    const fx = cp * cy;
-    const fy = cp * sy;
-    const fz = sp;
-    const rx = sy;
-    const ry = -cy;
-
-    const ex = p.pmove.origin[0];
-    const ey = p.pmove.origin[1];
-    const ez = p.pmove.origin[2] + p.pmove.eyeHeight;
-
-    // True 1-trace Eye-Ray Crosshair Convergence (zero initial spread, zero crouch-for-accuracy!)
-    SCRATCH_PROBE_A[0] = ex;
-    SCRATCH_PROBE_A[1] = ey;
-    SCRATCH_PROBE_A[2] = ez;
-    SCRATCH_PROBE_B[0] = ex + fx * 8192;
-    SCRATCH_PROBE_B[1] = ey + fy * 8192;
-    SCRATCH_PROBE_B[2] = ez + fz * 8192;
-    const eyeTr = this.collider.traceRayInto(SCRATCH_PROBE_A, SCRATCH_PROBE_B, MASK_SHOT, SCRATCH_WORLD_TR);
-    let eyeBestFrac = eyeTr.fraction;
-    let hitX = eyeTr.hit ? eyeTr.endpos[0] : SCRATCH_PROBE_B[0];
-    let hitY = eyeTr.hit ? eyeTr.endpos[1] : SCRATCH_PROBE_B[1];
-    let hitZ = eyeTr.hit ? eyeTr.endpos[2] : SCRATCH_PROBE_B[2];
-    if (this.dynamics.hasDynamicEntities) {
-      const eyeDyn = raycastSolidBoxes(
-        SCRATCH_PROBE_A,
-        SCRATCH_PROBE_B,
-        this.dynamics.getActiveSolidBoxes(),
-        null,
-        SCRATCH_SOLID_HIT,
-      );
-      if (eyeDyn && eyeDyn.fraction < eyeBestFrac) {
-        eyeBestFrac = eyeDyn.fraction;
-        hitX = eyeDyn.hitPos[0];
-        hitY = eyeDyn.hitPos[1];
-        hitZ = eyeDyn.hitPos[2];
-      }
-    }
-    const eyeDist = Math.hypot(hitX - ex, hitY - ey, hitZ - ez);
-
-    let mx: number;
-    let my: number;
-    let mz: number;
-    let dx = fx;
-    let dy = fy;
-    let dz = fz;
-
-    if (eyeDist > 24) {
-      const wantMx = ex + fx * 18 + rx * 4;
-      const wantMy = ey + fy * 18 + ry * 4;
-      const wantMz = ez + fz * 18 - 2;
-
-      // Guard muzzle offset against right-hand bunker corner, thin wall, breakable, & closed door/plat clipping
-      SCRATCH_PROBE_B[0] = wantMx;
-      SCRATCH_PROBE_B[1] = wantMy;
-      SCRATCH_PROBE_B[2] = wantMz;
-      const muzTr = this.collider.traceRayInto(SCRATCH_PROBE_A, SCRATCH_PROBE_B, MASK_SHOT, SCRATCH_WORLD_TR);
-      let muzBlocked = muzTr.hit || muzTr.startsolid;
-      if (!muzBlocked && this.dynamics.hasDynamicEntities) {
-        muzBlocked =
-          raycastSolidBoxes(
-            SCRATCH_PROBE_A,
-            SCRATCH_PROBE_B,
-            this.dynamics.getActiveSolidBoxes(),
-            null,
-            SCRATCH_SOLID_HIT,
-          ) !== null;
-      }
-      if (muzBlocked) {
-        mx = ex + fx * 6;
-        my = ey + fy * 6;
-        mz = ez + fz * 6;
-      } else {
-        mx = wantMx;
-        my = wantMy;
-        mz = wantMz;
-      }
-
-      const vx = hitX - mx;
-      const vy = hitY - my;
-      const vz = hitZ - mz;
-      const vLen = Math.hypot(vx, vy, vz);
-      if (vLen > 1e-4) {
-        dx = vx / vLen;
-        dy = vy / vLen;
-        dz = vz / vLen;
-      }
-    } else {
-      const safeDist = Math.min(4, eyeDist * 0.5);
-      mx = ex + fx * safeDist;
-      my = ey + fy * safeDist;
-      mz = ez + fz * safeDist;
-    }
-
-    // Emit explicit marker fire event ONLY on actual marker shots (NEVER inside grenade bursts!)
-    const shotDir: Vec3 = [dx, dy, dz];
+    const muzzle: Vec3 = [0, 0, 0];
+    const shotDir: Vec3 = [0, 0, 0];
+    traceMarkerShotInto(
+      this.collider,
+      this.dynamics.hasDynamicEntities ? this.dynamics.getActiveSolidBoxes() : undefined,
+      p.pmove, p.yaw, p.pitch, p.fireHand, muzzle, shotDir,
+    );
     tickShotEvents.push({
       id: this.nextShotId++,
       shooterId: p.id,
       marker: p.marker,
-      origin: [mx, my, mz],
+      origin: muzzle,
       dir: shotDir,
     });
 
@@ -3472,7 +3484,7 @@ export class MatchWorld {
       color: this.getTeamColorFor(p.team),
       marker: p.marker,
       fromGrenade: false,
-      origin: [mx, my, mz],
+      origin: [muzzle[0], muzzle[1], muzzle[2]],
       velocity: launchVelocity,
       gravity: ballistics.gravity,
       dragPerSec: ballistics.dragPerSec,
@@ -4924,6 +4936,7 @@ export class MatchWorld {
 
   resetRound(clearStats = false): void {
     this.roundStartMs = this.serverTimeMs;
+    this.pendingTags.clear();
     this.projectiles.length = 0;
     this.grenades.length = 0;
     this.pendingGrenadeBursts.length = 0;
@@ -5000,6 +5013,20 @@ export class MatchWorld {
 
     // Round / Match intermission handling
     if (this.roundState === 'intermission') {
+      // The last tag can catch the victim or the surviving runner mid-jump.
+      // Settle both without running any more game interactions after the wipe.
+      const solids = this.dynamics.getActiveSolidBoxes();
+      for (const player of this.playerList) {
+        if (!player.alive && player.eliminatedPose !== 'none') {
+          this.settleSurrender(player, solids);
+        } else if (this.publicCtfRounds && player.alive && !this.matchOver) {
+          const state = player.pmove;
+          if ((!state.onGround || state.velocity[0] || state.velocity[1] || state.velocity[2]) &&
+              state.origin[2] >= this.map.bounds.mins[2] - 256) {
+            stepPassivePose(this.collider, state, SIM_DT, PHYSICS_PRESETS[this.settings.physicsPreset], solids);
+          }
+        }
+      }
       if (this.matchOver) {
         if (this.voteState) {
           this.voteState.remainingMs = Math.max(0, this.voteEndMs - this.serverTimeMs);
@@ -5172,6 +5199,7 @@ export class MatchWorld {
           this.spawnPlayer(p);
           continue;
         }
+        if (p.eliminatedPose !== 'none') this.settleSurrender(p, activeSolids);
         const effectiveFire = p.firing || p.wantFireLatch;
         const effectiveJump = p.pendingInput.jump || p.wantJumpLatch;
         if (p.respawnAtMs === 0) {
@@ -5380,6 +5408,12 @@ export class MatchWorld {
     if (!this.isPlayInterrupted()) {
       if (this.mode === 'ctf') {
         this.updateFlags();
+        // Resolve after every shot and capture this tick. A disconnect or a
+        // spectator change by itself must never award a round.
+        if (this.publicCtfRounds && this.lastEliminationTick === this.tick &&
+            !inCountdown && !this.isPlayInterrupted()) {
+          this.checkEliminationRound();
+        }
       } else if ((this.mode === 'elim' || this.mode === 'duel') && !this.isScrimWarmup()) {
         this.checkEliminationRound();
       } else if (this.mode === 'koth' && !this.isScrimWarmup()) {
@@ -5438,6 +5472,19 @@ export class MatchWorld {
     }
   }
 
+  private settleSurrender(p: SimPlayer, solids?: readonly PlatColliderBox[]): void {
+    // dynRef stays non-solid. No inputs, interactions, pickup or trigger passes.
+    const state = p.pmove;
+    if (p.isSpectator || p.manualSpectate || this.serverTimeMs >= p.surrenderUntilMs ||
+        state.origin[2] < this.map.bounds.mins[2] - 256 ||
+        !stepPassivePose(this.collider, state, SIM_DT, PHYSICS_PRESETS[this.settings.physicsPreset], solids)) {
+      p.eliminatedPose = 'none';
+      state.velocity[0] = state.velocity[1] = state.velocity[2] = 0;
+      return;
+    }
+    p.eliminatedPose = state.ducked ? 'kneel' : 'hands_up';
+  }
+
   private eliminatePlayer(
     victim: SimPlayer,
     killer: SimPlayer | null,
@@ -5445,10 +5492,12 @@ export class MatchWorld {
     cause: 'marker' | 'grenade' = 'marker',
   ): void {
     if (!victim.alive) return;
+    this.lastEliminationTick = this.tick;
     victim.alive = false;
     victim.dynRef.alive = false;
     victim.eliminatedThisRound = true;
     victim.eliminatedPose = 'hands_up';
+    victim.surrenderUntilMs = this.serverTimeMs + SURRENDER_MS;
     victim.deaths++;
     victim.streak = 0;
     victim.co2SwappingMs = 0;
@@ -5458,7 +5507,8 @@ export class MatchWorld {
     if (inWarmup) {
       victim.respawnAtMs = this.serverTimeMs + 1000;
     } else if (this.mode === 'ctf') {
-      victim.respawnAtMs = this.serverTimeMs + this.getRuleset().ctfRespawnMs;
+      victim.respawnAtMs = this.serverTimeMs +
+        (this.publicCtfRounds ? this.publicTagMs : this.getRuleset().ctfRespawnMs);
     } else if (this.mode === 'instagib') {
       victim.respawnAtMs = this.serverTimeMs + INSTAGIB_RESPAWN_MS;
     } else if (this.mode === 'koth') {
@@ -5613,7 +5663,8 @@ export class MatchWorld {
             this.returnFlagHome(fl);
             continue;
           }
-          this.scores[carrier.team] = getTeamScore(this.scores, carrier.team) + 1;
+          const points = this.publicCtfRounds ? PUBLIC_CTF.capturePoints : 1;
+          this.scores[carrier.team] = getTeamScore(this.scores, carrier.team) + points;
           carrier.captures++;
           for (const [escortId, ts] of carrier.escortBy.entries()) {
             if (escortId === carrier.id) continue;
@@ -5627,7 +5678,9 @@ export class MatchWorld {
           this.returnFlagHome(fl);
           const teamColor = this.getTeamColorFor(carrier.team);
           this.pushAnnouncement(
-            `${carrier.name} captured the flag for ${teamColor.toUpperCase()}! (${this.formatScoreSummary()})`,
+            this.publicCtfRounds
+              ? `${carrier.name} captured the flag for ${teamColor.toUpperCase()} +${points}!`
+              : `${carrier.name} captured the flag for ${teamColor.toUpperCase()}! (${this.formatScoreSummary()})`,
             teamColor,
             { kind: 'flag', flagAction: 'capture', actorId: carrier.id },
           );
@@ -5706,6 +5759,16 @@ export class MatchWorld {
     }
   }
 
+  private countHeldEnemyFlags(team: TeamId): number {
+    let count = 0;
+    for (const flag of this.flags) {
+      if (flag.team === 0 || flag.team === team || flag.state !== 'carried' || !flag.carrierId) continue;
+      const carrier = this.players.get(flag.carrierId);
+      if (carrier?.alive && carrier.team === team && carrier.carryingFlagId === flag.id) count++;
+    }
+    return count;
+  }
+
   private checkEliminationRound(): void {
     const alive: [number, number, number, number, number] = [0, 0, 0, 0, 0];
     const total: [number, number, number, number, number] = [0, 0, 0, 0, 0];
@@ -5729,10 +5792,15 @@ export class MatchWorld {
     if (populatedTeams < 2) return;
     if (survivingTeams <= 1) {
       if (survivingTeams === 1 && soleSurvivor !== null) {
-        this.scores[soleSurvivor] = getTeamScore(this.scores, soleSurvivor) + 1;
+        const held = this.publicCtfRounds ? this.countHeldEnemyFlags(soleSurvivor) : 0;
+        const points = this.publicCtfRounds ? PUBLIC_CTF.wipePoints + held * PUBLIC_CTF.heldFlagPoints : 1;
+        this.scores[soleSurvivor] = getTeamScore(this.scores, soleSurvivor) + points;
         const winColor = this.getTeamColorFor(soleSurvivor);
+        const bonus = held ? ` · ${held} flag${held === 1 ? '' : 's'} held` : '';
         this.pushAnnouncement(
-          `${winColor.toUpperCase()} wins Round ${this.roundNumber}!`,
+          this.publicCtfRounds
+            ? `${winColor.toUpperCase()} wins Round ${this.roundNumber} +${points} · Team wipe${bonus}`
+            : `${winColor.toUpperCase()} wins Round ${this.roundNumber}!`,
           winColor,
           { kind: 'round' },
         );
@@ -5745,6 +5813,9 @@ export class MatchWorld {
       this.roundEndMs =
         this.serverTimeMs +
         (this.mode === 'duel' ? DUEL_INTERMISSION_MS : this.getRuleset().elimIntermissionMs);
+      if (this.publicCtfRounds) {
+        for (const p of this.playerList) if (!p.alive) p.respawnAtMs = 0;
+      }
       this.projectiles.length = 0;
       this.grenades.length = 0;
       this.pendingGrenadeBursts.length = 0;

@@ -28,6 +28,7 @@ import {
   MarkerId,
   MatchWorld,
   PHYSICS_PRESETS,
+  PUBLIC_CTF,
   PhysicsPresetId,
   PlatColliderBox,
   PlatSnapshot,
@@ -55,6 +56,7 @@ import {
   stepPaintballInPlace,
   stepPaintballInto,
   stepPmove,
+  traceMarkerShotInto,
   type PaintballBallisticParams,
   type PaintballStepParams,
 } from '@dp3/sim';
@@ -192,6 +194,7 @@ import {
 import type { PracticeOverlayVfx } from './visuals/practiceVfx.js';
 import {
   AdaptiveInterpClock,
+  BotFollowEye,
   DEFAULT_REMOTE_INTERP_RING_CAP,
   createRemoteInterpBuffer,
   createRemoteInterpPose,
@@ -294,9 +297,6 @@ function inferSurfaceForMap(mapName: string): FootstepSurface {
 interface RemoteInterp {
   rig: ThirdPersonPlayerRig;
   interp: RemoteInterpBuffer;
-  ducked: boolean;
-  onGround: boolean;
-  crouchSliding: boolean;
   alive: boolean;
   isSpectator: boolean;
   eliminatedPose: EliminatedPose;
@@ -307,9 +307,6 @@ interface RemoteInterp {
   carryingFlagColor: TeamColor | null;
   lastX: number;
   lastY: number;
-  velX: number;
-  velY: number;
-  velZ: number;
   poseVel: [number, number, number];
   poseExtra: ThirdPersonPoseExtra;
 }
@@ -414,6 +411,8 @@ class Dp3WebApp {
   private pendingDemoDeepLinkFilename: string | null = null;
   private lobbyInvite = new LobbyInvite();
   private readonly remoteInterpClock = new AdaptiveInterpClock();
+  private readonly chaseEye = new BotFollowEye();
+  private readonly killcamEye = new BotFollowEye();
   private activeScrimState: ScrimState | null = null;
   private lastSession: {
     name: string;
@@ -624,6 +623,7 @@ class Dp3WebApp {
   private readonly killfeedEl = document.getElementById('killfeed')!;
   private readonly elimOverlay = document.getElementById('elim-overlay')!;
   private readonly elimTimer = document.getElementById('elim-timer')!;
+  private readonly ctfPoints = document.getElementById('ctf-points')!;
   private readonly markerNameEl = document.getElementById('marker-name')!;
   private readonly barrelNameEl = document.getElementById('barrel-name')!;
   private readonly ammoValEl = document.getElementById('ammo-val')!;
@@ -695,6 +695,7 @@ class Dp3WebApp {
   private prevPlatSnapAtPerfMs = 0;
   private currPlatSnapAtPerfMs = 0;
 
+  private serverSupportsMarkerHand = false;
   private playerId: string | null = null;
   private joinedRoomId: string | null = null;
   private latestSnap: WorldSnapshot | null = null;
@@ -1466,6 +1467,7 @@ class Dp3WebApp {
             ...(prev.mode ? { mode: prev.mode } : {}),
             ...(prev.spectate ? { spectate: true } : {}),
             binary: true,
+            longRespawns: true,
           });
         } else if (this.lobbyInvite.invalid) {
           this.statusLine.textContent = 'Invalid private scrim invite. Clear it to play publicly.';
@@ -1538,6 +1540,7 @@ class Dp3WebApp {
       },
       onMessage: (msg) => {
         if (msg.type === 'welcome') {
+          this.serverSupportsMarkerHand = msg.markerHandVersion === 1;
           this.voice.reset(msg.teamVoiceVersion === 1 && msg.binaryEnabled ? msg.playerId : undefined);
           const prevMapName = this.loadedMapName;
           const prevRoomMode = this.activeRoomMode;
@@ -2398,6 +2401,7 @@ class Dp3WebApp {
 
     const pw = new MatchWorld('solo-practice', 'Solo Practice', this.currentMap, 'ctf', {
       ...this.roomSettings,
+      publicCtfRounds: undefined,
       smokeGrenadesEnabled: true,
     });
     const callsign = sanitizeCallsign(this.nameInput.value) ?? this.settings.callsign;
@@ -2680,6 +2684,7 @@ class Dp3WebApp {
       pkt.jump = false;
       pkt.crouch = false;
       pkt.fire = false;
+      pkt.hand = undefined;
       pkt.marker = this.activeMarker;
       pkt.throwGrenade = false;
       pkt.grenadeCookMs = 0;
@@ -4377,7 +4382,10 @@ class Dp3WebApp {
       this.sound.unlock();
       const mapName = this.mapSelect.value || 'pbcup';
       const mode = this.selectedMode;
-      this.pendingNewRoomSettings = { ...this.roomSettings };
+      // A new room inherits personal play preferences, not a previous
+      // mode's point cap, match clock or scoring format.
+      const { physicsPreset, ruleset, lagCompMode, lagCompMaxMs, botSkill, smokeGrenadesEnabled } = this.roomSettings;
+      this.pendingNewRoomSettings = { physicsPreset, ruleset, lagCompMode, lagCompMaxMs, botSkill, smokeGrenadesEnabled };
       if (!this.joinedRoomId) {
         this.joinMatch(undefined, mapName, mode, { createNew: true });
       } else {
@@ -4449,6 +4457,7 @@ class Dp3WebApp {
       mapName: chosenMap,
       mode: chosenMode,
       binary: true, // Opt into zero-GC full 64Hz binary fast path!
+      longRespawns: true,
     });
     this.inviteRoomId = null;
     this.lobbyInvite.autoSpectate = false;
@@ -4547,7 +4556,7 @@ class Dp3WebApp {
     }
   }
 
-  private spawnLocalPredictedBall(me: PlayerSnapshot, nowPerfMs: number): void {
+  private spawnLocalPredictedBall(me: PlayerSnapshot, nowPerfMs: number, input: PlayerInputPacket): void {
     const prof = MARKER_PROFILES[this.activeMarker];
     if (me.ammo <= 0 || me.co2Percent <= 0 || me.noAir) {
       this.localNextShotFeedbackMs = nowPerfMs + prof.fireIntervalMs;
@@ -4565,66 +4574,10 @@ class Dp3WebApp {
 
     if (!this.currentCollider) return;
 
-    // 1-trace eye-ray crosshair convergence matching server tryFireMarker
-    const cp = Math.cos(this.pitch);
-    const sp = Math.sin(this.pitch);
-    const cy = Math.cos(this.yaw);
-    const sy = Math.sin(this.yaw);
-    const fx = cp * cy;
-    const fy = cp * sy;
-    const fz = sp;
-    const rx = sy;
-    const ry = -cy;
-
-    TMP_EYE_Q2[0] = this.localPmove.origin[0];
-    TMP_EYE_Q2[1] = this.localPmove.origin[1];
-    TMP_EYE_Q2[2] = this.localPmove.origin[2] + this.localPmove.eyeHeight;
-
-    TMP_AIM_END_Q2[0] = TMP_EYE_Q2[0] + fx * 8192;
-    TMP_AIM_END_Q2[1] = TMP_EYE_Q2[1] + fy * 8192;
-    TMP_AIM_END_Q2[2] = TMP_EYE_Q2[2] + fz * 8192;
-    const aimTr = this.currentCollider.traceRayInto(TMP_EYE_Q2, TMP_AIM_END_Q2, MASK_SHOT, TMP_TRACE);
-    const hitX = aimTr.hit ? aimTr.endpos[0] : TMP_AIM_END_Q2[0];
-    const hitY = aimTr.hit ? aimTr.endpos[1] : TMP_AIM_END_Q2[1];
-    const hitZ = aimTr.hit ? aimTr.endpos[2] : TMP_AIM_END_Q2[2];
-    const eyeDist = Math.hypot(hitX - TMP_EYE_Q2[0], hitY - TMP_EYE_Q2[1], hitZ - TMP_EYE_Q2[2]);
-
-    let dirX = fx;
-    let dirY = fy;
-    let dirZ = fz;
-    if (eyeDist > 24) {
-      TMP_MUZZLE_Q2[0] = TMP_EYE_Q2[0] + fx * 18 + rx * 4;
-      TMP_MUZZLE_Q2[1] = TMP_EYE_Q2[1] + fy * 18 + ry * 4;
-      TMP_MUZZLE_Q2[2] = TMP_EYE_Q2[2] + fz * 18 - 2;
-
-      // Mirror server right-hand bunker corner muzzle guard so peeking never clips cover!
-      const muzTr = this.currentCollider.traceRayInto(TMP_EYE_Q2, TMP_MUZZLE_Q2, MASK_SHOT, TMP_TRACE);
-      if (muzTr.hit) {
-        TMP_MUZZLE_Q2[0] = TMP_EYE_Q2[0] + fx * 6;
-        TMP_MUZZLE_Q2[1] = TMP_EYE_Q2[1] + fy * 6;
-        TMP_MUZZLE_Q2[2] = TMP_EYE_Q2[2] + fz * 6;
-      }
-
-      const mdx = hitX - TMP_MUZZLE_Q2[0];
-      const mdy = hitY - TMP_MUZZLE_Q2[1];
-      const mdz = hitZ - TMP_MUZZLE_Q2[2];
-      const mLen = Math.hypot(mdx, mdy, mdz);
-      if (mLen > 1e-3) {
-        dirX = mdx / mLen;
-        dirY = mdy / mLen;
-        dirZ = mdz / mLen;
-      }
-    } else {
-      const safeDist = Math.min(4, eyeDist * 0.5);
-      TMP_MUZZLE_Q2[0] = TMP_EYE_Q2[0] + fx * safeDist;
-      TMP_MUZZLE_Q2[1] = TMP_EYE_Q2[1] + fy * safeDist;
-      TMP_MUZZLE_Q2[2] = TMP_EYE_Q2[2] + fz * safeDist;
-    }
-
-    // Emit crisp cold pneumatic CO2 barrel puff on local marker fire (zero-alloc Q2 burst!)
-    TMP_MUZZLE_DIR_Q2[0] = dirX;
-    TMP_MUZZLE_DIR_Q2[1] = dirY;
-    TMP_MUZZLE_DIR_Q2[2] = dirZ;
+    traceMarkerShotInto(
+      this.currentCollider, this.activeDynamicBoxes, this.localPmove,
+      input.yaw, input.pitch, input.hand, TMP_MUZZLE_Q2, TMP_MUZZLE_DIR_Q2,
+    );
     this.localRapidHeat = Math.min(1, this.localRapidHeat + 0.24);
     this.vfx.spawnMuzzleCo2(TMP_MUZZLE_Q2, TMP_MUZZLE_DIR_Q2, {
       isLocal: true,
@@ -4717,9 +4670,9 @@ class Dp3WebApp {
     slot.velocity[0] = TMP_LAUNCH_VEL_Q2[0];
     slot.velocity[1] = TMP_LAUNCH_VEL_Q2[1];
     slot.velocity[2] = TMP_LAUNCH_VEL_Q2[2];
-    slot.dirX = dirX;
-    slot.dirY = dirY;
-    slot.dirZ = dirZ;
+    slot.dirX = TMP_MUZZLE_DIR_Q2[0];
+    slot.dirY = TMP_MUZZLE_DIR_Q2[1];
+    slot.dirZ = TMP_MUZZLE_DIR_Q2[2];
     slot.params.speed = ballisticParams.speed;
     slot.params.gravity = ballisticParams.gravity;
     slot.params.dragPerSec = ballisticParams.dragPerSec;
@@ -6209,7 +6162,10 @@ class Dp3WebApp {
     if (this.isDemoReplaying()) {
       return;
     }
-    this.remoteInterpClock.observeSnapshot(now, this.net.binaryActive, this.net.jitterMs);
+    const simulationMs = snap.tick * (SIM_DT * 1000);
+    if (this.remoteInterpClock.observeTick(simulationMs, now, this.net.binaryActive, this.net.jitterMs)) {
+      for (const rem of this.remotes.values()) resetRemoteInterpBuffer(rem.interp);
+    }
     if (snap.rooms.length > 0) {
       this.rooms = snap.rooms;
       this.renderRoomsListIfDirty();
@@ -6411,6 +6367,11 @@ class Dp3WebApp {
       this.fpRig.setNoAir?.(Boolean(mySnap.noAir));
 
       if (this.lastRoundNumber > 0 && snap.roundNumber !== this.lastRoundNumber) {
+        // Winners move back to spawn without an alive/dead transition.
+        for (const rem of this.remotes.values()) {
+          resetRemoteInterpBuffer(rem.interp);
+          rem.rig.clearPaintHits?.();
+        }
         this.killcam.notifyRoundReset();
         this.spectatorBroadcastHud.renderKillcam(null);
         this.needsSpawnYawSync = true;
@@ -6524,7 +6485,8 @@ class Dp3WebApp {
         this.localSmokeEstimate = mySnap.smokeGrenades;
       }
 
-      if (!mySnap.alive) {
+      const roundBreak = snap.settings?.publicCtfRounds && snap.roundState === 'intermission';
+      if (!mySnap.alive || roundBreak) {
         this.cancelGrenadeCook();
         this.predictedStep = 0;
         this.localPmove.origin[0] = mySnap.origin[0];
@@ -6539,6 +6501,13 @@ class Dp3WebApp {
         this.localPmove.crouchSliding = false;
         this.localPmove.stepDeltaZ = 0;
         this.inputRingCount = 0;
+        if (roundBreak && mySnap.alive) {
+          this.prevLocalOrigin[0] = mySnap.origin[0];
+          this.prevLocalOrigin[1] = mySnap.origin[1];
+          this.prevLocalOrigin[2] = mySnap.origin[2];
+          this.localPmove.ducked = mySnap.ducked;
+          this.prevLocalEye = this.localPmove.eyeHeight = mySnap.ducked ? DUCK_EYE_Z : STAND_EYE_Z;
+        }
       } else if (this.needsSpawnYawSync) {
         // Sync initial spawn / respawn / map-change view straight downfield (never clobbers live mouse look!)
         this.yaw = mySnap.yaw;
@@ -6711,9 +6680,6 @@ class Dp3WebApp {
         rem = {
           rig,
           interp,
-          ducked: p.ducked,
-          onGround: p.onGround ?? true,
-          crouchSliding: p.crouchSliding ?? false,
           alive: p.alive,
           isSpectator: isSpec,
           eliminatedPose: elimPose,
@@ -6724,9 +6690,6 @@ class Dp3WebApp {
           carryingFlagColor: null,
           lastX: p.origin[0],
           lastY: p.origin[1],
-          velX: p.velocity[0],
-          velY: p.velocity[1],
-          velZ: p.velocity[2],
           poseVel,
           poseExtra: {
             velocity: poseVel,
@@ -6736,36 +6699,11 @@ class Dp3WebApp {
             dt: SIM_DT,
           },
         };
-        pushRemoteInterpSample(
-          rem.interp,
-          now,
-          p.origin[0],
-          p.origin[1],
-          p.origin[2],
-          p.yaw,
-          p.pitch,
-          p.velocity[0],
-          p.velocity[1],
-          p.velocity[2],
-          false,
-        );
         this.remotes.set(p.id, rem);
       } else {
         const respawned = p.alive && !rem.alive;
-        pushRemoteInterpSample(
-          rem.interp,
-          now,
-          p.origin[0],
-          p.origin[1],
-          p.origin[2],
-          p.yaw,
-          p.pitch,
-          p.velocity[0],
-          p.velocity[1],
-          p.velocity[2],
-          respawned,
-        );
         if (respawned) {
+          resetRemoteInterpBuffer(rem.interp);
           rem.rig.clearPaintHits?.();
           rem.stepAccum = 0;
         }
@@ -6777,13 +6715,7 @@ class Dp3WebApp {
           rem.rig.setEliminatedPose?.(elimPose);
         }
         rem.isSpectator = isSpec;
-        rem.ducked = p.ducked;
-        rem.onGround = p.onGround ?? true;
-        rem.crouchSliding = p.crouchSliding ?? false;
         rem.alive = p.alive;
-        rem.velX = p.velocity[0];
-        rem.velY = p.velocity[1];
-        rem.velZ = p.velocity[2];
         if (rem.marker !== p.marker) {
           rem.marker = p.marker;
           rem.rig.setActiveMarker?.(p.marker);
@@ -6799,6 +6731,16 @@ class Dp3WebApp {
           );
         }
       }
+
+      if (rem.interp.count === 0) {
+        rem.lastX = p.origin[0];
+        rem.lastY = p.origin[1];
+        rem.stride = rem.stepAccum = 0;
+      }
+      pushRemoteInterpSample(
+        rem.interp, simulationMs, p.origin[0], p.origin[1], p.origin[2],
+        p.yaw, p.pitch, p.velocity[0], p.velocity[1], p.velocity[2], false, undefined, p,
+      );
 
       if (p.carryingFlagId) {
         let carriedColor: TeamColor = 'yellow';
@@ -6847,12 +6789,15 @@ class Dp3WebApp {
     this.syncWeaponSlotHighlight(me.marker);
 
     // Dirty-guard core HUD text nodes so 64Hz ticks don't force layout thrash!
-    const hudDigest = `${snap.roomId}:${getTeamScore(snap.scores, 1)}:${getTeamScore(snap.scores, 2)}:${getTeamScore(snap.scores, 3)}:${getTeamScore(snap.scores, 4)}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.hopperMax}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${Math.ceil(me.respawnMs / 100)}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}`;
+    const publicCtf = snap.mode === 'ctf' && !!snap.settings?.publicCtfRounds && !snap.scrim?.isScrim;
+    const roundBreak = publicCtf && snap.roundState === 'intermission' && !matchOver;
+    const waitTenths = Math.ceil((roundBreak ? snap.roundTimerMs : me.respawnMs) / 100);
+    const hudDigest = `${snap.roomId}:${getTeamScore(snap.scores, 1)}:${getTeamScore(snap.scores, 2)}:${getTeamScore(snap.scores, 3)}:${getTeamScore(snap.scores, 4)}:${snap.mode}:${snap.roundNumber}:${humans}:${bots}:${me.marker}:${me.barrel}:${me.ammo}:${me.hopperMax}:${me.co2Percent}:${grenCount}:${smokeCount}:${smokeEnabled}:${me.alive}:${waitTenths}:${Boolean(me.carryingFlagId)}:${spectating}:${me.spectateMode ?? 'none'}:${hasChaseTarget}:${matchOver}:${publicCtf}:${roundBreak}`;
     if (hudDigest !== this.lastHudDigest) {
       this.lastHudDigest = hudDigest;
       updateText(this.modeBadge,
         snap.mode === 'ctf'
-          ? 'CTF'
+          ? publicCtf ? `CTF R${snap.roundNumber}` : 'CTF'
           : snap.mode === 'instagib'
             ? 'INSTAGIB'
             : snap.mode === 'duel'
@@ -6893,7 +6838,9 @@ class Dp3WebApp {
       }
 
       if (me.carryingFlagId) {
-        updateText(this.flagBanner, 'You have the flag · Bring it home!');
+        updateText(this.flagBanner, publicCtf
+          ? `Flag secured · Bring it home for +${PUBLIC_CTF.capturePoints}`
+          : 'You have the flag · Bring it home!');
         this.flagBanner.classList.toggle('hidden', false);
       } else {
         this.flagBanner.classList.toggle('hidden', true);
@@ -6901,9 +6848,14 @@ class Dp3WebApp {
 
       if (!me.alive && !matchOver && !(spectating && hasChaseTarget)) {
         this.elimOverlay.classList.remove('hidden');
+        this.elimOverlay.classList.toggle('ctf-wait', publicCtf);
+        this.ctfPoints.classList.toggle('hidden', !publicCtf);
+        if (publicCtf) updateText(this.ctfPoints,
+          `Wipe +${PUBLIC_CTF.wipePoints} · Each enemy flag held +${PUBLIC_CTF.heldFlagPoints} · Capture +${PUBLIC_CTF.capturePoints}`);
         this.elimTimer.textContent =
-          snap.mode === 'ctf' || snap.mode === 'instagib'
-            ? `Respawning in ${(me.respawnMs / 1000).toFixed(1)}s`
+          roundBreak ? `Next round in ${(waitTenths / 10).toFixed(1)}s`
+          : snap.mode === 'ctf' || snap.mode === 'instagib'
+            ? `Respawning in ${(waitTenths / 10).toFixed(1)}s`
             : 'Eliminated — watching round finish...';
       } else {
         this.elimOverlay.classList.toggle('hidden', true);
@@ -7005,6 +6957,8 @@ class Dp3WebApp {
     pkt.jump = this.inputState.computeJumpCommand(axes.jumpHeld, edge.jump);
     pkt.crouch = axes.crouch;
     pkt.fire = (axes.fireHeld || edge.fire) && this.pointerLocked;
+    // Older servers always fire from the right. Predict the same shot until both sides support hand.
+    pkt.hand = this.practiceActive || this.serverSupportsMarkerHand ? normalizeHandMode(this.settings.hand) : 0;
     pkt.marker = this.activeMarker;
     pkt.throwGrenade = edge.grenade;
     pkt.grenadeCookMs = edge.grenade ? edge.grenadeCookMs : 0;
@@ -7372,9 +7326,6 @@ class Dp3WebApp {
           rem = {
             rig,
             interp: createRemoteInterpBuffer(DEFAULT_REMOTE_INTERP_RING_CAP),
-            ducked: p.ducked,
-            onGround: p.onGround ?? true,
-            crouchSliding: p.crouchSliding ?? false,
             alive: p.alive,
             isSpectator: Boolean(p.isSpectator),
             eliminatedPose: elimPose,
@@ -7385,9 +7336,6 @@ class Dp3WebApp {
             carryingFlagColor: null,
             lastX: p.origin[0],
             lastY: p.origin[1],
-            velX: p.velocity[0],
-            velY: p.velocity[1],
-            velZ: p.velocity[2],
             poseVel,
             poseExtra: { velocity: poseVel, onGround: p.onGround ?? true, marker: p.marker, alive: p.alive, dt: dtSec },
           };
@@ -7511,6 +7459,25 @@ class Dp3WebApp {
     }
   }
 
+  /** Ease only the visual step from a bot changing stance. Never lift the camera through a ceiling. */
+  private followedEyeZ(
+    state: BotFollowEye, player: PlayerSnapshot, t: number,
+    x: number, y: number, z: number, ducked: boolean, snap = false,
+  ): number {
+    const height = ducked ? DUCK_EYE_Z : STAND_EYE_Z;
+    if (!player.isBot) return z + height;
+    const eye = state.sample(player.id, t, height, snap);
+    if (eye > height && this.currentCollider) {
+      TMP_SPEC_TARGET_Q2[0] = TMP_SPEC_DESIRED_Q2[0] = x;
+      TMP_SPEC_TARGET_Q2[1] = TMP_SPEC_DESIRED_Q2[1] = y;
+      TMP_SPEC_TARGET_Q2[2] = z + height;
+      TMP_SPEC_DESIRED_Q2[2] = z + eye;
+      const tr = this.currentCollider.traceRayInto(TMP_SPEC_TARGET_Q2, TMP_SPEC_DESIRED_Q2, MASK_SHOT, TMP_TRACE);
+      if (tr.startsolid || tr.hit) return z + height;
+    }
+    return z + eye;
+  }
+
   private renderKillcamFrame(kcFrame: KillcamFrameState, dtSec: number, nowPerfMs: number): void {
     const snap = kcFrame.snapshot;
     if (!snap) return;
@@ -7531,7 +7498,8 @@ class Dp3WebApp {
     }
 
     if (killer) {
-      const eyeZ = killer.origin[2] + (killer.ducked ? DUCK_EYE_Z : STAND_EYE_Z);
+      const eyeZ = this.followedEyeZ(this.killcamEye, killer, snap.serverTimeMs,
+        killer.origin[0], killer.origin[1], killer.origin[2], killer.ducked);
       TMP_Q2[0] = killer.origin[0];
       TMP_Q2[1] = killer.origin[1];
       TMP_Q2[2] = eyeZ;
@@ -7710,7 +7678,9 @@ class Dp3WebApp {
       !intermissionActive
     ) {
       this.syncMobileViewerState('none', false);
-      this.dp2Console.crosshair.setVisible(true);
+      const roundBreak = this.latestSnap?.settings?.publicCtfRounds &&
+        this.latestSnap.roundState === 'intermission';
+      this.dp2Console.crosshair.setVisible(!roundBreak);
       this.freeCamActive = false;
       this.chaseCamInitialized = false;
       this.lastChaseTargetId = null;
@@ -7720,7 +7690,7 @@ class Dp3WebApp {
 
       const stepPlan = planFixedSubsteps(this.simAccumulator, dtSec, SIM_DT);
       this.simAccumulator = stepPlan.nextAccumulatorSec;
-      for (let stepIdx = 0; stepIdx < stepPlan.steps; stepIdx++) {
+      for (let stepIdx = 0; !roundBreak && stepIdx < stepPlan.steps; stepIdx++) {
         this.prevLocalOrigin[0] = this.localPmove.origin[0];
         this.prevLocalOrigin[1] = this.localPmove.origin[1];
         this.prevLocalOrigin[2] = this.localPmove.origin[2];
@@ -7879,7 +7849,7 @@ class Dp3WebApp {
         }
 
         if (pkt.fire && nowPerfMs >= this.localNextShotFeedbackMs) {
-          this.spawnLocalPredictedBall(me, nowPerfMs);
+          this.spawnLocalPredictedBall(me, nowPerfMs, pkt);
         }
       }
 
@@ -8115,16 +8085,18 @@ class Dp3WebApp {
           let tYaw = target.yaw;
           let tPitch = target.pitch;
           let tDucked = target.ducked;
+          let snapped = true;
           if (rem && rem.interp.count > 0 && sampleRemoteInterpInto(rem.interp, renderTimeMs, TMP_REMOTE_POSE)) {
             tx = TMP_REMOTE_POSE.x;
             ty = TMP_REMOTE_POSE.y;
             tz = TMP_REMOTE_POSE.z;
             tYaw = TMP_REMOTE_POSE.yaw;
             tPitch = TMP_REMOTE_POSE.pitch;
-            tDucked = rem.ducked;
+            tDucked = TMP_REMOTE_POSE.ducked;
+            snapped = TMP_REMOTE_POSE.snapped || this.lastChaseTargetId !== target.id;
           }
 
-          const eyeZ = tz + (tDucked ? DUCK_EYE_Z : STAND_EYE_Z);
+          const eyeZ = this.followedEyeZ(this.chaseEye, target, renderTimeMs, tx, ty, tz, tDucked, snapped);
           const cp = Math.cos(tPitch);
           const sp = Math.sin(tPitch);
           const cy = Math.cos(tYaw);
@@ -8344,7 +8316,7 @@ class Dp3WebApp {
       TMP_SHADOW_ORIGIN_Q2[0] = ix;
       TMP_SHADOW_ORIGIN_Q2[1] = iy;
       TMP_SHADOW_ORIGIN_Q2[2] = feetZ;
-      const floorZ = this.resolveActorFloorZQ2(ix, iy, feetZ, rem.onGround);
+      const floorZ = this.resolveActorFloorZQ2(ix, iy, feetZ, TMP_REMOTE_POSE.onGround);
       this.contactShadows.pushShadowQ2(TMP_SHADOW_ORIGIN_Q2, floorZ, 0.56, 0.92);
 
       rem.rig.root.rotation.y = TMP_REMOTE_POSE.yaw - Math.PI / 2;
@@ -8354,29 +8326,29 @@ class Dp3WebApp {
       rem.lastY = iy;
       if (TMP_REMOTE_POSE.snapped) {
         rem.stepAccum = 0;
-      } else if (rem.alive && stepDist > 0.15) {
-        rem.stride += dtSec * 11;
+      } else if (rem.alive && TMP_REMOTE_POSE.onGround && stepDist < 48) {
+        rem.stride += stepDist * (Math.PI / 72);
       }
 
-      if (rem.alive && rem.onGround && stepDist > 0.05 && stepDist < 48) {
+      if (rem.alive && TMP_REMOTE_POSE.onGround && stepDist > 0.05 && stepDist < 48) {
         rem.stepAccum += stepDist;
-        const stepThresh = rem.crouchSliding ? 128 : 104;
+        const stepThresh = TMP_REMOTE_POSE.crouchSliding ? 128 : 104;
         if (rem.stepAccum >= stepThresh) {
           rem.stepAccum = 0;
-          this.sound.playFootstep(this.mapSurface, rem.crouchSliding, TMP_POS);
+          this.sound.playFootstep(this.mapSurface, TMP_REMOTE_POSE.crouchSliding, TMP_POS);
         }
-      } else if (!rem.onGround || !rem.alive) {
+      } else if (!TMP_REMOTE_POSE.onGround || !rem.alive) {
         rem.stepAccum = 0;
       }
 
-      rem.poseVel[0] = rem.velX;
-      rem.poseVel[1] = rem.velY;
-      rem.poseVel[2] = rem.velZ;
-      rem.poseExtra.onGround = rem.onGround;
+      rem.poseVel[0] = TMP_REMOTE_POSE.vx;
+      rem.poseVel[1] = TMP_REMOTE_POSE.vy;
+      rem.poseVel[2] = TMP_REMOTE_POSE.vz;
+      rem.poseExtra.onGround = TMP_REMOTE_POSE.onGround;
       rem.poseExtra.marker = rem.marker;
       rem.poseExtra.alive = rem.alive;
       rem.poseExtra.dt = dtSec;
-      rem.rig.setPose(rem.ducked, rem.stride, TMP_REMOTE_POSE.pitch, rem.carryingFlagColor, rem.poseExtra);
+      rem.rig.setPose(TMP_REMOTE_POSE.ducked, rem.stride, TMP_REMOTE_POSE.pitch, rem.carryingFlagColor, rem.poseExtra);
       rem.rig.update?.(dtSec);
     }
 

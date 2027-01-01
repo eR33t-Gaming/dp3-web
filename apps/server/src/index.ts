@@ -24,6 +24,7 @@ import {
   isGameMode,
   isSpectateMode,
   isTeamId,
+  normalizeMarkerHand,
   normalizeScrimSlug,
 } from '@dp3/sim';
 import { MapRepository } from './mapRepo.js';
@@ -616,17 +617,18 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
         tickRate: SIM_TICK_RATE,
         binaryEnabled: conn.binary,
         teamVoiceVersion: 1,
+        markerHandVersion: 1,
         settings: { ...room.world.settings },
         maps: maps.listCatalog(),
         rooms: summaries,
         ...(scrim ? { scrim } : {}),
       });
-      if (conn.binary) {
+      if (room.useBinarySnapshot(conn)) {
         conn.send(room.world.buildMetaMessage(summaries));
         const snap = room.world.buildSnapshot(summaries, []);
         conn.sendBinary?.(encodeBinarySnapshot(snap, room.world.playerIdToSlot, true));
       } else {
-        if (includeMeta || room.isScrim) {
+        if (conn.binary || includeMeta || room.isScrim) {
           conn.send(room.world.buildMetaMessage(summaries));
         }
         const snap = room.world.buildSnapshot(summaries, []);
@@ -824,6 +826,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             requestedBotSkill ? { botSkill: requestedBotSkill } : undefined,
           );
           if (typeof msg.binary === 'boolean') conn.binary = msg.binary;
+          conn.longRespawns = msg.longRespawns === true;
           if (!enter(room, false, msg.rejoinTicket ?? rejoinTicket)) return;
           sendWelcome(room, true);
           broadcastMetaToOthers(room);
@@ -857,6 +860,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
           }
           leaveCurrentRoom();
           conn.binary = Boolean(msg.binary);
+          conn.longRespawns = msg.longRespawns === true;
           const requestedMode = isGameMode(msg.mode) ? msg.mode : undefined;
           const requestedMap =
             typeof msg.mapName === 'string' && msg.mapName.trim() ? msg.mapName.trim() : undefined;
@@ -909,6 +913,7 @@ export function createDp3Server(opts?: CreateDp3ServerOptions) {
             jump: Boolean(inp.jump),
             crouch: Boolean(inp.crouch),
             fire: Boolean(inp.fire),
+            hand: normalizeMarkerHand(inp.hand),
             throwGrenade: Boolean(inp.throwGrenade),
             throwSmoke: Boolean(inp.throwSmoke),
             ...(typeof inp.grenadeCookMs === 'number' && Number.isFinite(inp.grenadeCookMs)

@@ -279,6 +279,8 @@ export interface IqmPoseBoneOverlay {
   aimPitchRad?: number;
   /** Additive upper-body counter-twist yaw in radians. */
   spineYawRad?: number;
+  /** Lower-body turn into a strafe. The marker retains the player's aim. */
+  travelYawRad?: number;
   /** Additive shot recoil kick (`0..1`). */
   recoilKick?: number;
   /** Elimination surrender raise (`0..1`) lifting arms/marker in "HIT! GUN UP!" posture. */
@@ -1174,6 +1176,8 @@ export function parseIqm(bytes: Uint8Array, options: ParseIqmOptions = {}): Pars
 
 const EVAL_LOCAL_MAT = new Float32Array(16);
 const OVERLAY_QUAT = new THREE.Quaternion();
+const TRAVEL_PARENT = new THREE.Quaternion();
+const TRAVEL_COUNTER = new THREE.Quaternion();
 const OVERLAY_EULER = new THREE.Euler(0, 0, 0, 'YXZ');
 
 /**
@@ -1517,6 +1521,20 @@ export function applyIqmBlendedPoseToBones(
       OVERLAY_QUAT.setFromEuler(OVERLAY_EULER);
       bone.quaternion.multiply(OVERLAY_QUAT);
     }
+  }
+
+  // The bip01 thighs branch at spine, the arms above spine1. Rotate the
+  // stepping chain, then cancel that rotation in spine1's parent coordinates.
+  const yaw = overlay?.travelYawRad ?? 0;
+  if (Math.abs(yaw) > 0.001 && ji.root >= 0 && ji.pelvis >= 0 && ji.spine >= 0 && ji.spine1 >= 0 &&
+      iqm.joints[ji.pelvis]?.parent === ji.root && iqm.joints[ji.spine]?.parent === ji.pelvis &&
+      iqm.joints[ji.spine1]?.parent === ji.spine && bones[ji.spine1]) {
+    TRAVEL_PARENT.copy(bones[ji.root].quaternion)
+      .multiply(bones[ji.pelvis].quaternion).multiply(bones[ji.spine].quaternion);
+    OVERLAY_QUAT.set(0, Math.sin(yaw * 0.5), 0, Math.cos(yaw * 0.5));
+    bones[ji.root].quaternion.premultiply(OVERLAY_QUAT);
+    TRAVEL_COUNTER.copy(TRAVEL_PARENT).invert().multiply(OVERLAY_QUAT.conjugate()).multiply(TRAVEL_PARENT);
+    bones[ji.spine1].quaternion.premultiply(TRAVEL_COUNTER);
   }
 }
 

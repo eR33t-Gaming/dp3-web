@@ -3,6 +3,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three/webgpu';
 import type { TeamColorsMap, TeamId } from '../packages/bsp/src/index.js';
+import type { SplatEvent } from '../packages/sim/src/index.js';
 import {
   BRIGHT_SKY_BACKDROP_HEX,
   BRIGHT_SNOW_BACKDROP_HEX,
@@ -436,6 +437,98 @@ describe('Wave 11 Phase 1 — 4-Palette x 3-Backdrop Luminance & WCAG Contrast A
 // ============================================================================
 // 4. Dual-Backend WebGPU (WGSL) & WebGL2 (GLSL) Shader Compilation Safety
 // ============================================================================
+
+describe('Surface paint readability', () => {
+  it.each(['esports', 'raw'] as const)('only softens dense, nearby surface spray in %s', (preset) => {
+    withHeadlessDocument(() => {
+      const vfx = new PaintVfxSystem();
+      vfx.setQualityPreset(preset);
+      const { burstGeom, splatGeom } = vfx as unknown as {
+        burstGeom: THREE.InstancedBufferGeometry;
+        splatGeom: THREE.InstancedBufferGeometry;
+      };
+      const drops = burstGeom.getAttribute('aDropVelLife');
+      const full = preset === 'raw' ? 8 : 16;
+      let id = 0;
+      const spray = (extra: Partial<SplatEvent> = {}) => {
+        const start = burstGeom.instanceCount;
+        vfx.addSplat({ id: ++id, origin: [0, 0, 0], normal: [0, 0, 1], radius: 12, color: 'red', ...extra });
+        return burstGeom.instanceCount - start;
+      };
+      const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+      try {
+        // A single network batch. Tags and grenade detonations do not consume the surface budget.
+        expect(spray({ hitPlayerId: 'blue1' })).toBe(full * 2);
+        expect(spray({ grenadeBurst: true })).toBe(full);
+        const first = burstGeom.instanceCount;
+        expect([spray(), spray(), spray(), spray()]).toEqual([full, full, full, full / 2]);
+        expect(splatGeom.instanceCount).toBe(5);
+        const fourth = first + 3 * full;
+        expect(drops.getW(first)).toBeCloseTo(0.56);
+        expect(drops.getW(fourth)).toBeCloseTo(0.34);
+        expect(drops.getY(fourth)).toBeCloseTo(drops.getY(first) * 0.6);
+        expect(spray({ hitPlayerId: 'blue2' })).toBe(full * 2);
+        expect(spray({ grenadeBurst: true })).toBe(full);
+        expect(spray({ origin: [400, 0, 0] })).toBe(full);
+        for (let i = 0; i < 20; i++) expect(spray()).toBe(full / 2);
+        vfx.updateParticles(0.04);
+        vfx.updateParticles(0.04);
+        expect(spray()).toBe(full / 2);
+        vfx.updateParticles(0.04);
+        expect(spray()).toBe(full);
+        expect([spray(), spray()]).toEqual([full, full / 2]);
+        vfx.setMap(null);
+        expect([spray(), spray(), spray(), spray()]).toEqual([full, full, full, full / 2]);
+        vfx.clearSplats();
+        expect(spray()).toBe(full);
+      } finally {
+        random.mockRestore();
+      }
+    });
+  });
+
+  it('fades bounded fallback quads, preserving fresh bursts and player tags on both backends', () => {
+    withHeadlessDocument(() => {
+      const vfx = new PaintVfxSystem();
+      const { splatMesh, burstGeom } = vfx as unknown as {
+        splatMesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.MeshPhysicalNodeMaterial>;
+        burstGeom: THREE.InstancedBufferGeometry;
+      };
+      const geom = splatMesh.geometry;
+      const hit: SplatEvent = { id: 1, origin: [0, 0, 0], normal: [0, 0, 1], radius: 12, color: 'blue' };
+      vfx.addSplat({ ...hit, hitPlayerId: 'red1' });
+      expect(burstGeom.instanceCount).toBeGreaterThan(0);
+      expect(geom.instanceCount).toBe(0);
+      vfx.clearSplats();
+      vfx.addSplat(hit);
+      vfx.addSplat({ ...hit, id: 2, radius: 22 });
+      expect(burstGeom.instanceCount).toBeGreaterThan(0);
+      expect(geom.instanceCount).toBe(2);
+      const scales = geom.getAttribute('aSplatPosScale') as THREE.InstancedBufferAttribute;
+      expect(scales.getW(0)).toBeCloseTo(0.375);
+      expect(scales.getW(1)).toBeCloseTo(0.62);
+      expect(scales.updateRanges).toEqual([{ start: 0, count: 8 }]);
+      expect(splatMesh.material.transparent).toBe(true);
+      expect(splatMesh.material.depthWrite).toBe(false);
+      compileMeshDualBackend(splatMesh, 'PaintVfx.splatMat');
+      const advance = (seconds: number) => {
+        for (let i = 0; i < seconds * 32; i++) vfx.updateParticles(1 / 32);
+      };
+      advance(4);
+      vfx.addSplat({ ...hit, id: 3 });
+      advance(2);
+      expect(splatMesh.visible).toBe(true);
+      advance(4);
+      expect(splatMesh.visible).toBe(false);
+      expect(geom.instanceCount).toBe(0);
+      vfx.addSplat({ ...hit, id: 4 });
+      expect(geom.instanceCount).toBe(1);
+      expect(geom.getAttribute('aSplatMeta').getX(0)).toBe(10);
+      vfx.setMap(null);
+      expect(geom.instanceCount).toBe(0);
+    });
+  });
+});
 
 describe('Wave 11 Phase 1 — Dual-Backend WebGPU + WebGL2 Compilation (ballMat & trailMat)', () => {
   it('compiles ballMat and trailMat through WGSLNodeBuilder & GLSLNodeBuilder with 0 warnings, 0 errors, and 0 NaN/undefined', () => {

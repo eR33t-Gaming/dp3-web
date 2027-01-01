@@ -28,6 +28,7 @@ import {
   TeamColorsMap,
   TeamId,
   TeamScoresMap,
+  LEGACY_RESPAWN_MAX_MS,
   VOICE_BYTES,
   VOICE_FRAME_MS,
   WorldSnapshot,
@@ -166,6 +167,7 @@ export interface GameRoomScrimOptions {
 export interface ClientConnection {
   id: string;
   binary?: boolean;
+  longRespawns?: boolean;
   voiceListening?: boolean;
   nextVoiceAtMs?: number;
   lastSentMetaVersion?: number;
@@ -899,6 +901,15 @@ export class GameRoom {
     }
   }
 
+  /** Old tabs can still send binary controls and voice. Use their existing
+   * JSON snapshot path while their own tag clock exceeds the old byte range. */
+  useBinarySnapshot(client: ClientConnection): boolean {
+    if (!client.binary || !client.sendBinary) return false;
+    if (client.longRespawns) return true;
+    const me = this.world.players.get(client.id);
+    return !me || me.alive || me.respawnAtMs - this.world.serverTimeMs <= LEGACY_RESPAWN_MAX_MS;
+  }
+
   broadcastMapSwitch(allRooms: RoomSummary[]): void {
     const catalog = this.maps.listCatalog();
     const metaMsg = this.world.buildMetaMessage(allRooms);
@@ -915,6 +926,7 @@ export class GameRoom {
         tickRate: SIM_TICK_RATE,
         binaryEnabled: c.binary,
         teamVoiceVersion: 1,
+        markerHandVersion: 1,
         settings: { ...this.world.settings },
         maps: catalog,
         rooms: allRooms,
@@ -1009,7 +1021,8 @@ export class GameRoom {
           spectateMode: p.spectateMode,
         }));
 
-      const nextWorld = new MatchWorld(this.id, this.name, nextMap, nextMode, nextSettings);
+      const settings = this.isScrim ? nextSettings : buildPublicRoomSettings(nextMode, nextSettings);
+      const nextWorld = new MatchWorld(this.id, this.name, nextMap, nextMode, settings);
       nextWorld.setMapPool(this.maps.listCatalog());
       if (this.isScrim && this.scrimSlug) {
         nextWorld.enableScrim(this.scrimSlug, prevScrim ?? undefined);
@@ -1105,7 +1118,7 @@ export class GameRoom {
     let hasBinaryClient = false;
     let hasJsonClient = false;
     for (const c of this.clients.values()) {
-      if (c.binary && c.sendBinary) hasBinaryClient = true;
+      if (this.useBinarySnapshot(c)) hasBinaryClient = true;
       else hasJsonClient = true;
     }
 
@@ -1139,7 +1152,7 @@ export class GameRoom {
       let cachedMetaStr: string | null = null;
       const binBytes = encodeBinarySnapshot(snap, this.world.playerIdToSlot, true);
       for (const client of this.clients.values()) {
-        if (!client.binary || !client.sendBinary) continue;
+        if (!client.sendBinary || !this.useBinarySnapshot(client)) continue;
         if (client.lastSentMetaVersion !== combinedMetaVersion) {
           if (cachedMetaStr === null) {
             cachedMetaStr = JSON.stringify(this.world.buildMetaMessage(allRooms));
@@ -1156,7 +1169,7 @@ export class GameRoom {
     if (sendJsonThisTick) {
       const jsonStr = JSON.stringify({ type: 'snapshot', snapshot: snap });
       for (const client of this.clients.values()) {
-        if (client.binary && client.sendBinary) continue;
+        if (this.useBinarySnapshot(client)) continue;
         if (client.sendRawJson) client.sendRawJson(jsonStr);
         else client.send({ type: 'snapshot', snapshot: snap });
       }

@@ -378,7 +378,7 @@ export class Dp3NetClient {
   createScrim(opts?: { name?: string; slug?: string; mapName?: string; mode?: GameMode; botsEnabled?: boolean }): void {
     this.send({
       type: 'create_scrim',
-      ...(opts?.name ? { name: opts.name, binary: true } : {}),
+      ...(opts?.name ? { name: opts.name, binary: true, longRespawns: true } : {}),
       ...(opts?.slug ? { slug: opts.slug } : {}),
       ...(opts?.mapName ? { mapName: opts.mapName } : {}),
       ...(opts?.mode ? { mode: opts.mode } : {}),

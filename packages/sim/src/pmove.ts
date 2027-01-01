@@ -1332,6 +1332,41 @@ function applyFriction(
 }
 
 /**
+ * Non-interactive follow-through after a tag or wipe. Continue the arc against
+ * the same hull and moving solids, then brake on the landing. Running regular
+ * pmove with empty input would still allow ladders and automatic water jumps.
+ * Return false when a closing solid has swallowed the pose.
+ */
+export function stepPassivePose(
+  collider: BspCollider, state: PmoveState, dt: number, cfg: Readonly<PmoveConfig>,
+  plats?: readonly PlatColliderBox[],
+): boolean {
+  const { origin, velocity } = state;
+  state.jumpHeld = state.rampSliding = state.crouchSliding = false;
+  state.waterJumpTime = state.stepDeltaZ = 0;
+  checkDuck(collider, state, false, cfg, plats);
+  const maxs = state.ducked ? PLAYER_DUCK_MAXS : PLAYER_STAND_MAXS;
+  if (state.onGround && velocity[2] <= 0) {
+    const speed = Math.hypot(velocity[0], velocity[1]);
+    const brake = speed > 0 ? Math.max(0, 1 - 2100 * dt / speed) : 0;
+    velocity[0] *= brake;
+    velocity[1] *= brake;
+    velocity[2] = 0;
+  } else {
+    velocity[2] -= PM_GRAVITY * dt;
+  }
+  slideMove(collider, origin, velocity, PLAYER_MINS, maxs, dt, cfg, false, false, plats);
+  V_PROBE[0] = origin[0];
+  V_PROBE[1] = origin[1];
+  V_PROBE[2] = origin[2] - 0.25;
+  const floor = traceWithPlatsInto(collider, PLAYER_MINS, maxs, origin, V_PROBE, MASK_PLAYERSOLID, TR_A, plats);
+  if (floor.allsolid || floor.startsolid) return false;
+  state.onGround = floor.hit && floor.planeNormal[2] >= PM_MIN_STEP_NORMAL && velocity[2] < 2;
+  if (state.onGround) velocity[2] = 0;
+  return true;
+}
+
+/**
  * Runs one deterministic, ZERO-ALLOCATION Quake 2 / DP2 jitmove physics step
  * (identical on 64Hz/128Hz server & client prediction).
  */

@@ -102,6 +102,7 @@ export interface BunkerSnapInput {
   speed2d: number;
   onGround: boolean;
   carryingFlag: boolean;
+  runningFlagRoute?: boolean;
   noAir: boolean;
   muzzleClear: boolean;
   shotsFiredSinceLastTick: number;
@@ -684,8 +685,9 @@ export function updateBunkerPeekAndSnapInto(
   const isDuel = mode === 'duel';
   const isInstagib = mode === 'instagib';
 
-  // Flag carriers & CO2-starved bots NEVER stop to bunker-peek: bunny-hop sprint straight to objective!
-  if (carryingFlag || noAir) {
+  // Keep running the lane while aiming. An objective runner who stops to
+  // trade peeks at every contact rarely makes it past the first bunker.
+  if (carryingFlag || input.runningFlagRoute || noAir) {
     state.phase = 'open';
     out.right = Math.max(-1, Math.min(1, baseRight + state.strafeSign * 0.25));
     return;
@@ -1198,6 +1200,13 @@ export function evaluateBotSkillProfileInto(
         const u = (smoothedKd - 1.0) / 1.8;
         targetLevel = 0.5 + 0.5 * (u < 0 ? 0 : u > 1 ? 1 : u);
       }
+    }
+
+    // A hot streak in a public CTF lobby used to turn the entire field into
+    // Pro opponents. Ease in below Normal and keep the top end playable.
+    // Apply this before the slew limit so the previous level isn't rescaled.
+    if (world.settings.publicCtfRounds && world.mode === 'ctf' && !world.scrim?.isScrim) {
+      targetLevel *= 0.60;
     }
 
     if (
