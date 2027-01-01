@@ -1180,6 +1180,11 @@ export class DroppedGearVfxSystem {
     return settled.grounded ? settled.floorQ2Z * Q2_TO_M : originQ2[2] * Q2_TO_M;
   }
 
+  /** Make the existing zero-instance batch available to the shader warmup. */
+  prepareMarker(marker: string): void {
+    this.ensureBatch(resolveDroppedGearSubtypeKey('marker', marker), 'marker', marker);
+  }
+
   private ensureBatch(subtypeKey: string, kind: DroppedGearKind, subtype?: string): DropBatch {
     let batch = this.batches.get(subtypeKey);
     if (batch) return batch;

@@ -1227,7 +1227,7 @@ export function buildBspSubmodelGroup(
  */
 export function buildBspSceneInstant(
   map: BspMapData,
-  loader: PballAssetLoader,
+  loader: Pick<PballAssetLoader, 'getStreamingMaterial'>,
   matLookup: Record<string, BspMaterialDef>,
 ): BuiltBspScene {
   const group = new THREE.Group();

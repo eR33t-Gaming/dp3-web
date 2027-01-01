@@ -664,9 +664,12 @@ class Dp3WebApp {
   private currentCollider: BspCollider | null = null;
   private worldScene: BuiltBspScene | null = null;
   private mapGroup: THREE.Group | null = null;
-  // A URL-only art study. Ordinary joins keep the stock map and asset budget.
-  private readonly blitzStudy = new URLSearchParams(window.location.search).get('blitzOpen');
-  private blitzView: import('./render/blitzOpen/index.js').BlitzStudy | null = null;
+  // An explicit comparison link may select the original field or a starting
+  // light rig. The player's next atmosphere selection takes precedence.
+  private blitzOverride = new URLSearchParams(window.location.search).get('blitzOpen');
+  private readonly blitzStock = this.blitzOverride === 'stock';
+  private blitzView: import('./render/blitzOpen/scene.js').ArenaView | null = null;
+  private primedPlayer: ThirdPersonPlayerRig | null = null;
   private loadedMapName = '';
   private mapLoadTarget = '';
   private mapLoadPromise: Promise<void> | null = null;
@@ -1871,6 +1874,7 @@ class Dp3WebApp {
   }
 
   private disposeWave6Subsystems(): void {
+    this.releaseBlitz();
     this.voice.reset();
     this.net.disconnect();
     this.reconnectBanner.dispose();
@@ -3318,6 +3322,7 @@ class Dp3WebApp {
   }
 
   private syncVisualQualityPresets(preset: QualityPreset): void {
+    this.blitzView?.setLow(preset === 'raw');
     (
       this.pickups as WorldPickupsSystem & { setQualityPreset?: (p: QualityPreset) => void }
     ).setQualityPreset?.(preset);
@@ -3494,7 +3499,7 @@ class Dp3WebApp {
         const preset: AtmospherePresetId = isAtmospherePresetId(value) ? value : 'default';
         this.settings.atmosphere = preset;
         if (this.atmosphereSelect) this.atmosphereSelect.value = preset;
-        this.engine.applyAtmospherePack(this.atmosphere, preset);
+        this.selectAtmosphere();
         saveSettings(this.settings);
         break;
       }
@@ -4205,7 +4210,7 @@ class Dp3WebApp {
       const raw = this.atmosphereSelect!.value;
       const preset: AtmospherePresetId = isAtmospherePresetId(raw) ? raw : 'default';
       this.settings.atmosphere = preset;
-      this.engine.applyAtmospherePack(this.atmosphere, preset);
+      this.selectAtmosphere();
       this.dp2Console.cvars.set('r_atmosphere', preset, { silent: true, archive: true });
       saveSettings(this.settings);
     });
@@ -5789,6 +5794,61 @@ class Dp3WebApp {
     return p;
   }
 
+  private releaseBlitz(): void {
+    this.primedPlayer?.dispose?.();
+    this.primedPlayer = null;
+    this.blitzView?.dispose();
+    this.blitzView = null;
+  }
+
+  private compileForMatch(group: THREE.Group): Promise<boolean> {
+    const compile = () => this.engine.compileSceneShaders();
+    if (!this.blitzView) return compile();
+    const pools: THREE.Group[] = [];
+    if (this.engine.backendLabel === 'WebGL2') {
+      pools.push(this.vfx.group, this.droppedGear.group);
+      const center = this.currentMap?.flags.find((flag) => flag.team === 0);
+      if (center) {
+        const key = `${center.id}:0:yellow`;
+        let flag = this.flagMeshes.get(key);
+        if (!flag) {
+          flag = createWorldFlagMesh('yellow');
+          flag.visible = false;
+          this.engine.scene.add(flag);
+          this.flagMeshes.set(key, flag);
+        }
+        pools.push(flag);
+      }
+    }
+    return this.blitzView.compileField(group, pools, this.primedPlayer?.root ?? null, compile);
+  }
+
+  private selectAtmosphere(): void {
+    this.blitzOverride = null;
+    if (this.blitzView && this.currentMap) {
+      void this.lightBlitz(this.currentMap, this.mapLoadGen);
+    } else {
+      this.engine.applyAtmospherePack(this.atmosphere, this.settings.atmosphere);
+    }
+  }
+
+  private async lightBlitz(map: BspMapData, generation: number): Promise<void> {
+    const view = this.blitzView;
+    if (!view) return;
+    const preset = this.settings.atmosphere;
+    await view.light(
+      preset,
+      this.blitzOverride,
+      (name) => this.assetLoader.loadSkyCube(name, '.tga'),
+      (cube) => {
+        if (this.mapLoadGen !== generation || view !== this.blitzView) return false;
+        this.engine.configureLightingForMap(map, cube);
+        this.engine.applyAtmospherePack(this.atmosphere, preset);
+        return true;
+      },
+    );
+  }
+
   private async loadMapInternal(
     mapName: string,
     source: 'bsp' | 'builtin',
@@ -5802,6 +5862,12 @@ class Dp3WebApp {
     if (this.loadedMapName === mapName && this.currentMap) return;
     // P1-03: Monotonic generation guard + transactional commit ONLY after BSP parse/collider succeed!
     const loadGen = ++this.mapLoadGen;
+    const arenaModule = mapName === 'blitz' && source === 'bsp' && !this.blitzStock
+      ? import('./render/blitzOpen/scene.js').catch((error) => {
+          console.warn('[Blitz Open] Using original field', error);
+          return null;
+        })
+      : null;
     this.mapLoadActiveCount++;
     this.mapLoadingInProgress = true;
     try {
@@ -5893,6 +5959,7 @@ class Dp3WebApp {
               parsedMap = buildBuiltinSpeedballMap();
             }
 
+            const arena = arenaModule ? await arenaModule : null;
             if (this.mapLoadGen !== loadGen) return;
             report(0.8, 'Building arena');
 
@@ -5914,8 +5981,7 @@ class Dp3WebApp {
             this.engine.setUnderwaterState(false);
             this.cancelGrenadeCook();
 
-            this.blitzView?.dispose();
-            this.blitzView = null;
+            this.releaseBlitz();
             if (this.mapGroup) {
               this.engine.scene.remove(this.mapGroup);
               this.mapGroup = null;
@@ -5944,7 +6010,19 @@ class Dp3WebApp {
             }
 
             this.assetLoader.setRetailTextures(assets?.retailTextures);
-            built = buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
+            if (arena) {
+              try {
+                const time = arena.arenaTime(this.settings.atmosphere, this.blitzOverride);
+                const field = arena.loadArena(parsedMap, matLookup, this.engine, time);
+                if (field) {
+                  built = field.built;
+                  this.blitzView = field.view;
+                }
+              } catch (error) {
+                console.warn('[Blitz Open] Using original field', error);
+              }
+            }
+            built ??= buildBspSceneInstant(parsedMap, this.assetLoader, matLookup);
             this.worldScene = built;
             const builtAtlas = (built as { lightmapAtlas?: LightmapAtlasLookup | null }).lightmapAtlas ?? null;
             this.vfx.setMap(parsedMap, builtAtlas);
@@ -5980,22 +6058,18 @@ class Dp3WebApp {
                 ? [...built.streamingPromises]
                 : [built.streamingDone];
 
-            const showcase = targetMap.name === 'blitz' && targetMap.source === 'bsp'
-              && (this.blitzStudy === 'day' || this.blitzStudy === 'dusk');
-            const dusk = showcase && this.blitzStudy === 'dusk';
-            const skyCandidate = dusk ? 'dp3sky_pbcup_a' : (entry?.recommendedSky ?? targetMap.sky);
-            const studyModule = showcase
-              ? import('./render/blitzOpen/index.js').catch(() => null)
-              : null;
-            const skyPromise: Promise<void> =
-              targetMap.source === 'bsp'
-                ? this.assetLoader.loadSkyCube(skyCandidate, dusk ? '.tga' : assets?.skyExtension).then((skyCube) => {
-                    if (this.mapLoadGen === loadGen && skyCube) {
-                      this.engine.configureLightingForMap(targetMap, skyCube);
-                      this.engine.applyAtmospherePack(this.atmosphere, this.settings.atmosphere);
-                    }
-                  })
-                : Promise.resolve();
+            const skyCandidate = entry?.recommendedSky ?? targetMap.sky;
+            let skyPromise: Promise<void> = Promise.resolve();
+            if (this.blitzView) {
+              skyPromise = this.lightBlitz(targetMap, loadGen);
+            } else if (targetMap.source === 'bsp') {
+              skyPromise = this.assetLoader.loadSkyCube(skyCandidate, assets?.skyExtension).then((skyCube) => {
+                if (this.mapLoadGen === loadGen && skyCube) {
+                  this.engine.configureLightingForMap(targetMap, skyCube);
+                  this.engine.applyAtmospherePack(this.atmosphere, this.settings.atmosphere);
+                }
+              });
+            }
 
             const propsPromise = this.worldEntities.loadMapProps(targetMap).then(() => undefined);
             const allAssetTasks: Promise<void>[] = [...texPromises, skyPromise, propsPromise];
@@ -6010,33 +6084,32 @@ class Dp3WebApp {
                     : 'Textures & sky ready';
               report(frac, label);
             });
-            if (studyModule) {
-              const preview = await studyModule;
-              if (preview && this.mapLoadGen === loadGen && this.mapGroup === built.group) {
-                try {
-                  this.blitzView = preview.mountBlitzOpen(built.group, this.engine, dusk);
-                } catch (error) {
-                  console.warn('[Blitz Open] Using original geometry', error);
-                }
-              }
-            }
           },
           loadModels: async (report) => {
             if (loadFailed || this.mapLoadGen !== loadGen) return;
             const marker = this.activeMarker;
+            const athlete = loadPlayerIqm().catch(() => null);
             const tasks: Promise<unknown>[] = [
               loadSharedAthleteAtlas().catch(() => null),
-              loadPlayerIqm().catch(() => null),
+              athlete,
               loadViewModelMd3(marker).catch(() => null),
               loadViewModelMaterials(marker).catch(() => null),
             ];
+            if (this.blitzView && this.engine.backendLabel === 'WebGL2') {
+              this.droppedGear.prepareMarker('autococker');
+              tasks.push(athlete.then(async (loaded) => {
+                if (!loaded || this.mapLoadGen !== loadGen || !this.blitzView) return;
+                this.primedPlayer = createThirdPersonPlayerRig('red');
+                await this.primedPlayer.initialMarkerReady;
+              }));
+            }
             await trackPromiseListProgress(tasks, (_done, _total, frac) => {
               report(frac);
             });
           },
           compileShaders: async () => {
-            if (loadFailed || this.mapLoadGen !== loadGen) return;
-            const compileP = this.engine.compileSceneShaders().then(
+            if (loadFailed || !built || this.mapLoadGen !== loadGen) return;
+            const compileP = this.compileForMatch(built.group).then(
               () => {
                 if (built && this.mapLoadGen === loadGen && !loadFailed) {
                   built.group.visible = true;
@@ -6061,6 +6134,11 @@ class Dp3WebApp {
           },
         },
         curtainMode,
+        // The driver's link promises are awaited below in either case.
+        // Keep the two texture-upload frames inside the loading curtain.
+        arenaModule && this.engine.backendLabel === 'WebGL2'
+          ? { shaderCompileTimeoutMs: 5000, maxWaitMs: 8000 }
+          : undefined,
       );
 
       if (shaderCompilePromise) {
@@ -6594,7 +6672,11 @@ class Dp3WebApp {
       const isSpec = Boolean(p.isSpectator);
       let rem = this.remotes.get(p.id);
       if (!rem) {
-        const rig = createThirdPersonPlayerRig(teamColor);
+        const rig = this.primedPlayer ?? createThirdPersonPlayerRig(teamColor);
+        if (this.primedPlayer) {
+          this.primedPlayer = null;
+          rig.setTeamColor(teamColor);
+        }
         rig.setActiveMarker?.(p.marker);
         rig.setAlive?.(p.alive);
         if (!p.alive && elimPose !== 'none') {
@@ -7580,6 +7662,7 @@ class Dp3WebApp {
 
     // 1. Fixed 64Hz client-side jitmove prediction, Killcam, spectator broadcast/chasecam/free-cam, or lobby director
     const lobbyOpen = !this.lobbyEl.classList.contains('hidden');
+    this.blitzView?.updateScreen(lobbyOpen || this.practiceActive ? null : this.latestSnap);
     const intermissionActive = this.isIntermissionVoteActive();
 
     // Wave 6 3-Second Instant Killcam branch (smooth killer POV replay; Space/Respawn/Menu skips cleanly!)

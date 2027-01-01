@@ -46,6 +46,15 @@ export class Batch {
   private uv: number[] = [];
   private idx: number[] = [];
   private colors = new Map<number, T.Color>();
+  private flutter?: number[];
+
+  // Store optional vertex weights on the same print batch as fixed boards.
+  // Only a pennant's loose edge may move. Other vertices stay at rest.
+  cloth(weights: readonly Point[]) {
+    if (!this.flutter) this.flutter = [];
+    while (this.flutter.length < this.pos.length - weights.length * 3) this.flutter.push(0);
+    for (const v of weights) this.flutter.push(...v);
+  }
 
   quad(a: Point, b: Point, c: Point, d: Point, tint = white, rect: Uv = unitUv) {
     const i = this.pos.length / 3;
@@ -59,34 +68,58 @@ export class Batch {
   }
 
   panel(p: Surface, x: number, h: number, d: number, w: number, height: number, color: number, uv?: Uv) {
-    const l = x - w * 0.5, r = x + w * 0.5;
+    const l = x - w * 0.5,
+      r = x + w * 0.5;
     this.quad(p(l, h, d), p(r, h, d), p(r, h + height, d), p(l, h + height, d), color, uv);
   }
 
   // Post, cable or strut. Width and depth are measured across its cross section.
   beam(a: Point, b: Point, width: number, tint: number, depth = width) {
     const axis = new T.Vector3(...b).sub(new T.Vector3(...a)).normalize();
-    const up = Math.abs(axis.y) > .999 ? new T.Vector3(0, 0, 1) : new T.Vector3(0, 1, 0);
-    const x = new T.Vector3().crossVectors(axis, up).normalize().multiplyScalar(width * .5);
-    const y = new T.Vector3().crossVectors(axis, x).normalize().multiplyScalar(depth * .5);
+    const up = Math.abs(axis.y) > 0.999 ? new T.Vector3(0, 0, 1) : new T.Vector3(0, 1, 0);
+    const x = new T.Vector3()
+      .crossVectors(axis, up)
+      .normalize()
+      .multiplyScalar(width * 0.5);
+    const y = new T.Vector3()
+      .crossVectors(axis, x)
+      .normalize()
+      .multiplyScalar(depth * 0.5);
     const f = (o: Point, i: number, j: number): Point => [
-      o[0] + i*x.x + j*y.x, o[1] + i*x.y + j*y.y, o[2] + i*x.z + j*y.z,
+      o[0] + i * x.x + j * y.x,
+      o[1] + i * x.y + j * y.y,
+      o[2] + i * x.z + j * y.z,
     ];
-    const A = f(a, -1, -1), B = f(a, 1, -1), C = f(a, 1, 1), D = f(a, -1, 1);
-    const E = f(b, -1, -1), F = f(b, 1, -1), G = f(b, 1, 1), H = f(b, -1, 1);
-    this.quad(A, D, C, B, tint); this.quad(E, F, G, H, tint);
-    this.quad(A, B, F, E, tint); this.quad(B, C, G, F, tint);
-    this.quad(C, D, H, G, tint); this.quad(D, A, E, H, tint);
+    const A = f(a, -1, -1),
+      B = f(a, 1, -1),
+      C = f(a, 1, 1),
+      D = f(a, -1, 1);
+    const E = f(b, -1, -1),
+      F = f(b, 1, -1),
+      G = f(b, 1, 1),
+      H = f(b, -1, 1);
+    this.quad(A, D, C, B, tint);
+    this.quad(E, F, G, H, tint);
+    this.quad(A, B, F, E, tint);
+    this.quad(B, C, G, F, tint);
+    this.quad(C, D, H, G, tint);
+    this.quad(D, A, E, H, tint);
   }
 
   post(at: Point, toY: number, radius: number, tint: number, steps = 8, topRadius = radius) {
     const [x, h, z] = at;
     const rim = (i: number, y: number, r: number): Point => {
-      const a = 2 * Math.PI * i / steps;
-      return [x + r*Math.cos(a), y, z + r*Math.sin(a)];
+      const a = (2 * Math.PI * i) / steps;
+      return [x + r * Math.cos(a), y, z + r * Math.sin(a)];
     };
     for (let i = 0; i < steps; ++i) {
-      this.quad(rim(i+1, h, radius), rim(i, h, radius), rim(i, toY, topRadius), rim(i+1, toY, topRadius), tint);
+      this.quad(
+        rim(i + 1, h, radius),
+        rim(i, h, radius),
+        rim(i, toY, topRadius),
+        rim(i + 1, toY, topRadius),
+        tint,
+      );
     }
   }
 
@@ -95,6 +128,10 @@ export class Batch {
     geo.setAttribute('position', new T.Float32BufferAttribute(this.pos, 3));
     geo.setAttribute('uv', new T.Float32BufferAttribute(this.uv, 2));
     geo.setAttribute('color', new T.Float32BufferAttribute(this.rgb, 3));
+    if (this.flutter) {
+      while (this.flutter.length < this.pos.length) this.flutter.push(0);
+      geo.setAttribute('aFlutter', new T.Float32BufferAttribute(this.flutter, 3));
+    }
     geo.setIndex(this.idx);
     geo.computeVertexNormals();
     const mesh = new T.Mesh(geo, mat);
