@@ -1421,6 +1421,15 @@ class Dp3WebApp {
       this.controlsPanel.mount(controlsMount);
     }
 
+    // Both hand controls are live in the lobby before the renderer finishes starting.
+    this.handSelect?.addEventListener('change', () => {
+      const handMode = normalizeHandMode(Number(this.handSelect!.value));
+      this.settings.hand = handMode;
+      this.fpRig.setHandMode(handMode);
+      this.dp2Console.cvars.set('hand', handMode, { archive: true });
+      saveSettings(this.settings);
+    });
+
     this.dp2Hud.syncKeyHints(this.hudEl, this.dp2Console.keybinds);
     this.dp2Console.keybinds.onChange(() => {
       this.dp2Hud.syncKeyHints(this.hudEl, this.dp2Console.keybinds);
@@ -4144,14 +4153,6 @@ class Dp3WebApp {
       this.settings.toggleCrouch = enabled;
       this.inputState.setToggleCrouch(enabled);
       this.dp2Console.cvars.set('cl_toggle_crouch', enabled, { archive: true });
-      saveSettings(this.settings);
-    });
-
-    this.handSelect?.addEventListener('change', () => {
-      const handMode = normalizeHandMode(Number(this.handSelect!.value));
-      this.settings.hand = handMode;
-      this.fpRig.setHandMode(handMode);
-      this.dp2Console.cvars.set('hand', handMode, { archive: true });
       saveSettings(this.settings);
     });
 

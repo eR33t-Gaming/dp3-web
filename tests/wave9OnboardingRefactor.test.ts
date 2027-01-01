@@ -660,6 +660,10 @@ describe('Wave 9 Phase 2: Sole Integration, OG Tags & eR33t Gaming House Style C
     expect(mainSrc).toContain('new PointerLockGuard(');
     expect(mainSrc).toContain('new PickupDiffTracker(');
     expect(mainSrc).toContain('new CombatFeedbackHudController(');
+    // Display can change the hand while renderer initialization is pending.
+    const handBinding = mainSrc.indexOf("this.handSelect?.addEventListener('change'");
+    expect(handBinding).toBeGreaterThan(mainSrc.indexOf('this.dp2Console = attachDp2Console('));
+    expect(handBinding).toBeLessThan(mainSrc.indexOf('await this.engine.init()'));
     expect(mainSrc).toContain('this.fpRig.setHandMode(');
     expect(mainSrc).toContain('this.fpRig?.setHandMode(');
     expect(mainSrc).toContain('this.engine.setGamma(');
