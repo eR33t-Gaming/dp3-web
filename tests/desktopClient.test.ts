@@ -209,11 +209,17 @@ describe('DP3 Standalone Desktop Client — URL, Scrim & Path Sanitization (Secu
       netgraph: true,
       playtest: true,
       blitzOpen: 'day',
-      remasters: [{ key: 'airtime', value: 'dusk' }],
+      remasters: [
+        { key: 'airtime', value: 'dusk' },
+        { key: 'castleOpen', value: 'golden' },
+      ],
     });
     expect(built).toBe(
-      'https://play.er33t.com/?map=airtime&mode=ctf&netgraph=1&playtest=1&blitzOpen=day&airtime=dusk',
+      'https://play.er33t.com/?map=airtime&mode=ctf&netgraph=1&playtest=1&blitzOpen=day&airtime=dusk&castleOpen=golden',
     );
+    expect(
+      buildTargetUrl(LIVE_ORIGIN, { remasters: [{ key: 'castleOpen', value: 'overcast' }] }),
+    ).toBe('https://play.er33t.com/?castleOpen=overcast');
   });
 
   it('blocks dangerous URI schemes, untrusted domains, metadata IPs, credentials, path traversal, and shell/flag injection', () => {
@@ -245,6 +251,7 @@ describe('DP3 Standalone Desktop Client — URL, Scrim & Path Sanitization (Secu
       'er33t;calc.exe',
       'er33t|whoami',
       'er33t&calc',
+      'er33t^calc',
       '$(calc)',
       '`whoami`',
       'er33t\r\n--no-sandbox',
@@ -279,6 +286,7 @@ describe('DP3 Standalone Desktop Client — URL, Scrim & Path Sanitization (Secu
       'C:\\pball&whoami',
       'C:\\pball`n',
       'C:\\pball%COMSPEC%',
+      'C:\\pball^evil',
       'C:\\pball\r\nevil',
       'C:\\pball\x00',
     ]) {
@@ -584,31 +592,35 @@ describe('DP3 Standalone Desktop Client — Windows Shortcut Creator & PowerShel
         expect(parsed.shortcutPath).toBe(plan.shortcutPath);
         expect(fs.existsSync(plan.shortcutPath)).toBe(false);
 
-        // Verify script itself rejects shell metacharacter injection in -Arguments
-        expect(() =>
-          execFileSync(
-            psExe,
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-File',
-              plan.powershellScriptPath,
-              '-ShortcutPath',
-              plan.shortcutPath,
-              '-Arguments',
-              'live; calc.exe',
-              '-DryRun',
-            ],
-            { encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 15_000 },
-          ),
-        ).toThrow();
+        // Verify script itself rejects shell and cmd.exe metacharacter injection in -Arguments
+        for (const badArg of ['live; calc.exe', 'live %COMSPEC%', 'live ^& calc.exe']) {
+          expect(
+            () =>
+              execFileSync(
+                psExe,
+                [
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-ExecutionPolicy',
+                  'Bypass',
+                  '-File',
+                  plan.powershellScriptPath,
+                  '-ShortcutPath',
+                  plan.shortcutPath,
+                  '-Arguments',
+                  badArg,
+                  '-DryRun',
+                ],
+                { encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 15_000 },
+              ),
+            `create-shortcut.ps1 must reject: ${badArg}`,
+          ).toThrow();
+        }
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 30_000);
 });
 
 describe('DP3 Standalone Desktop Client — Local Companion Proxy & Loopback Launcher Hub', () => {
