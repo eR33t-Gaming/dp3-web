@@ -1955,6 +1955,13 @@ const MHC_DEFAULT_CSS = `
     flex-direction: column;
     align-items: flex-start;
   }
+  /* The desktop flex basis reserves horizontal space for the map name.
+     In a column it would leave a 230px gap above the recap actions. */
+  .mhc-mode-compact:has(.mhc-spotlights) .mhc-title-block {
+    flex: none;
+    width: 100%;
+  }
+  .mhc-mode-compact .mhc-header-right { max-width: 100%; }
   .mhc-body {
     grid-template-columns: 1fr;
   }
