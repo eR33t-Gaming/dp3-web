@@ -1271,12 +1271,32 @@ describe('Playtest Visual Polish Regressions (Flags, Pickups, Dropped Gear, TGA 
     drops.syncEliminationMarkers([{ ...alivePlayer, alive: false }], 0.016);
 
     expect(internal.activeRingCount, '1 elim paint splatter emitted').toBe(1);
+    expect(drops.getStats()).toMatchObject({ activeItems: 4, serverDrops: 4, localElimDrops: 0 });
     expect(internal.ringMesh.visible, 'mode=1 elim splatter visible').toBe(true);
     // ringState vec4 layout: [mode, alpha, phase, unused] -> mode MUST be 1 (splat), NEVER 0 (hover ring)!
     for (let i = 0; i < internal.activeRingCount; i++) {
       expect(internal.ringState[i * 4], `ring[${i}] mode`).toBe(1);
     }
 
+    // Pickups disappear on the first snapshot without them. Repeating the same
+    // tagged player cannot respawn a marker, hopper, or paint ring.
+    const tagged = { ...alivePlayer, alive: false };
+    for (let frame = 0; frame < 16; frame++) {
+      drops.syncDrops([], 0.05);
+      drops.syncEliminationMarkers([tagged], 0.05);
+      expect(drops.getStats().activeItems).toBe(0);
+      if (frame === 8) expect(internal.activeRingCount).toBe(1);
+    }
+    expect(drops.getStats().activeDrawCalls).toBe(0);
+    drops.syncEliminationMarkers([alivePlayer]);
+    drops.syncEliminationMarkers([]);
+    drops.syncEliminationMarkers([tagged]);
+    expect(internal.activeRingCount).toBe(0);
+    drops.syncEliminationMarkers([alivePlayer]);
+    drops.syncEliminationMarkers([tagged]);
+    expect(internal.activeRingCount).toBe(1);
+    drops.syncEliminationMarkers([alivePlayer]);
+    expect(internal.activeRingCount).toBe(0);
     drops.clear();
     expect(internal.activeRingCount).toBe(0);
     expect(internal.ringMesh.visible).toBe(false);

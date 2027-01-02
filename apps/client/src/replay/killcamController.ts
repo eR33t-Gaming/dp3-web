@@ -1,6 +1,7 @@
 import type { TeamId, Vec3 } from '@dp3/bsp';
 import type {
   FlagSnapshot,
+  DroppedItemSnapshot,
   GameMode,
   HitZone,
   MarkerId,
@@ -208,6 +209,23 @@ function copyProjectileInto(src: ProjectileSnapshot, dst?: ProjectileSnapshot): 
   return dst;
 }
 
+function copyDroppedItemInto(src: DroppedItemSnapshot, dst?: DroppedItemSnapshot): DroppedItemSnapshot {
+  if (!dst) return { ...src, origin: [...src.origin], velocity: [...src.velocity] };
+  dst.id = src.id;
+  dst.kind = src.kind;
+  dst.subtype = src.subtype;
+  dst.team = src.team;
+  dst.color = src.color;
+  dst.yaw = src.yaw;
+  dst.grounded = src.grounded;
+  dst.ttlMs = src.ttlMs;
+  for (let i = 0; i < 3; i++) {
+    dst.origin[i] = src.origin[i];
+    dst.velocity[i] = src.velocity[i];
+  }
+  return dst;
+}
+
 function copyFlagInto(src: FlagSnapshot, dst?: FlagSnapshot): FlagSnapshot {
   if (!dst) {
     return {
@@ -406,7 +424,16 @@ function copyWorldSnapshotInto(src: WorldSnapshot, dst?: WorldSnapshot): WorldSn
 
   out.doors = src.doors;
   out.breakables = src.breakables;
-  out.droppedItems = src.droppedItems;
+  // The decoder reuses the live item array and its vectors on the next packet.
+  if (src.droppedItems) {
+    const items = out.droppedItems ??= [];
+    items.length = src.droppedItems.length;
+    for (let i = 0; i < items.length; i++) {
+      items[i] = copyDroppedItemInto(src.droppedItems[i], items[i]);
+    }
+  } else {
+    out.droppedItems = undefined;
+  }
   out.shotEvents = src.shotEvents;
   out.shatterEvents = src.shatterEvents;
   return out;
@@ -466,7 +493,7 @@ export class KillcamController {
   private hitZone: HitZone | null = null;
 
   // Lookup scratch maps for O(1) player/projectile/flag/plat matching during interpolation
-  private readonly playerMapB = new Map<string, PlayerSnapshot>();
+  private readonly otherPlayers = new Map<string, PlayerSnapshot>();
   private readonly projMapB = new Map<number, ProjectileSnapshot>();
   private readonly flagMapB = new Map<string, FlagSnapshot>();
   private readonly platMapB = new Map<string, PlatSnapshot>();
@@ -821,17 +848,16 @@ export class KillcamController {
     out.serverTimeMs = simTimeMs;
 
     // 1. Players: linear position/velocity + shortest-arc yaw interpolation (snap on teleports)
-    this.playerMapB.clear();
-    for (let i = 0; i < b.players.length; i++) {
-      this.playerMapB.set(b.players[i].id, b.players[i]);
-    }
-    out.players.length = a.players.length;
-    for (let i = 0; i < a.players.length; i++) {
-      const pa = a.players[i];
-      const pb = this.playerMapB.get(pa.id);
-      const dst = copyPlayerInto(alpha < 0.5 ? pa : (pb ?? pa), out.players[i]);
-      out.players[i] = dst;
-      if (pb && distSq3(pa.origin, pb.origin) <= TELEPORT_SNAP_DIST_SQ) {
+    // Keep the chosen frame's exact roster. Only blend movement for the same life.
+    this.otherPlayers.clear();
+    for (const p of (base === a ? b : a).players) this.otherPlayers.set(p.id, p);
+    for (let i = 0; i < out.players.length; i++) {
+      const dst = out.players[i];
+      const other = this.otherPlayers.get(dst.id);
+      if (!other || other.alive !== dst.alive || other.isSpectator !== dst.isSpectator) continue;
+      const pa = base === a ? base.players[i] : other;
+      const pb = base === b ? base.players[i] : other;
+      if (distSq3(pa.origin, pb.origin) <= TELEPORT_SNAP_DIST_SQ) {
         dst.origin[0] = pa.origin[0] + (pb.origin[0] - pa.origin[0]) * alpha;
         dst.origin[1] = pa.origin[1] + (pb.origin[1] - pa.origin[1]) * alpha;
         dst.origin[2] = pa.origin[2] + (pb.origin[2] - pa.origin[2]) * alpha;

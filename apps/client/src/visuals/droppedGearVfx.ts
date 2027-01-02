@@ -40,6 +40,7 @@ import {
 import {
   BARREL_PROFILES,
   Co2BottleSize,
+  type EliminatedPose,
   MARKER_PROFILES,
   MarkerId,
   normalizeBarrelId,
@@ -206,6 +207,7 @@ export interface ElimDropInput {
 export interface EliminationPlayerInput {
   id: string;
   alive: boolean;
+  eliminatedPose?: EliminatedPose;
   origin: Vec3;
   velocity?: Vec3;
   yaw?: number;
@@ -819,6 +821,7 @@ interface DropRuntimeRecord extends BallisticDropPhysicsState {
 }
 
 interface ElimSplatHaloRecord {
+  playerId?: string;
   x: number;
   y: number;
   z: number;
@@ -862,7 +865,8 @@ export class DroppedGearVfxSystem {
   private readonly localDrops: DropRuntimeRecord[] = [];
   private readonly elimHalos: ElimSplatHaloRecord[] = [];
   private readonly recordPool: DropRuntimeRecord[] = [];
-  private readonly prevPlayerAlive = new Map<string, boolean>();
+  private prevAlive = new Set<string>();
+  private nextAlive = new Set<string>();
   private readonly hydrationRequested = new Set<string>();
 
   // Single-draw-call InstancedBufferGeometry for ground pickup highlight rings + elimination splatter halos
@@ -1384,10 +1388,7 @@ export class DroppedGearVfxSystem {
     }
   }
 
-  /**
-   * Spawns a client-side local elimination physics drop (fallen marker + optional tumbling hopper +
-   * subtle grounded paint-splatter halo on the floor) with zero network overhead!
-   */
+  /** Standalone visual effect only. Match snapshots already supply the actual gear. */
   spawnLocalElimDrop(input: ElimDropInput): string {
     if (this.disposed) return '';
     const lifetimeMs = Math.max(1500, input.lifetimeMs ?? DEFAULT_ELIM_DROP_LIFETIME_MS);
@@ -1459,27 +1460,34 @@ export class DroppedGearVfxSystem {
 
     // 3. Optional subtle grounded paint-splatter halo on the floor beneath the eliminated player
     if (input.includeSplatHalo ?? true) {
-      const haloTeamCol = resolveDroppedGearTeamColor(input.color, input.team, this.teamColors);
-      const haloHex = DROPPED_FLAG_TEAM_HEX[haloTeamCol];
-      const floorY = this.probeFloorYThree(input.origin) + 0.022;
-      if (this.elimHalos.length >= 24) {
-        this.elimHalos.shift();
-      }
-      this.elimHalos.push({
-        x: input.origin[0] * Q2_TO_M,
-        y: floorY,
-        z: -input.origin[1] * Q2_TO_M,
-        radiusM: 0.78 + h * 0.24,
-        colorHex: haloHex,
-        phase: h * Math.PI * 2,
-        remainingMs: lifetimeMs,
-        totalMs: lifetimeMs,
-      });
+      this.addHalo(input, h, lifetimeMs, 0.78 + h * 0.24);
     }
 
     // Flush immediately so stats/geometry reflect the new drop even before next syncDrops
     this.uploadGpuBuffers();
     return idPrefix;
+  }
+
+  private addHalo(
+    input: Pick<ElimDropInput, 'origin' | 'team' | 'color'>,
+    seed: number,
+    lifetimeMs: number,
+    radiusM: number,
+    playerId?: string,
+  ): void {
+    const team = resolveDroppedGearTeamColor(input.color, input.team, this.teamColors);
+    if (this.elimHalos.length >= 24) this.elimHalos.shift();
+    this.elimHalos.push({
+      playerId,
+      x: input.origin[0] * Q2_TO_M,
+      y: this.probeFloorYThree(input.origin) + 0.022,
+      z: -input.origin[1] * Q2_TO_M,
+      radiusM,
+      colorHex: DROPPED_FLAG_TEAM_HEX[team],
+      phase: seed * Math.PI * 2,
+      remainingMs: lifetimeMs,
+      totalMs: lifetimeMs,
+    });
   }
 
   private pushLocalDrop(rec: DropRuntimeRecord): void {
@@ -1491,42 +1499,39 @@ export class DroppedGearVfxSystem {
     this.localDrops.push(rec);
   }
 
-  /**
-   * Watches a duck-typed player list (`PlayerSnapshot[]`) and automatically triggers
-   * `spawnLocalElimDrop` whenever a non-spectator player transitions `alive: true -> false`.
-   */
+  /** Only the server spawns equipment. A fresh tag gets a brief paint mark. */
   syncEliminationMarkers(
     players: ReadonlyArray<EliminationPlayerInput> | null | undefined,
-    dtSec = 0,
+    _dtSec = 0,
     teamColors?: TeamColorsMap,
   ): void {
     if (this.disposed) return;
     if (teamColors) this.teamColors = teamColors;
-    if (players && players.length > 0) {
-      for (let i = 0; i < players.length; i++) {
-        const p = players[i];
-        if (!p || p.isSpectator) continue;
-        const prev = this.prevPlayerAlive.get(p.id);
-        this.prevPlayerAlive.set(p.id, p.alive);
-        if (prev === true && !p.alive) {
-          this.spawnLocalElimDrop({
-            playerId: p.id,
-            origin: p.origin,
-            velocity: p.velocity,
-            yaw: p.yaw,
-            team: p.team,
-            color: p.color,
-            marker: p.marker,
-            includeHopper: p.marker !== 'pgp',
-            hopperSubtype: p.hopperMax ? String(p.hopperMax) : '200',
-          });
-        }
+    let changed = false;
+    this.nextAlive.clear();
+    for (let i = 0; players && i < players.length; i++) {
+      const p = players[i];
+      if (!p || p.isSpectator) continue;
+      if (p.alive) {
+        this.nextAlive.add(p.id);
+      } else if (this.prevAlive.has(p.id) && p.eliminatedPose !== 'none' && this.preset !== 'raw') {
+        const seed = hashIdToUnit(p.id);
+        this.addHalo(p, seed, 750, 0.23 + seed * 0.07, p.id);
+        changed = true;
       }
     }
-    if (dtSec > 0 && (this.localDrops.length > 0 || this.elimHalos.length > 0)) {
-      this.stepLocalDropsAndHalos(dtSec);
-      this.uploadGpuBuffers();
+    const previous = this.prevAlive;
+    this.prevAlive = this.nextAlive;
+    this.nextAlive = previous;
+    for (let i = this.elimHalos.length - 1; i >= 0; i--) {
+      const id = this.elimHalos[i].playerId;
+      if (id !== undefined && !players?.some(p => p.id === id && !p.alive && !p.isSpectator)) {
+        this.elimHalos.splice(i, 1);
+        changed = true;
+      }
     }
+    // syncDrops already advances the effects once per frame.
+    if (changed) this.uploadGpuBuffers();
   }
 
   /**
@@ -1885,7 +1890,8 @@ export class DroppedGearVfxSystem {
     }
     this.localDrops.length = 0;
     this.elimHalos.length = 0;
-    this.prevPlayerAlive.clear();
+    this.prevAlive.clear();
+    this.nextAlive.clear();
     this.hideAllDrawCalls();
   }
 

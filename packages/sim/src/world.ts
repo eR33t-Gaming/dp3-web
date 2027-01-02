@@ -204,7 +204,9 @@ const AUTO_DIRECTOR_INTERVAL_TICKS = 256;
 
 const DROPPED_ITEM_SELF_GRACE_MS = 350;
 const DROPPED_ITEM_GRAVITY = 800;
-const SURRENDER_MS = 1500;
+export const SURRENDER_MS = 1500;
+// Briefly show a grounded tag, independent of the respawn and pickup timers.
+const PUBLIC_CTF_GROUNDED_TAG_MS = 375;
 const DROPPED_ITEM_RESTITUTION = 0.35;
 const DROPPED_ITEM_MINS: Vec3 = [-6, -6, -6];
 const DROPPED_ITEM_MAXS: Vec3 = [6, 6, 6];
@@ -5499,7 +5501,12 @@ export class MatchWorld {
   private settleSurrender(p: SimPlayer, solids?: readonly PlatColliderBox[]): void {
     // dynRef stays non-solid. No inputs, interactions, pickup or trigger passes.
     const state = p.pmove;
-    if (p.isSpectator || p.manualSpectate || this.serverTimeMs >= p.surrenderUntilMs ||
+    const taggedAtMs = p.surrenderUntilMs - SURRENDER_MS;
+    // Airborne players can finish their fall. Once down, don't leave an upright
+    // target in the lane for the remainder of the airborne grace period.
+    const settled = state.onGround && this.publicCtfRounds &&
+      this.serverTimeMs - taggedAtMs >= PUBLIC_CTF_GROUNDED_TAG_MS;
+    if (settled || p.isSpectator || p.manualSpectate || this.serverTimeMs >= p.surrenderUntilMs ||
         state.origin[2] < this.map.bounds.mins[2] - 256 ||
         !stepPassivePose(this.collider, state, SIM_DT, PHYSICS_PRESETS[this.settings.physicsPreset], solids)) {
       p.eliminatedPose = 'none';

@@ -207,6 +207,7 @@ import {
   type RemoteInterpBuffer,
   type RemoteInterpPose,
 } from './visuals/remoteInterp.js';
+import { showLiveRemote, surrenderDeadline, syncKillcamVisibility, type RemoteLife } from './visuals/remoteVisibility.js';
 import {
   AtmosphereController,
   isAtmospherePresetId,
@@ -295,12 +296,9 @@ function inferSurfaceForMap(mapName: string): FootstepSurface {
   return 'default';
 }
 
-interface RemoteInterp {
+interface RemoteInterp extends RemoteLife {
   rig: ThirdPersonPlayerRig;
   interp: RemoteInterpBuffer;
-  alive: boolean;
-  isSpectator: boolean;
-  eliminatedPose: EliminatedPose;
   stride: number;
   stepAccum: number;
   team: TeamId;
@@ -3626,6 +3624,7 @@ class Dp3WebApp {
   }
 
   private clearRemoteRigs(): void {
+    this.droppedGear.clear();
     for (const rem of this.remotes.values()) {
       resetRemoteInterpBuffer(rem.interp);
       this.engine.scene.remove(rem.rig.root);
@@ -6386,6 +6385,7 @@ class Dp3WebApp {
       this.fpRig.setNoAir?.(Boolean(mySnap.noAir));
 
       if (this.lastRoundNumber > 0 && snap.roundNumber !== this.lastRoundNumber) {
+        this.droppedGear.clear();
         // Winners move back to spawn without an alive/dead transition.
         for (const rem of this.remotes.values()) {
           resetRemoteInterpBuffer(rem.interp);
@@ -6452,7 +6452,7 @@ class Dp3WebApp {
             }
           }
           if (killerId && killerId !== this.playerId) {
-            this.killcam.triggerKillcam({
+            const started = this.killcam.triggerKillcam({
               killerId,
               victimId: this.playerId ?? undefined,
               killerName,
@@ -6464,6 +6464,7 @@ class Dp3WebApp {
               isPractice: this.practiceActive,
               isReplay: this.isDemoReplaying(),
             });
+            if (started) this.droppedGear.clear();
           }
         }
       }
@@ -6702,6 +6703,7 @@ class Dp3WebApp {
           alive: p.alive,
           isSpectator: isSpec,
           eliminatedPose: elimPose,
+          surrenderDeadlineMs: surrenderDeadline(undefined, p, now),
           stride: 0,
           stepAccum: 0,
           team: p.team,
@@ -6729,6 +6731,7 @@ class Dp3WebApp {
         if (p.alive !== rem.alive) {
           rem.rig.setAlive?.(p.alive);
         }
+        rem.surrenderDeadlineMs = surrenderDeadline(rem, p, now);
         if (elimPose !== rem.eliminatedPose) {
           rem.eliminatedPose = elimPose;
           rem.rig.setEliminatedPose?.(elimPose);
@@ -7348,6 +7351,7 @@ class Dp3WebApp {
             alive: p.alive,
             isSpectator: Boolean(p.isSpectator),
             eliminatedPose: elimPose,
+            surrenderDeadlineMs: 0, // Replay poses follow the recorded timeline.
             stride: 0,
             stepAccum: 0,
             team: p.team,
@@ -7541,14 +7545,11 @@ class Dp3WebApp {
 
     // Position existing 3P rigs directly from the interpolated Killcam snapshot (hiding killer POV rig)
     this.contactShadows.beginFrame();
+    syncKillcamVisibility(this.remotes, snap.players, kcFrame.focusPlayerId);
     for (let i = 0; i < snap.players.length; i++) {
       const p = snap.players[i];
       const rem = this.remotes.get(p.id);
-      if (!rem) continue;
-      const hideRig = p.id === kcFrame.focusPlayerId || Boolean(p.isSpectator);
-      const show = p.alive && !hideRig;
-      rem.rig.root.visible = show;
-      if (!show) continue;
+      if (!rem?.rig.root.visible) continue;
       TMP_Q2[0] = p.origin[0];
       TMP_Q2[1] = p.origin[1];
       TMP_Q2[2] = p.origin[2];
@@ -7573,6 +7574,7 @@ class Dp3WebApp {
 
     this.pushWorldPropContactShadows(snap);
     this.contactShadows.endFrame();
+    this.droppedGear.syncDrops(snap.droppedItems, dtSec);
     this.vfx.updateBalls(snap.projectiles, 0);
     this.vfx.updateParticles(dtSec);
     this.vfx.updateSmokeClouds(snap.smokeClouds, dtSec, this.engine.camera.position);
@@ -8317,10 +8319,7 @@ class Dp3WebApp {
     this.contactShadows.beginFrame();
 
     for (const [remId, rem] of this.remotes.entries()) {
-      const showElimPose = !rem.alive && !rem.isSpectator && rem.eliminatedPose !== 'none';
-      const visible = (rem.alive || showElimPose) && !rem.isSpectator && remId !== hiddenChaseTargetId;
-      rem.rig.root.visible = visible;
-      if (!visible || rem.interp.count === 0) continue;
+      if (!showLiveRemote(rem, nowPerfMs, rem.interp.count === 0 || remId === hiddenChaseTargetId)) continue;
 
       if (!sampleRemoteInterpInto(rem.interp, renderTimeMs, TMP_REMOTE_POSE)) continue;
       const ix = TMP_REMOTE_POSE.x;

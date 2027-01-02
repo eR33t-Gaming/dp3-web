@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildBuiltinSpeedballMap } from '../packages/bsp/src/index.js';
+import { showLiveRemote, surrenderDeadline, type RemoteLife } from '../apps/client/src/visuals/remoteVisibility.js';
 import {
   MatchWorld,
   PHYSICS_PRESETS,
@@ -36,6 +37,29 @@ function tagInFlight(isBot: boolean, mode: 'ctf' | 'elim' = 'ctf') {
 }
 
 describe('Eliminated player follow-through', () => {
+  it('expires a stalled tag without another packet and never extends it on duplicate snapshots', () => {
+    const { world, runner } = tagInFlight(true);
+    const tagged = world.buildSnapshot([], []).players.find(p => p.id === runner.id)!;
+    const life: RemoteLife = {
+      alive: true, isSpectator: false, eliminatedPose: 'none', surrenderDeadlineMs: 0,
+    };
+    const model = { ...life, rig: { root: { visible: true } } };
+    model.surrenderDeadlineMs = surrenderDeadline(model, tagged, 100);
+    model.alive = tagged.alive;
+    model.eliminatedPose = tagged.eliminatedPose!;
+    expect(showLiveRemote(model, 101, false)).toBe(true);
+    model.surrenderDeadlineMs = surrenderDeadline(model, tagged, 1599);
+    expect(showLiveRemote(model, 1600, false)).toBe(false);
+    expect(model.rig.root.visible).toBe(false);
+    model.surrenderDeadlineMs = surrenderDeadline(model, tagged, 1800);
+    expect(showLiveRemote(model, 1801, false)).toBe(false);
+    Object.assign(model, life);
+    expect(showLiveRemote(model, 1802, false)).toBe(true);
+    expect(showLiveRemote(model, 1803, true)).toBe(false);
+    model.isSpectator = true;
+    expect(showLiveRemote(model, 1804, false)).toBe(false);
+  });
+
   it.each([true, false])('lands, stops and clears before the normal respawn (bot = %s)', isBot => {
     const { world, runner } = tagInFlight(isBot);
     const start = [...runner.pmove.origin];

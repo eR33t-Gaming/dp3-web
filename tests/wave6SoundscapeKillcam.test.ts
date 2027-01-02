@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { buildBuiltinSpeedballMap } from '../packages/bsp/src/index.js';
 import { MatchWorld, type WorldSnapshot } from '../packages/sim/src/index.js';
+import { syncKillcamVisibility } from '../apps/client/src/visuals/remoteVisibility.js';
 import { MapRepository, SAFE_WORLD_SOUND_ASSET_RE } from '../apps/server/src/mapRepo.js';
 import {
   AMBIENT_DEFAULT_ONESHOT_MAX_MS,
@@ -527,6 +528,51 @@ describe('Wave 6 Phase 1: KillcamController (apps/client/src/replay/killcamContr
     }
     return out;
   }
+
+  it('uses the recorded roster, hiding substitutes and removing rigs absent from a frame', () => {
+    const kc = new KillcamController({ playbackScale: 1 });
+    const frames = makeSnapStream(11, 100);
+    for (const [index, snap] of frames.entries()) {
+      snap.players.push({ ...snap.players[0], id: index < 6 ? 'former' : 'substitute' });
+      kc.recordFrame(snap, snap.serverTimeMs);
+    }
+    expect(kc.triggerKillcam({
+      killerId: 'killer1', victimId: 'victim1', killerName: 'SnipeKing', killerTeam: 1, marker: 'carbine',
+    })).toBe(true);
+    const models = new Map(['killer1', 'former', 'substitute', 'liveOnly'].map(id =>
+      [id, { rig: { root: { visible: true } } }] as const));
+    function render(dtMs: number) {
+      const frame = kc.step(dtMs);
+      syncKillcamVisibility(models, frame.snapshot!.players, frame.focusPlayerId);
+      return [...models].filter(([, m]) => m.rig.root.visible).map(([id]) => id);
+    }
+    expect(render(540)).toEqual(['former']);
+    expect(render(20)).toEqual(['substitute']);
+    syncKillcamVisibility(models, [], null);
+    expect([...models.values()].some(m => m.rig.root.visible)).toBe(false);
+  });
+
+  it('keeps recorded gear independent of reused network snapshots and later pickups', () => {
+    const kc = new KillcamController();
+    const drops: NonNullable<WorldSnapshot['droppedItems']> = [{
+      id: 7, kind: 'marker', subtype: 'carbine', origin: [5, 6, 7],
+      velocity: [1, 2, 3], yaw: 0, grounded: false, ttlMs: 4000,
+    }];
+    for (const snap of makeSnapStream(280)) {
+      snap.droppedItems = drops;
+      kc.recordFrame(snap, snap.serverTimeMs);
+    }
+    drops[0].origin[0] = 900;
+    drops[0].velocity[2] = 0;
+    drops[0].ttlMs = 0;
+    drops.length = 0;
+    expect(kc.triggerKillcam({
+      killerId: 'killer1', victimId: 'victim1', killerName: 'SnipeKing', killerTeam: 1, marker: 'carbine',
+    })).toBe(true);
+    expect(kc.step(16).snapshot?.droppedItems).toMatchObject([{
+      id: 7, origin: [5, 6, 7], velocity: [1, 2, 3], ttlMs: 4000,
+    }]);
+  });
 
   it('caps rolling 3.5s ring <=256 frames, plays 3.0s @ 0.85x with killer POV & shortest-arc yaw interp, and handles skip/respawn/guards', () => {
     expect(DEFAULT_BUFFER_MS).toBe(3500);

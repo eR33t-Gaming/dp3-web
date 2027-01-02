@@ -5,13 +5,15 @@ import { GameRoom } from '../apps/server/src/roomManager.js';
 import {
   MatchWorld,
   PUBLIC_CTF,
+  SIM_TICK_RATE,
   buildPublicRoomSettings,
   buildScrimRoomSettings,
   type SimPlayer,
 } from '../packages/sim/src/index.js';
 
-function field(options: { teams?: 2 | 4; double?: boolean; limit?: number } = {}) {
+function field(options: { teams?: 2 | 4; double?: boolean; limit?: number; name?: string } = {}) {
   const map = buildBuiltinSpeedballMap();
+  if (options.name) map.name = options.name;
   map.activeTeamCount = options.teams ?? 2;
   if (options.double) map.flags.push({ id: 'high', team: 2, origin: [1080, 160, 96] });
   const settings = buildPublicRoomSettings('ctf', { scoreLimit: options.limit });
@@ -42,6 +44,56 @@ function nextRound(world: MatchWorld) {
 }
 
 describe('Public CTF rounds', () => {
+  it.each([true, false])('clears grounded tags but keeps real gear usable for 25 seconds (bot = %s)', isBot => {
+    const world = field({ name: 'airtime' });
+    world.updateSettings({ ruleset: 'q2_un_nerfed', lagCompMode: 'off' });
+    const shooter = join(world, 1, false);
+    const target = join(world, 2, isBot);
+    const teammate = join(world, 2);
+    teammate.pmove.origin = [520, -260, 24.05];
+    shooter.pmove.origin = [-420, 260, 24.05];
+    target.pmove.origin = [-220, 260, 24.05];
+    world.switchMarker(target, 'autococker');
+    target.barrel = 'steel';
+    target.hopperMax = 200;
+    world.switchMarker(shooter, 'carbine');
+    shooter.barrel = 'steel';
+    const packet = { seq: 1, dtMs: 16, forward: 0, right: 0, yaw: 0, pitch: 0, jump: false, crouch: false };
+    world.applyHumanInput(shooter.id, { ...packet, fire: true });
+    for (let t = 0; t < 20 && target.alive; t++) world.step();
+    world.applyHumanInput(shooter.id, { ...packet, seq: 2, fire: false });
+    expect(target.alive).toBe(false);
+    expect(target.eliminatedPose).toBe('hands_up');
+    expect(target.respawnAtMs - world.serverTimeMs).toBe(30_000);
+    const items = () => world.buildSnapshot([], []).droppedItems!;
+    expect(items().map(d => d.kind).sort()).toEqual(['barrel', 'co2', 'hopper', 'marker']);
+    expect(items().every(d => d.ttlMs === 25_000)).toBe(true);
+    const expiresAtMs = world.serverTimeMs + 25_000;
+    for (let t = 0; t < 23; t++) world.step();
+    expect(target.eliminatedPose).toBe('hands_up');
+    world.step();
+    expect(target.eliminatedPose).toBe('none');
+    expect(target.dynRef.alive).toBe(false);
+    // Collect one real item on the last playable tick. The others expire one tick later.
+    for (let t = 24; t < 25 * SIM_TICK_RATE - 2; t++) world.step();
+    const barrel = items().find(d => d.kind === 'barrel')!;
+    teammate.barrel = 'none';
+    teammate.pmove.origin = [barrel.origin[0], barrel.origin[1], 24.05];
+    world.step();
+    expect(teammate.barrel).toBe('steel');
+    expect(items().some(d => d.id === barrel.id)).toBe(false);
+    expect(items().length).toBeGreaterThan(0);
+    expect(items().every(d => d.ttlMs === expiresAtMs - world.serverTimeMs)).toBe(true);
+    world.step();
+    expect(world.serverTimeMs).toBe(expiresAtMs);
+    expect(items()).toHaveLength(0);
+    expect(target.alive).toBe(false);
+    expect(target.respawnAtMs - world.serverTimeMs).toBe(5000);
+    expect(shooter.kills).toBe(1);
+    expect(world.dropItem(shooter.id, 'barrel')).toBe(true);
+    expect(items()[0]).toMatchObject({ kind: 'barrel', ttlMs: 25_000 });
+  });
+
   it('resolves the last marker hit as a wipe and preserves individual stats across the reset', () => {
     const world = field();
     world.updateSettings({ ruleset: 'q2_un_nerfed' });
