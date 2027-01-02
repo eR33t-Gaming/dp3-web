@@ -18,6 +18,7 @@ export type BlitzOpenMode = (typeof BLITZ_OPEN_MODES)[number];
 
 export const REMASTER_FLAG_KEYS = [
   'blitzOpen',
+  'castleOpen',
   'airtimeOpen',
   'castle1Open',
   'propaint2Open',
@@ -32,6 +33,8 @@ export const REMASTER_FLAG_VALUES = [
   'day',
   'dusk',
   'night',
+  'overcast',
+  'golden',
   'stock',
   'on',
   'off',

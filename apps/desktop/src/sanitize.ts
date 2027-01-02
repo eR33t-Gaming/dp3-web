@@ -15,8 +15,8 @@ import {
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WHITESPACE_RE = /\s/;
-const SHELL_META_RE = /["'`$&|;<>()]/;
-const URL_FORBIDDEN_CHARS_RE = /["'`$|;<>()]/;
+const SHELL_META_RE = /["'`$&|;<>()^]/;
+const URL_FORBIDDEN_CHARS_RE = /["'`$|;<>()^]/;
 const SAFE_MAP_OR_ROOM_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const SCRIM_SLUG_RE = /^[a-z0-9-]{2,32}$/;
 const SAFE_SHORTCUT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
@@ -414,8 +414,8 @@ export function sanitizeWindowsPath(rawPath: string, label = 'Path'): string {
     throw new DesktopValidationError(`${label} contains forbidden control characters.`);
   }
   // Allow parentheses (e.g. "C:\Program Files (x86)\Paintball2\pball") in Windows paths,
-  // while strictly blocking quotes, backticks, $, pipes, semicolons, &, redirections, and percent expansions.
-  if (/["'`$&|;<>%]/.test(trimmed)) {
+  // while strictly blocking quotes, backticks, $, pipes, semicolons, &, redirections, percent expansions, and cmd.exe ^ escapes.
+  if (/["'`$&|;<>%^]/.test(trimmed)) {
     throw new DesktopValidationError(`${label} contains forbidden shell metacharacters.`);
   }
   if (trimmed.startsWith('-')) {
@@ -455,7 +455,7 @@ export function assertSafeBrowserArg(arg: string): string {
     }
     return arg;
   }
-  if (/["'`$&|;<>]/.test(arg)) {
+  if (/["'`$&|;<>^]/.test(arg)) {
     throw new DesktopValidationError(`Browser argument contains forbidden shell metacharacters: "${arg}".`);
   }
   return arg;

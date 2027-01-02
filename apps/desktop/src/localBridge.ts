@@ -335,7 +335,7 @@ export async function startLocalGameStack(
       ...process.env,
       ...plan.env,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: 'ignore',
     shell: false,
     windowsHide: true,
   });
@@ -373,7 +373,7 @@ export async function startLocalGameStack(
           ...process.env,
           DP3_SERVER_URL: `http://${plan.serverHost}:${plan.serverPort}`,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: 'ignore',
         shell: false,
         windowsHide: true,
       },

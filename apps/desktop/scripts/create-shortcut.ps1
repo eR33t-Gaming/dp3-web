@@ -23,7 +23,7 @@ function Assert-SafeParam([string]$Value, [string]$Label) {
   if ($Value -match '[\x00-\x1f\x7f]') {
     throw "$Label contains forbidden control characters."
   }
-  if ($Value -match '["''`$;&|<>]') {
+  if ($Value -match '["''`$;&|<>%^]') {
     throw "$Label contains forbidden shell metacharacters."
   }
 }
