@@ -45,6 +45,13 @@ export class MatchMedals {
   private sequence = 0;
   private recent: MedalEvent[] = [];
 
+  constructor(private readonly onEventsChanged?: () => void) {}
+
+  private publish(events: MedalEvent[]): void {
+    this.recent = events;
+    this.onEventsChanged?.();
+  }
+
   // No per-frame allocations when idle. A medal is retained for two seconds
   // from when it was announced, independent of when the last ball landed.
   events(now: number, interrupted = false): MedalEvent[] {
@@ -54,13 +61,13 @@ export class MatchMedals {
       }
     }
     if (this.recent.length && now - this.recent[0].timestampMs > 2_000) {
-      this.recent = this.recent.filter(e => now - e.timestampMs <= 2_000);
+      this.publish(this.recent.filter(e => now - e.timestampMs <= 2_000));
     }
     return this.recent;
   }
 
   resetMatch(): void {
-    this.recent = [];
+    if (this.recent.length) this.publish([]);
     this.lives = new WeakMap();
     this.pending.clear();
   }
@@ -80,7 +87,7 @@ export class MatchMedals {
     extra?: Pick<MedalEvent, 'chain' | 'weapon' | 'stopped' | 'earnedAtMs'>): void {
     if (!awards.length || p.isSpectator || p.manualSpectate) return;
     const play = { id: ++this.sequence, playerId: p.id, team: p.team, timestampMs: now, awards, ...extra };
-    this.recent = [...this.recent.slice(-15), play];
+    this.publish([...this.recent.slice(-15), play]);
   }
 
   // Only the highest tier enters the case. A repeated victim neither counts

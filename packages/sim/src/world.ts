@@ -969,7 +969,9 @@ export class MatchWorld {
   private spawnCounters: Record<TeamId, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
   private recentSplats: SplatEvent[] = [];
   private recentKills: KillFeedEvent[] = [];
-  private readonly medals = new MatchMedals();
+  // Binary clients receive medals in metadata. A chain may settle or expire
+  // without another tag or any other change to the room.
+  private readonly medals = new MatchMedals(() => { this.metaVersion++; });
   private recentAnnouncements: AnnouncementEvent[] = [];
 
   // Classic DP2 Wave 6 Mode runtime state (KOTH / Siege / Pong)
