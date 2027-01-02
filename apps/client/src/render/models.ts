@@ -489,7 +489,20 @@ function buildSculptedGloveAssembly(
   velcroTrim.position.set(s * 0.004, -0.004, 0.048);
   group.add(velcroTrim);
 
-  const forearmGeom = new THREE.CylinderGeometry(0.052, 0.031, 0.56, 14);
+  // The padded cuff tapers into the glove, following the sleeve angle.
+  for (const [d, r, w, mat] of [
+    [0.098, 0.037, 0.062, gloveMat],
+    [0.081, 0.038, 0.007, armorMat],
+    [0.118, 0.04, 0.012, armorMat],
+    [0.141, 0.041, 0.022, gloveMat],
+  ] as const) {
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(r + 0.001, r, w, 14), mat);
+    band.rotation.set(Math.PI / 2 + 0.18, s * 0.08, 0);
+    band.position.set(s * d * 0.08, 0.006 - 0.18 * d, d);
+    group.add(band);
+  }
+
+  const forearmGeom = new THREE.CylinderGeometry(0.065, 0.034, 0.56, 14);
   const fUv = forearmGeom.getAttribute('uv');
   if (fUv) {
     for (let i = 0; i < fUv.count; i++) {
@@ -501,6 +514,19 @@ function buildSculptedGloveAssembly(
   forearm.rotation.set(Math.PI / 2 + 0.18, s * 0.08, 0);
   forearm.position.set(s * 0.026, -0.054, 0.335);
   group.add(forearm);
+  // Low dorsal protector over the flex cuff. Keep the exposed side of the
+  // sleeve for team identification, with raised ribs over the wrist.
+  const shield = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 7), palmMat);
+  shield.scale.set(0.031, 0.014, 0.072);
+  shield.position.set(s * 0.018, 0.015, 0.169);
+  shield.rotation.set(0.13, s * 0.08, -s * 0.15);
+  group.add(shield);
+  for (let i = 0; i < 3; i++) {
+    const rib = new THREE.Mesh(new THREE.CapsuleGeometry(0.0028, 0.029, 2, 6), armorMat);
+    rib.position.set(s * 0.017, 0.031 - 0.002 * i, 0.141 + 0.014 * i);
+    rib.rotation.set(0, s * 0.42, Math.PI / 2 - s * 0.15);
+    group.add(rib);
+  }
 
   mergeStaticMeshesByMaterial(group, triggerFinger ? new Set<THREE.Object3D>([triggerFinger]) : undefined);
 
@@ -712,7 +738,6 @@ export function createFirstPersonMarkerRig(
 
   // --- First-Person Sculpted Paintball Glove & Athletic Jersey Cuff Materials (3-material lean batch!) ---
   const applyFpKit = (kit: TeamKitTextures) => {
-    fpGloveMat.map = kit.gloves;
     fpGloveMat.normalMap = kit.glovesNormal;
     fpGloveMat.needsUpdate = true;
     fpSleeveMat.map = kit.jersey;
@@ -724,8 +749,7 @@ export function createFirstPersonMarkerRig(
   });
 
   const fpGloveMat = new THREE.MeshStandardMaterial({
-    color: 0xbcc6d4,
-    map: initKit.gloves,
+    color: 0x384554,
     normalMap: initKit.glovesNormal,
     normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: 0.64,
@@ -738,7 +762,7 @@ export function createFirstPersonMarkerRig(
     metalness: 0.1,
   });
   const fpSleeveMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: 0x99a4b5,
     map: initKit.jersey,
     normalMap: initKit.jerseyNormal,
     normalScale: new THREE.Vector2(0.75, 0.75),

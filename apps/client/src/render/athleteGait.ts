@@ -10,9 +10,17 @@ export class AthleteGait {
   direction = 1;
   step = 0;
   hips = 0;
+  flight = 0;
+  compression = 0;
+  private impact = 0;
+  private contactTime = 1;
+  private aloft = false;
 
   reset(): void {
-    this.forward = this.side = this.up = this.speed = this.step = this.hips = 0;
+    this.forward = this.side = this.up = this.speed = this.step = this.hips = this.flight = 0;
+    this.compression = this.impact = 0;
+    this.contactTime = 1;
+    this.aloft = false;
     this.moving = false;
     this.direction = 1;
   }
@@ -23,7 +31,18 @@ export class AthleteGait {
     const weight = 1 - Math.exp(-dt * 18);
     this.forward += (-vx * sin - vz * cos - this.forward) * weight;
     this.side += (vx * cos - vz * sin - this.side) * weight;
+    if (grounded && this.aloft) {
+      this.contactTime = 0;
+      this.impact = Math.min(1, Math.max(0, (-this.up - 1.45) / 6.2));
+    }
+    this.aloft = !grounded;
+    this.contactTime = grounded ? Math.min(1, this.contactTime + dt / 0.145) : 1;
+    const t = this.contactTime;
+    this.compression = this.impact * 6.75 * t * (1 - t) * (1 - t);
     this.up += (vy - this.up) * weight;
+    // Sample the ascent, hang and reach poses by vertical velocity. A long
+    // ramp launch must not play the grounded recovery halfway through the arc.
+    if (!grounded) this.flight = Math.max(0, Math.min(1.95, 0.73 - this.up * 0.122));
     this.speed = Math.hypot(this.forward, this.side);
     // Separate start/stop and reverse thresholds avoid repeated restarts at a
     // bunker lip, or a 180-degree leg flip when strafing across the aim vector.

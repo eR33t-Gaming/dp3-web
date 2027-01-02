@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu';
+import { fitAthleteKit } from './athleteKit.js';
 import type { CharAtlasTileRect } from './md3Loader.js';
 
 export const IQM_MAGIC = 'INTERQUAKEMODEL';
@@ -2145,7 +2146,7 @@ export function loadPlayerIqm(url = DEFAULT_PLAYER_IQM_URL): Promise<LoadedPlaye
         groundFeet: true,
         flipUvY: true,
       });
-      const geometry = buildIqmBufferGeometry(model);
+      const geometry = fitAthleteKit(buildIqmBufferGeometry(model), model);
       const loaded: LoadedPlayerIqm = { url, model, geometry };
       playerIqmResolvedCache.set(url, loaded);
       return loaded;
@@ -2167,7 +2168,7 @@ export function registerLoadedPlayerIqm(
   url = DEFAULT_PLAYER_IQM_URL,
   atlasParts?: Partial<Record<Exclude<IqmKitPart, 'face'>, CharAtlasTileRect>>,
 ): LoadedPlayerIqm {
-  const geometry = buildIqmBufferGeometry(model, atlasParts);
+  const geometry = fitAthleteKit(buildIqmBufferGeometry(model, atlasParts), model);
   const loaded: LoadedPlayerIqm = { url, model, geometry };
   playerIqmResolvedCache.set(url, loaded);
   playerIqmPromiseCache.set(url, Promise.resolve(loaded));

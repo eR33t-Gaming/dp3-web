@@ -288,6 +288,7 @@ export class Dp3WebGpuEngine {
 
   private postProcessing: PostProcessing | null = null;
   private cachedBloomPP: PostProcessing | null = null;
+  private ultraHands?: ReturnType<typeof pass>;
   private cachedBloomPass: ReturnType<typeof pass> | null = null;
   private cachedGtaoPP: PostProcessing | null = null;
   private cachedGtaoPass: ReturnType<typeof pass> | null = null;
@@ -1109,6 +1110,13 @@ export class Dp3WebGpuEngine {
 
     try {
       const pp = new PostProcessing(this.renderer);
+      // PostProcessing writes straight to the display. A normal render after
+      // that would resolve Three's stale conversion buffer over the live map.
+      // Keep the 62° hands on their own depth buffer and blend their linear,
+      // premultiplied pixels after world AO/bloom, before the one output grade.
+      const handPass = (this.ultraHands ??= pass(this.viewmodelScene, this.viewmodelCamera, { samples: 0 }));
+      const hands = handPass.getTextureNode('output');
+      const field = hands.a.oneMinus();
       if (withGtao) {
         // Single-sampled depth pass (`samples: 0`) ensures `texture_depth_2d` (not multisampled)
         // so depth-reconstructed GTAO + optional compute froxels compile with 0 MRT mismatch!
@@ -1128,7 +1136,7 @@ export class Dp3WebGpuEngine {
         // Fused AgX-Punchy + ASC CDL + chroma-protected vibrance + sRGB OETF (0 extra RTs!)
         attachUltraColorGradeToPostProcessing(
           pp,
-          litHdr.add(bloomPass),
+          litHdr.add(bloomPass).mul(field).add(hands),
           GLOBAL_COLOR_GRADE_UNIFORMS,
         );
         this.cachedGtaoPP = pp;
@@ -1141,7 +1149,7 @@ export class Dp3WebGpuEngine {
         // Fused AgX-Punchy + ASC CDL + chroma-protected vibrance + sRGB OETF (0 extra RTs!)
         attachUltraColorGradeToPostProcessing(
           pp,
-          sceneColor.add(bloomPass),
+          sceneColor.add(bloomPass).mul(field).add(hands),
           GLOBAL_COLOR_GRADE_UNIFORMS,
         );
         this.cachedBloomPP = pp;
@@ -2101,6 +2109,7 @@ export class Dp3WebGpuEngine {
       this.lastWorldEntNowMs = 0;
     }
 
+    let handsComposited = false;
     if (this.preset === 'ultra' && !this.ultraPrewarming) {
       if ((this.ultraScanFrame++ & 15) === 0) {
         this.scanUltraSceneHooks();
@@ -2140,7 +2149,17 @@ export class Dp3WebGpuEngine {
       }
 
       if (this.postProcessing) {
-        this.postProcessing.render();
+        handsComposited = true;
+        if (this.viewmodelRoot?.visible) this.syncViewmodelOverlayLights();
+        // The world has its own sky. Clear the otherwise empty hands pass
+        // transparently, including the first frame after hiding the marker.
+        const alpha = this.renderer.getClearAlpha();
+        this.renderer.setClearAlpha(0);
+        try {
+          this.postProcessing.render();
+        } finally {
+          this.renderer.setClearAlpha(alpha);
+        }
       } else {
         this.renderer.render(this.scene, this.camera);
       }
@@ -2152,7 +2171,7 @@ export class Dp3WebGpuEngine {
     let drawCalls = this.renderer.info?.render?.drawCalls ?? 0;
 
     // 62° No-Clip Viewmodel Overlay Pass (depth-clear only; zero wall clipping at any world FOV!)
-    if (this.viewmodelRoot && this.viewmodelRoot.visible) {
+    if (!handsComposited && this.viewmodelRoot?.visible) {
       this.syncViewmodelOverlayLights();
       const prevAutoClear = this.renderer.autoClear;
       this.renderer.autoClear = false;

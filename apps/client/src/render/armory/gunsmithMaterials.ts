@@ -425,7 +425,10 @@ export function createGunsmithMaterialPalette(
     const splat = evalPaintSplatMask();
     const wetSheen = rim.mul(float(1.0).sub(uPaintCure)).mul(0.24);
     const metalGlint = mix(uPearlTint, vec3(1.0, 0.92, 0.68), uModeGold).mul(edgeWear);
-    return mix(metalGlint, uPaintColor.mul(wetSheen), splat);
+    // The overlay does not always inherit a map reflection probe. Keep
+    // the anodized base and long machined facets legible under stadium lights.
+    const fill = uPrimaryColor.mul(float(0.094).add(nView.y.mul(0.045)));
+    return mix(metalGlint.add(fill), uPaintColor.mul(wetSheen), splat);
   })();
 
   // --- 2. Secondary Milled Anodized Accent Material ---
@@ -489,6 +492,16 @@ export function createGunsmithMaterialPalette(
     const chrome = vec3(0.91, 0.94, 0.98).mul(float(1.0).add(lathe));
     const splat = evalPaintSplatMask();
     return mix(chrome, uPaintColor, splat.mul(0.92));
+  })();
+
+  chromeMachinedMat.emissiveNode = Fn(() => {
+    const n = normalize(normalView);
+    const v = normalize(positionViewDirection);
+    const reflection = n.mul(dot(n, v).mul(2)).sub(v);
+    const line = pow(max(float(0), float(1).sub(abs(reflection.y.sub(0.26)).mul(2.6))), float(3));
+    const sky = smoothstep(float(-0.13), float(0.39), reflection.y);
+    const blueSteel = mix(vec3(0.023, 0.031, 0.046), vec3(0.18, 0.255, 0.35), sky);
+    return blueSteel.add(vec3(0.5, 0.62, 0.7).mul(line)).mul(float(1).sub(evalPaintSplatMask()));
   })();
 
   chromeMachinedMat.roughnessNode = Fn(() => {
@@ -696,7 +709,7 @@ export function createGunsmithMaterialPalette(
         uSecondaryColor.value.setHex(factory.secondaryHex);
         uAccentColor.value.setHex(factory.accentHex);
         uPearlTint.value.setHex(factory.accentHex).lerp(tmpWhite, 0.35);
-        uMetalness.value = factory.metalness;
+        uMetalness.value = factory.metalness * 0.92;
         uRoughness.value = factory.roughness;
         uClearcoat.value = factory.clearcoat;
         uPearlStrength.value = 0.22;

@@ -64,6 +64,7 @@ import {
   updateIqmGeometryAtlasRects,
 } from './iqmLoader.js';
 import { TEAM_HEX } from './paintVfx.js';
+import { AthleteStance } from './athleteStance.js';
 import { AthleteGait } from './athleteGait.js';
 
 export type RigTeamColor = TeamColor | 'neutral';
@@ -1798,11 +1799,16 @@ export function createIqmAthleteMaterial(opts: {
   const vIqmRestPos = varying(attribute('position', 'vec3'), 'vIqmRestPos');
   const isLens = aPartParams.x;
   const isFace = aPartParams.y;
-  const minTeamTint = aPartParams.z;
+  const isSolid = clamp(aPartParams.z.negate(), float(0), float(1));
+  const minTeamTint = max(float(0), aPartParams.z);
+  // Fabric zones keep bright jersey panels while separating the soft armour
+  // from the boots and lower face even with the placeholder atlas.
+  const guard = smoothstep(float(0.35), float(0.375), aPartParams.w);
+  const shoe = float(1).sub(smoothstep(float(0.125), float(0.14), aPartParams.w));
   const rimWeight = aPartParams.w;
 
   const baseUv = uv();
-  const atlasUv = baseUv.mul(aPartRect.zw).add(aPartRect.xy);
+  const atlasUv = mix(baseUv.mul(aPartRect.zw).add(aPartRect.xy), baseUv, isSolid);
 
   const albedoNode = texture(opts.atlas?.albedoTex ?? PLACEHOLDER_IQM_ALBEDO, atlasUv);
   const maskRoughNode = texture(opts.atlas?.maskRoughTex ?? PLACEHOLDER_IQM_MASK_ROUGH, atlasUv);
@@ -1812,9 +1818,14 @@ export function createIqmAthleteMaterial(opts: {
 
   // Branchless tangent normal blend across 6 atlas kit parts + default_face
   mat.normalNode = normalMap(
-    mix(normalTexNode.rgb, faceNormalNode.rgb, isFace),
+    mix(mix(normalTexNode.rgb, faceNormalNode.rgb, isFace), vec3(0.5, 0.5, 1.0), max(isSolid, isLens)),
     vec2(0.75, 0.75),
   );
+
+  // The webbing follows the existing skin weights of the shirt and trousers.
+  const waist = abs(vIqmRestPos.y.sub(0.97));
+  const webbing = float(1).sub(smoothstep(float(0.042), float(0.048), waist))
+    .mul(float(1).sub(isSolid));
 
   // 8-slot rest-pose organic wet-to-dry paint-splat evaluator (ZERO branching, WebGPU + WebGL2 identical!)
   const { colorCov: hitEval, wetness: hitWet } = buildOrganicPaintHitNodes(vIqmRestPos, hits);
@@ -1826,7 +1837,15 @@ export function createIqmAthleteMaterial(opts: {
     const tintedKit = baseRgb.mul(uTeamColor).mul(tintBoost);
     // Even before atlas resolves (`uAtlasMode = 0`), keep crisp team silhouette via placeholder mask
     const maskBlend = mix(effMask.mul(0.75), effMask, uAtlasMode);
-    const kitRgb = mix(baseRgb, tintedKit, maskBlend);
+    const softGoods = mix(baseRgb, tintedKit, maskBlend);
+    const chinGuard = guard.mul(float(1).sub(smoothstep(float(1.55), float(1.591), vIqmRestPos.y)));
+    const graphite = vec3(0.028, 0.039, 0.055).add(baseRgb.mul(vec3(0.12, 0.15, 0.22)));
+    const seam = smoothstep(float(0.027), float(0.031), waist)
+      .mul(float(1).sub(smoothstep(float(0.033), float(0.036), waist)));
+    const band = mix(vec3(0.014,0.023,0.038), vec3(0.103,0.133,0.17), seam);
+    const softKit = mix(mix(softGoods, graphite, max(chinGuard.mul(0.985), shoe.mul(0.89))), band, webbing);
+    const solid = mix(aPartRect.xyz, uTeamColor.mul(0.94), aPartRect.w);
+    const kitRgb = mix(mix(softKit, solid, isSolid), vec3(0.008, 0.021, 0.035), isLens);
     const bodyRgb = mix(kitRgb, faceAlbedoNode.rgb, isFace);
     const paintPigment = hitEval.xyz.mul(mix(float(1.02), float(1.16), hitWet));
     return mix(bodyRgb, paintPigment, hitEval.w);
@@ -1835,14 +1854,14 @@ export function createIqmAthleteMaterial(opts: {
   mat.roughnessNode = Fn(() => {
     const atlasRough = mix(float(0.66), clamp(maskRoughNode.g, float(0.07), float(0.94)), uAtlasMode);
     const kitOrLens = mix(atlasRough, float(0.08), isLens);
-    const bodyRough = mix(kitOrLens, uFaceRoughness, isFace);
+    const bodyRough = mix(mix(kitOrLens, uFaceRoughness, isFace), float(0.55), isSolid);
     return mix(bodyRough, mix(float(0.5), float(0.08), hitWet), hitEval.w);
   })();
 
   mat.metalnessNode = Fn(() => {
     const atlasMetal = mix(float(0.06), maskRoughNode.b, uAtlasMode);
     const kitOrLens = mix(atlasMetal, max(float(0.72), maskRoughNode.b), isLens);
-    return mix(kitOrLens, uFaceMetalness, isFace);
+    return mix(mix(kitOrLens, uFaceMetalness, isFace), float(0.095), isSolid);
   })();
 
   mat.clearcoatNode = Fn(() => {
@@ -1873,7 +1892,21 @@ export function createIqmAthleteMaterial(opts: {
     const wetGlint = pow(fresnelBase, float(4.0)).mul(hitWet).mul(0.28);
     const rimGlow = uTeamColor.mul(ambientFloor.add(baseRim).add(silhouetteRim)).mul(nonFace);
     const paintEm = hitEval.xyz.mul(mix(float(0.08), float(0.22), hitWet)).add(vec3(wetGlint, wetGlint, wetGlint));
-    return mix(rimGlow, paintEm, hitEval.w);
+    // A curved coated lens. Shift the reflection with view angle so it
+    // travels over the surface on a cut or when the player looks up.
+    const across = baseUv.x.sub(0.5);
+    const band = baseUv.y.add(across.mul(across).mul(0.53)).add(viewNorm.y.mul(0.32))
+      .add(viewDir.y.mul(0.21)).sub(0.537);
+    const horizon = smoothstep(float(-0.02), float(0.106), band);
+    const stripe = pow(max(float(0), float(1).sub(abs(band).mul(26))), float(2));
+    const glint = pow(max(float(0), float(1).sub(abs(viewNorm.x.add(0.33)).mul(1.45))), float(4));
+    const smoke = mix(vec3(0.003, 0.007, 0.018), vec3(0.037, 0.123, 0.209), horizon)
+      .add(vec3(0.28, 0.53, 0.69).mul(stripe).mul(glint.add(0.32)))
+      .add(vec3(0.32, 0.61, 0.73).mul(glint).mul(horizon))
+      .add(vec3(0.08, 0.19, 0.21).mul(baseRim))
+      .add(vec3(0.035, 0.085, 0.145).mul(pow(abs(viewNorm.x), float(4))));
+    const cloth = rimGlow.mul(float(1).sub(max(max(guard, shoe), max(webbing, isSolid)).mul(0.74)));
+    return mix(mix(cloth, smoke, isLens), paintEm, hitEval.w);
   })();
 
   const applyAtlas = (atlas: SharedAthleteAtlas) => {
@@ -2192,16 +2225,6 @@ const TMP_SHOULDER_R = new THREE.Vector3(0.245, 0.445, -0.005);
 const TMP_GUN_QUAT = new THREE.Quaternion();
 const TMP_GUN_EULER = new THREE.Euler(0, 0, 0, 'YXZ');
 const IDENTITY_MAT4 = new THREE.Matrix4();
-// Verified `bip01 r hand` -> marker grip orientation (col0=-Y_h right, col1=+Z_h up, col2=-X_h back -> barrel along +X_h = -Z, det=+1!)
-const IQM_HAND_TO_MARKER_QUAT = new THREE.Quaternion().setFromRotationMatrix(
-  new THREE.Matrix4().set(
-    0, 0, -1, 0,
-    -1, 0, 0, 0,
-    0, 1, 0, 0,
-    0, 0, 0, 1,
-  ),
-);
-
 // Scratch vectors for paint-hit inverse-skinning & limb-local attachment (zero allocations!)
 const TMP_HIT_IQM_POS = new THREE.Vector3();
 const TMP_HIT_REST_POS = new THREE.Vector3();
@@ -2481,6 +2504,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
   let iqmSkeleton: IqmSkeletonInstance | null = null;
   let iqmMesh: THREE.SkinnedMesh | null = null;
   let iqmSurface: IqmAthleteMaterialHandle | null = null;
+  let stance: AthleteStance | null = null;
   let iqmMarkerMount: THREE.Group | null = null;
   let iqmFlagAnchor: THREE.Group | null = null;
 
@@ -2821,8 +2845,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     // Mount real third-person MD3 marker cleanly inside `bip01 r hand`
     iqmMarkerMount = new THREE.Group();
     iqmMarkerMount.name = 'dp3_iqm_rhand_marker';
-    iqmMarkerMount.quaternion.copy(IQM_HAND_TO_MARKER_QUAT);
-    iqmMarkerMount.position.set(0.055, -0.015, 0.025);
+    stance = new AthleteStance(loaded.model, iqmMarkerMount);
     if (iqmSkeleton.rightHandBone) {
       iqmSkeleton.rightHandBone.add(iqmMarkerMount);
     } else {
@@ -2842,6 +2865,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
     // Evaluate initial skeletal frame immediately so there is zero bind-pose flash
     sampleIqmClipFrame(curClip, curClipTime, loaded.model.numFrames, sampleCur);
     applyIqmBlendedPoseToBones(loaded.model, sampleCur, null, 0, iqmSkeleton.bones);
+    stance.apply(iqmSkeleton.bones, currentMarker, 0, 0, 0, airBlend, duckBlend, surrenderBlend);
 
     // Re-project any paint hits already stamped on the procedural fallback onto rigid IQM rest-pose space!
     if (activeHitCount > 0) {
@@ -3399,7 +3423,7 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
           : Math.abs(gait.up) > 1.35
             ? 1
             : 0;
-      airBlend += (wantAir - airBlend) * Math.min(1, dt * 12);
+      airBlend += (wantAir - airBlend) * (1 - Math.exp(-dt * 32));
       surrenderBlend += ((wantHandsUp > 0 || wantKneel > 0 ? 1 : 0) - surrenderBlend) * Math.min(1, dt * 10);
       kneelBlend += (wantKneel - kneelBlend) * Math.min(1, dt * 10);
       recoilKick = Math.max(0, recoilKick - dt * 9.5);
@@ -3440,12 +3464,13 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
         curClipTime = curClip === 'run' || curClip === 'crouch_walk'
           ? gait.step * IQM_PLAYER_CLIPS[curClip].numFrames / IQM_PLAYER_CLIPS[curClip].fps
-          : curClipTime + dt;
+          : curClip === 'jump' ? gait.flight / IQM_PLAYER_CLIPS.jump.fps : curClipTime + dt;
         if (clipCrossfade < 1.0) {
           prevClipTime = prevClip === 'run' || prevClip === 'crouch_walk'
             ? gait.step * IQM_PLAYER_CLIPS[prevClip].numFrames / IQM_PLAYER_CLIPS[prevClip].fps
-            : prevClipTime + dt;
-          clipCrossfade = Math.min(1.0, clipCrossfade + dt * 9.0);
+            : prevClip === 'jump' ? prevClipTime : prevClipTime + dt;
+          const crossJump = curClip === 'jump' || prevClip === 'jump';
+          clipCrossfade = Math.min(1.0, clipCrossfade + dt * (crossJump ? 14 : 9));
         }
 
         const totalFrames = iqmLoaded.model.numFrames;
@@ -3457,11 +3482,11 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
 
         boneOverlay.aimPitchRad = isEliminated ? 0 : clampedPitch;
         boneOverlay.travelYawRad = isEliminated ? 0 : gait.hips;
-        boneOverlay.recoilKick = isEliminated ? 0 : recoilKick;
+        boneOverlay.recoilKick = isEliminated ? 0 : recoilKick * 0.28;
         boneOverlay.surrenderBlend = effectiveElim === 'hands_up' ? surrenderBlend : 0;
         boneOverlay.kneelBlend = kneelBlend;
         boneOverlay.pelvisRollRad =
-          -strafeRatio * 0.06 * Math.min(1, moveNorm) +
+          -strafeRatio * 0.14 * Math.min(1, moveNorm) +
           slideBlend * (strafeRatio >= 0 ? -0.22 : 0.22);
 
         applyIqmBlendedPoseToBones(
@@ -3472,6 +3497,9 @@ export function createCharacterRig(initialColor: RigTeamColor): ThirdPersonPlaye
           iqmSkeleton.bones,
           boneOverlay,
         );
+
+        stance?.apply(iqmSkeleton.bones, currentMarker, clampedPitch, boneOverlay.pelvisRollRad,
+          recoilKick, airBlend, duckBlend, surrenderBlend, gait.compression, gait.up);
 
         // Sync carried CTF flag height cleanly with standing vs crouching/kneeling posture (only while carrying & changed!)
         if (carryingFlagColor && iqmFlagAnchor) {

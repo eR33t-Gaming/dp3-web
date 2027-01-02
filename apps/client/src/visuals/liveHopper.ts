@@ -402,7 +402,7 @@ export class LiveHopperAssembly {
     // --- 1. Merged Structural Polymer (Feedneck + Flush Lid) & Anodized Hardware (Clamp + Latch) ---
     // Merged into 2 compact draw calls total (opaque depth-writing dark smoked feedneck encloses lower balls!)
     this.polymerMat = new THREE.MeshStandardMaterial({
-      color: 0x242c38,
+      color: 0x374353,
       metalness: 0.44,
       roughness: 0.28,
     });
@@ -421,7 +421,31 @@ export class LiveHopperAssembly {
     lidGeo.rotateX(-0.14);
     lidGeo.translate(0.062, 0.149, -0.092);
 
-    const polymerGeo = mergeStaticGeometries([feedneckGeo, lidGeo]);
+    // Wrap the paint cavity in a split injection-moulded casing. The open
+    // belt between the two shells remains an actual sight glass for ammo.
+    const mould = (start: number, end: number) => {
+      const geo = new THREE.SphereGeometry(HOPPER_SHELL_RADIUS, 24, 8, 0, Math.PI * 2, start, end - start);
+      geo.scale(0.889, 0.833, 1.608);
+      geo.translate(HOPPER_SHELL_CENTER.x, HOPPER_SHELL_CENTER.y, HOPPER_SHELL_CENTER.z);
+      return geo;
+    };
+    const casing = [mould(0, 1.18), mould(1.94, Math.PI)];
+    const bead = (y: number, r: number, w: number) => new THREE.TorusGeometry(r, w, 6, 28)
+      .rotateX(Math.PI / 2).scale(1, 1, 1.81).translate(0.062, y, -0.115);
+    const rim = new THREE.CylinderGeometry(0.036, 0.039, 0.011, 20)
+      .rotateX(-0.23).translate(0.062, 0.151, -0.092);
+    const cap = new THREE.CylinderGeometry(0.031, 0.031, 0.008, 20)
+      .rotateX(-0.23).translate(0.062, 0.159, -0.09);
+    const spine = new THREE.CylinderGeometry(0.004, 0.006, 0.075, 8)
+      .rotateX(Math.PI / 2 - 0.29).translate(0.062, 0.15, -0.161);
+    const rails = [-1,1].flatMap(side => [
+      new THREE.CylinderGeometry(0.005, 0.012, 0.064, 10)
+        .rotateX(Math.PI / 2 - 0.15).rotateZ(side * 0.26).translate(0.062 + side * 0.037, 0.141, -0.114),
+      new THREE.CylinderGeometry(0.005, 0.006, 0.047, 8)
+        .rotateX(-0.24).rotateZ(side * 0.1).translate(0.062 + side * 0.057, 0.105, -0.1),
+    ]);
+    const polymerGeo = mergeStaticGeometries([feedneckGeo, lidGeo, rim, cap, spine, ...rails, ...casing,
+      bead(0.127, 0.055, 0.003), bead(0.085, 0.055, 0.0045)]);
     const polymerMesh = new THREE.Mesh(polymerGeo, this.polymerMat);
     polymerMesh.name = 'hopper_feedneck_lid';
     polymerMesh.renderOrder = 0;
@@ -436,7 +460,15 @@ export class LiveHopperAssembly {
     latchGeo.rotateX(-0.14);
     latchGeo.translate(0.062, 0.151, -0.066);
 
-    const hardwareGeo = mergeStaticGeometries([clampGeo, latchGeo]);
+    latchGeo.translate(0, 0.001, 0.014);
+    const gasket = new THREE.TorusGeometry(0.032, 0.0016, 6, 24).rotateX(Math.PI / 2 - 0.23)
+      .translate(0.062, 0.157, -0.09);
+    const hinge = new THREE.CylinderGeometry(0.005, 0.005, 0.028, 12)
+      .rotateZ(Math.PI / 2).translate(0.062, 0.151, -0.051);
+    const pins = [-1, 1].map(s => new THREE.CylinderGeometry(0.003, 0.003, 0.008, 6)
+      .rotateZ(Math.PI / 2).translate(0.062 + s * 0.06, 0.105, -0.1));
+    const hardwareGeo = mergeStaticGeometries([clampGeo, latchGeo, gasket, hinge, ...pins,
+      bead(0.122, 0.056, 0.001)]);
     const hardwareMesh = new THREE.Mesh(hardwareGeo, this.clampMat);
     hardwareMesh.name = 'hopper_clamp_latch';
     this.root.add(hardwareMesh);
@@ -520,9 +552,7 @@ export class LiveHopperAssembly {
     this.shellMat.opacityNode = Fn(() => {
       const ndv = clamp(dot(normalize(normalView), normalize(positionViewDirection)), float(0.0), float(1.0));
       const fresnel = pow(float(1.0).sub(ndv), float(2.3));
-      // Clear center window (0.26 opacity) so 48 paintballs pop vividly; crisp dark smoked edges (0.78)!
-      const seamLine = smoothstep(float(0.018), float(0.004), abs(uv().x.sub(0.5)));
-      return clamp(float(0.26).add(fresnel.mul(0.52)).add(seamLine.mul(0.14)), float(0.22), float(0.84));
+      return clamp(float(0.44).add(fresnel.mul(0.43)), float(0.4), float(0.87));
     })();
     this.shellMat.emissiveNode = Fn(() => {
       const ndv = clamp(dot(normalize(normalView), normalize(positionViewDirection)), float(0.0), float(1.0));
@@ -531,7 +561,7 @@ export class LiveHopperAssembly {
       return vec3(0.55, 0.70, 0.88).mul(rim.mul(0.28));
     })();
 
-    const shellGeo = new THREE.SphereGeometry(HOPPER_SHELL_RADIUS, 14, 10);
+    const shellGeo = new THREE.SphereGeometry(HOPPER_SHELL_RADIUS, 24, 16);
     const hopperShell = new THREE.Mesh(shellGeo, this.shellMat);
     hopperShell.name = 'hopper_smoked_shell';
     hopperShell.scale.set(HOPPER_SHELL_SCALE.x, HOPPER_SHELL_SCALE.y, HOPPER_SHELL_SCALE.z);

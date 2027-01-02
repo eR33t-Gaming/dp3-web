@@ -3,6 +3,7 @@ import type { TeamColor } from '@dp3/bsp';
 import { MARKER_PROFILES, MarkerId } from '@dp3/sim';
 import { selectPreferredMarkerAssetPath } from '../visuals/wave2/ktx2WebGpuPatch.js';
 import { decodeTga } from './textures.js';
+import { fieldMarkerMaterial, fitFieldMarker } from './armory/fieldMarker.js';
 
 export const MD3_MAGIC = 'IDP3';
 export const MD3_VERSION = 15;
@@ -1907,7 +1908,7 @@ export function loadDp3AssetTexture(relPath: string, srgb: boolean): Promise<THR
 
 interface CachedMarkerTemplate {
   geometry: THREE.BufferGeometry;
-  material: THREE.MeshStandardMaterial;
+  material: THREE.MeshStandardNodeMaterial;
 }
 
 const markerMd3Cache = new Map<MarkerId, Promise<CachedMarkerTemplate | null>>();
@@ -1990,21 +1991,13 @@ export async function loadThirdPersonMarkerMd3(marker: MarkerId): Promise<THREE.
           ? new THREE.Color(0xffffff)
           : new THREE.Color(prof.bodyColor).lerp(new THREE.Color(0x6c7a8d), 0.28);
 
-        const mat = new THREE.MeshStandardMaterial({
-          color: baseColor,
-          normalScale: new THREE.Vector2(0.85, 0.85),
-          metalness: marker === 'pgp' ? 0.62 : 0.46,
-          roughness: marker === 'pgp' ? 0.28 : 0.34,
-          envMapIntensity: 1.05,
-        });
-        if (albedoTex) mat.map = albedoTex;
-        if (normalTex) mat.normalMap = normalTex;
+        const mat = fieldMarkerMaterial(marker, baseColor, albedoTex, normalTex);
 
         const validSurfaces = parsed.surfaces.filter((s) => s.numVerts > 0 && s.numTriangles > 0);
         if (validSurfaces.length === 0) return null;
 
         return {
-          geometry: buildMergedMd3Geometry(validSurfaces),
+          geometry: fitFieldMarker(buildMergedMd3Geometry(validSurfaces), marker),
           material: mat,
         };
       } catch {

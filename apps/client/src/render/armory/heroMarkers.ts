@@ -836,6 +836,37 @@ function buildAutococker(palette: HeroMarkerMaterialPalette): MarkerBuildResult 
     staticGroup.add(millingAccent);
   }
 
+  // The shroud and its separate rib break up the broad flat side in the
+  // normal playing view. Reuse the front pneumatics' brass and grip rubber.
+  for (const side of [-1, 1]) {
+    const rail = new THREE.Mesh(
+      extrudeAlongZ(chamferedOctShape(0.004, 0.005, 0.001), 0.153, 0.0005),
+      palette.agedBrassMat);
+    rail.position.set(side * 0.024, 0.019, -0.149);
+    staticGroup.add(rail);
+    for (let i = 0; i < 5; i++) {
+      const vent = new THREE.Mesh(
+        extrudeAlongZ(chamferedOctShape(0.003, 0.017, 0.001), 0.0075, 0.00075),
+        palette.knurledGripMat);
+      vent.position.set(side * 0.027, 0.004, -0.104 - i * 0.019);
+      vent.rotation.x = -0.44;
+      staticGroup.add(vent);
+    }
+    for (const z of [-0.207, -0.075]) {
+      const fastener = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.005, 0.004, 6),
+        palette.agedBrassMat);
+      fastener.rotation.z = Math.PI / 2;
+      fastener.position.set(side * 0.027, 0.004, z);
+      staticGroup.add(fastener);
+    }
+  }
+  for (let i = 0; i < 4; i++) {
+    const notch = new THREE.Mesh(
+      extrudeAlongZ(chamferedOctShape(0.025, 0.004, 0.001), 0.008, 0.0007), palette.knurledGripMat);
+    notch.position.set(0, 0.043, -0.083 - i * 0.015);
+    staticGroup.add(notch);
+  }
+
   // Front block (milled CNC pneumatic mount)
   const frontBlock = new THREE.Mesh(
     extrudeAlongZ(chamferedOctShape(0.046, 0.056, 0.007), 0.032, 0.0022, 2),
@@ -1008,13 +1039,37 @@ function buildAutococker(palette: HeroMarkerMaterialPalette): MarkerBuildResult 
   const boltGroup = new THREE.Group();
   boltGroup.name = 'autococker_backblock_assembly';
 
-  const backblockShape = chamferedOctShape(0.045, 0.044, 0.007);
+  const backblockShape = chamferedOctShape(0.046, 0.045, 0.008);
   const backblock = new THREE.Mesh(
-    extrudeAlongZ(backblockShape, 0.036, 0.0022, 2),
+    extrudeAlongZ(backblockShape, 0.034, 0.003, 2),
     palette.chromeMachinedMat,
   );
   backblock.position.set(0, 0.013, -0.038);
   boltGroup.add(backblock);
+
+  // Captive bolt face. The bezel, socket and pin travel with the block.
+  const inlay = new THREE.Mesh(
+    extrudeAlongZ(chamferedOctShape(0.038, 0.036, 0.007), 0.0035, 0.0007),
+    palette.knurledGripMat);
+  inlay.position.set(0, 0.013, -0.02);
+  boltGroup.add(inlay);
+  const bezel = new THREE.Mesh(
+    latheForwardZ([[0.006, 0.006], [0.006, 0.001], [0.007, 0], [0.012, 0],
+      [0.014, 0.002], [0.014, 0.006]], 20), palette.chromeMachinedMat);
+  bezel.position.set(0, 0.014, -0.013);
+  boltGroup.add(bezel);
+  const socket = new THREE.Mesh(new THREE.CylinderGeometry(0.0052, 0.0052, 0.004, 6), palette.chromeMachinedMat);
+  socket.rotation.x = Math.PI / 2;
+  socket.position.set(0, 0.014, -0.016);
+  boltGroup.add(socket);
+  for (const side of [-1, 1]) {
+    for (const y of [0.003, 0.023]) {
+      const keeper = new THREE.Mesh(new THREE.CylinderGeometry(0.0017, 0.002, 0.0024, 8), palette.chromeMachinedMat);
+      keeper.rotation.x = Math.PI / 2;
+      keeper.position.set(side * 0.015, y, -0.018);
+      boltGroup.add(keeper);
+    }
+  }
 
   // Top Delrin-style machined bolt pull-pin
   const boltPin = new THREE.Mesh(
@@ -1032,6 +1087,10 @@ function buildAutococker(palette: HeroMarkerMaterialPalette): MarkerBuildResult 
   );
   boltPin.position.set(0, 0.031, -0.038);
   boltGroup.add(boltPin);
+  const pinGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.007, 14),
+    palette.knurledGripMat);
+  pinGrip.position.set(0, 0.053, -0.038);
+  boltGroup.add(pinGrip);
 
   // External chrome pump arm running from right pneumatic ram back to backblock!
   const pumpArm = new THREE.Mesh(
@@ -1053,11 +1112,13 @@ function buildAutococker(palette: HeroMarkerMaterialPalette): MarkerBuildResult 
   const cockingRod = new THREE.Mesh(
     latheForwardZ(
       [
-        [0.0042, 0.015],
-        [0.0042, -0.042],
-        [0.0082, -0.045],
-        [0.0082, -0.056],
+        [0.001, -0.055],
+        [0.0045, -0.055],
         [0.0055, -0.060],
+        [0.0082, -0.056],
+        [0.0082, -0.045],
+        [0.0042, -0.042],
+        [0.0042, 0.015],
       ],
       12,
     ),
@@ -1065,6 +1126,11 @@ function buildAutococker(palette: HeroMarkerMaterialPalette): MarkerBuildResult 
   );
   cockingRod.position.set(0, -0.016, -0.038);
   boltGroup.add(cockingRod);
+  for (const z of [0.009, 0.014]) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.008, 0.00115, 5, 14), palette.knurledGripMat);
+    ring.position.set(0, -0.016, z);
+    boltGroup.add(ring);
+  }
 
   mergeStaticMeshesByMaterial(boltGroup);
 
@@ -1138,6 +1204,12 @@ function buildAutomag(palette: HeroMarkerMaterialPalette): MarkerBuildResult {
   );
   mainTube.position.set(0, 0.010, -0.018);
   staticGroup.add(mainTube);
+
+  for (const z of [-0.037, -0.058, -0.067]) {
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.022, 0.002, 6, 18), palette.anodizedBodyMat);
+    band.position.set(0, 0.01, z);
+    staticGroup.add(band);
+  }
 
   // Iconic 45° right-side Powerfeed elbow + front machined plug!
   const pfElbow = new THREE.Mesh(
@@ -1520,6 +1592,15 @@ function buildPgp(palette: HeroMarkerMaterialPalette): MarkerBuildResult {
   );
   upperFeedTube.position.set(0, 0.034, -0.068);
   staticGroup.add(upperFeedTube);
+  const feedStop = new THREE.Mesh(latheForwardZ([[0.003, 0.008],[0.005, 0],
+    [0.013, 0],[0.015, 0.003],[0.015, 0.015]], 16), palette.castReceiverMat);
+  feedStop.position.set(0, 0.034, -0.059);
+  staticGroup.add(feedStop);
+  for (const z of [-0.076, -0.092, -0.105, -0.315]) {
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.014, 0.0017, 5, 18), palette.castReceiverMat);
+    collar.position.set(0, 0.034, z);
+    staticGroup.add(collar);
+  }
 
   // Front brass tube bridge clamp uniting barrel + upper feed tube + lower 12g tube
   const frontClamp = new THREE.Mesh(
