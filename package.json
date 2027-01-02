@@ -18,9 +18,11 @@
     "dev": "node scripts/dev.mjs",
     "dev:server": "npm --workspace @dp3/server run dev",
     "dev:client": "npm --workspace @dp3/client run dev",
+    "desktop": "node --import tsx apps/desktop/src/cli.ts",
+    "desktop:shortcut": "node --import tsx apps/desktop/src/cli.ts shortcut",
     "build": "npm run typecheck && npm run build --workspaces --if-present",
     "test": "vitest run",
-    "typecheck": "tsc -b packages/bsp packages/sim packages/bots apps/server apps/client",
+    "typecheck": "tsc -b packages/bsp packages/sim packages/bots apps/server apps/client && node -e \"const fs=require('node:fs'),cp=require('node:child_process');if(fs.existsSync('apps/desktop/tsconfig.json'))cp.execFileSync(process.execPath,['node_modules/typescript/bin/tsc','-b','apps/desktop'],{stdio:'inherit'})\"",
     "soak": "npm --workspace @dp3/server run soak"
   },
   "devDependencies": {
