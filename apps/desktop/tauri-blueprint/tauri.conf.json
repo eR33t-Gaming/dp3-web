@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DP3 Repainted",
+  "version": "0.1.0",
+  "identifier": "com.er33t.dp3.desktop",
+  "build": {
+    "frontendDist": "../../client/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "DP3: Repainted",
+        "url": "https://play.er33t.com/",
+        "width": 1600,
+        "height": 900,
+        "resizable": true,
+        "fullscreen": false,
+        "additionalBrowserArgs": "--enable-unsafe-webgpu --disable-frame-rate-limit --disable-gpu-vsync --autoplay-policy=no-user-gesture-required"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      }
+    }
+  }
+}
