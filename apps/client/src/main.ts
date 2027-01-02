@@ -668,6 +668,8 @@ class Dp3WebApp {
   // light rig. The player's next atmosphere selection takes precedence.
   private blitzOverride = new URLSearchParams(window.location.search).get('blitzOpen');
   private readonly blitzStock = this.blitzOverride === 'stock';
+  private airtimeOverride = new URLSearchParams(window.location.search).get('airtimeOpen');
+  private readonly airtimeStock = this.airtimeOverride === 'stock';
   private blitzView: import('./render/blitzOpen/scene.js').ArenaView | null = null;
   private primedPlayer: ThirdPersonPlayerRig | null = null;
   private loadedMapName = '';
@@ -5802,6 +5804,7 @@ class Dp3WebApp {
 
   private selectAtmosphere(): void {
     this.blitzOverride = null;
+    this.airtimeOverride = null;
     if (this.blitzView && this.currentMap) {
       void this.lightBlitz(this.currentMap, this.mapLoadGen);
     } else {
@@ -5815,7 +5818,7 @@ class Dp3WebApp {
     const preset = this.settings.atmosphere;
     await view.light(
       preset,
-      this.blitzOverride,
+      map.name === 'airtime' ? this.airtimeOverride : this.blitzOverride,
       (name) => this.assetLoader.loadSkyCube(name, '.tga'),
       (cube) => {
         if (this.mapLoadGen !== generation || view !== this.blitzView) return false;
@@ -5844,7 +5847,12 @@ class Dp3WebApp {
           console.warn('[Blitz Open] Using original field', error);
           return null;
         })
-      : null;
+      : mapName === 'airtime' && source === 'bsp' && !this.airtimeStock
+        ? import('./render/airtime/scene.js').catch((error) => {
+            console.warn('[Airtime] Using original field', error);
+            return null;
+          })
+        : null;
     this.mapLoadActiveCount++;
     this.mapLoadingInProgress = true;
     try {
@@ -5989,7 +5997,7 @@ class Dp3WebApp {
             this.assetLoader.setRetailTextures(assets?.retailTextures);
             if (arena) {
               try {
-                const time = arena.arenaTime(this.settings.atmosphere, this.blitzOverride);
+                const time = arena.arenaTime(this.settings.atmosphere, parsedMap.name === 'airtime' ? this.airtimeOverride : this.blitzOverride);
                 const field = arena.loadArena(parsedMap, matLookup, this.engine, time);
                 if (field) {
                   built = field.built;
